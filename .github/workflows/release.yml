@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate version and tag
+        run: |
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid VERSION content: $VERSION" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            EXPECTED="v${VERSION}"
+            if [[ "${GITHUB_REF_NAME}" != "$EXPECTED" ]]; then
+              echo "Tag ${GITHUB_REF_NAME} does not match VERSION (${EXPECTED})" >&2
+              exit 1
+            fi
+          fi
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "TAG=v${VERSION}" >> "$GITHUB_ENV"
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Build universal release archive
+        run: ./scripts/build-app.sh --universal
+
+      - name: Verify universal binary and archive checksums
+        run: |
+          ZIP="NanoParrot-${TAG}-macos-universal.zip"
+          test -f "dist/${ZIP}"
+          test -f "dist/${ZIP}.sha256"
+          test -f "dist/NanoParrot.app/Contents/Resources/AppIcon.icns"
+          ARCHS="$(lipo -archs dist/NanoParrot.app/Contents/MacOS/NanoParrot)"
+          echo "Binary architectures: ${ARCHS}"
+          [[ "$ARCHS" == *arm64* && "$ARCHS" == *x86_64* ]]
+          (cd dist && shasum -a 256 -c "${ZIP}.sha256")
+
+      - name: Extract release notes from CHANGELOG
+        run: |
+          awk -v ver="$VERSION" '
+            $0 ~ "^## \\[" ver "\\]" { found=1; next }
+            found && /^## \[/ { exit }
+            found && /^\[.*\]: https?:\/\// { exit }
+            found { print }
+          ' CHANGELOG.md | sed -e '/./,$!d' > /tmp/release-notes.md
+
+          if [[ -s /tmp/release-notes.md ]]; then
+            echo "Extracted release notes for ${TAG}:"
+            cat /tmp/release-notes.md
+          else
+            echo "No matching CHANGELOG section for ${VERSION}; will fall back to generated notes."
+          fi
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ -s /tmp/release-notes.md ]]; then
+            gh release view "$TAG" >/dev/null 2>&1 \
+              && { gh release upload "$TAG" dist/*.zip dist/*.sha256 --clobber && gh release edit "$TAG" --title "NanoParrot $TAG" --notes-file /tmp/release-notes.md; } \
+              || gh release create "$TAG" dist/*.zip dist/*.sha256 --title "NanoParrot $TAG" --notes-file /tmp/release-notes.md
+          else
+            gh release view "$TAG" >/dev/null 2>&1 \
+              && gh release upload "$TAG" dist/*.zip dist/*.sha256 --clobber \
+              || gh release create "$TAG" dist/*.zip dist/*.sha256 --title "NanoParrot $TAG" --generate-notes
+          fi
