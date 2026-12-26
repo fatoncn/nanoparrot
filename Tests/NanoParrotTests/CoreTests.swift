@@ -15,6 +15,56 @@ final class CoreTests: XCTestCase {
         XCTAssertFalse(NetworkProber.validHost("-f"))
     }
 
+    func testRouteWallClockRefresh() async {
+        final class State: @unchecked Sendable {
+            let lock = NSLock()
+            var now = Date(timeIntervalSince1970: 1_700_000_000)
+            var output = "  gateway: 203.0.113.1\n interface: en0"
+            var calls = 0
+        }
+        let state = State()
+        let prober = NetworkProber(
+            now: {
+                state.lock.lock()
+                defer { state.lock.unlock() }
+                return state.now
+            },
+            fetchRoute: {
+                state.lock.lock()
+                defer { state.lock.unlock() }
+                state.calls += 1
+                return state.output
+            }
+        )
+
+        let first = await prober.resolveGateway()
+        XCTAssertEqual(first, "203.0.113.1")
+        XCTAssertEqual(state.calls, 1)
+
+        state.lock.withLock {
+            state.output = "  gateway: 198.51.100.1\n interface: en0"
+            state.now = state.now.addingTimeInterval(59)
+        }
+        let cached = await prober.resolveGateway()
+        XCTAssertEqual(cached, "203.0.113.1")
+        XCTAssertEqual(state.calls, 1)
+
+        state.lock.withLock {
+            state.now = state.now.addingTimeInterval(1)
+        }
+        let refreshedAfter60s = await prober.resolveGateway()
+        XCTAssertEqual(refreshedAfter60s, "198.51.100.1")
+        XCTAssertEqual(state.calls, 2)
+
+        state.lock.withLock {
+            state.output = "  gateway: 198.51.100.254\n interface: en0"
+            state.now = state.now.addingTimeInterval(5)
+        }
+        let forced = await prober.resolveGateway(refresh: true)
+        XCTAssertEqual(forced, "198.51.100.254")
+        XCTAssertEqual(state.calls, 3)
+    }
+
     func testPriorityAndTitles() {
         func active(_ ms: Double, _ loss: Double = 0) -> Reading {
             .active("example.org", Measurement(avg: ms, loss: loss))

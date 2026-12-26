@@ -21,6 +21,7 @@ final class Monitor: ObservableObject {
     private let prober = NetworkProber()
     private var history: HistoryStore?
     private var chartRequest = 0
+    private var pendingManualRefresh = false
 
     func start() {
         do { _ = try ensureHistory() } catch { historyFailure("open", error) }
@@ -50,7 +51,10 @@ final class Monitor: ObservableObject {
     }
 
     func refresh(manual: Bool = false) {
-        guard !busy else { return }
+        guard !busy else {
+            if manual { pendingManualRefresh = true }
+            return
+        }
         busy = true
         let prefs = UserDefaults.standard
         let choice = ProxyChoice(rawValue: prefs.string(forKey: "proxyMode") ?? "") ?? .systemAuto
@@ -72,6 +76,10 @@ final class Monitor: ObservableObject {
             }
             busy = false
             if visible { loadChart() }
+            if pendingManualRefresh {
+                pendingManualRefresh = false
+                refresh(manual: true)
+            }
         }
     }
 
@@ -122,6 +130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var frame = 0
     private var nextBlink = Date().addingTimeInterval(5)
     private var animation: Timer?
+    private var wakeObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         item.button?.target = self
@@ -134,6 +143,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.contentViewController = controller
         popover.contentSize = controller.view.fittingSize
         monitor.onUpdate = { [weak self] in self?.updateStatus() }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.monitor.refresh(manual: true) }
+        }
         monitor.metrics.sample()
         monitor.repeatEvery(1) {
             self.monitor.metrics.sample()

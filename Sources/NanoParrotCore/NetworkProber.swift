@@ -78,8 +78,10 @@ private final class ProxyMetricsCollector: NSObject, URLSessionTaskDelegate, @un
 public actor NetworkProber {
     public static let defaultHost = "223.5.5.5"
     public static let defaultURL = "https://www.gstatic.com/generate_204"
+    private let clock: @Sendable () -> Date
+    private let fetchRoute: @Sendable () async -> String
     private var gateway: String?
-    private var lastRoute = -Double.infinity
+    private var lastRoute: Date?
     private var lastEndpoint: Endpoint?
     private var lastURL: String?
     private var proxySession: URLSession?
@@ -87,7 +89,15 @@ public actor NetworkProber {
     private var sessionTarget: URL?
     private var window = ProxyWindow()
 
-    public init() {}
+    public init(now: @escaping @Sendable () -> Date = { Date() }) {
+        clock = now
+        fetchRoute = { await Self.command("/sbin/route", ["-n", "get", "default"]) }
+    }
+
+    init(now: @escaping @Sendable () -> Date, fetchRoute: @escaping @Sendable () async -> String) {
+        clock = now
+        self.fetchRoute = fetchRoute
+    }
 
     deinit {
         proxySession?.finishTasksAndInvalidate()
@@ -98,14 +108,19 @@ public actor NetworkProber {
             host.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || ".-:".contains($0)) }
     }
 
-    public func probe(direct: String, proxy: ProxyMode, url: String, refresh: Bool = false) async -> Samples {
-        let now = ProcessInfo.processInfo.systemUptime
-        if refresh || gateway == nil || now - lastRoute >= 60 {
-            let route = await Self.command("/sbin/route", ["-n", "get", "default"])
+    func resolveGateway(refresh: Bool = false) async -> String? {
+        let current = clock()
+        let expired = lastRoute.map { current.timeIntervalSince($0) >= 60 || current < $0 } ?? true
+        if refresh || gateway == nil || expired {
+            let route = await fetchRoute()
             gateway = Self.parseRoute(route)
-            lastRoute = now
+            lastRoute = current
         }
-        let local = gateway
+        return gateway
+    }
+
+    public func probe(direct: String, proxy: ProxyMode, url: String, refresh: Bool = false) async -> Samples {
+        let local = await resolveGateway(refresh: refresh)
         async let lan = Self.ping(local)
         async let isp = Self.ping(direct)
         let exit = await probeProxy(proxy, url: url)
