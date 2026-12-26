@@ -14,16 +14,8 @@ struct PopoverView: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            Header(model: model, metrics: model.metrics)
-            VStack(spacing: 0) {
-                ForEach(Layer.allCases, id: \.self) { layer in
-                    if layer != .gateway { Divider() }
-                    row(layer)
-                }
-            }
-            .padding(.horizontal, 10)
-            .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 12))
-            Trends(model: model)
+            SystemCard(metrics: model.metrics)
+            NetworkSection(model: model)
             Divider()
             HStack {
                 Button { expanded.toggle() } label: {
@@ -42,91 +34,209 @@ struct PopoverView: View {
         .frame(width: 358)
         .fixedSize(horizontal: false, vertical: true)
     }
-
-    private func row(_ layer: Layer) -> some View {
-        let reading = model.readings[layer]
-        return HStack(spacing: 6) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(layer.name).fontWeight(.medium)
-                Text(reading?.target ?? "探测中").foregroundStyle(.secondary)
-                    .font(.caption).lineLimit(1).truncationMode(.middle).help(reading?.target ?? "")
-            }
-            Spacer(minLength: 0)
-            if let m = reading?.measurement {
-                Text(ms(m.avgLatencyMs))
-                Text("±\(ms(m.jitterMs))").foregroundStyle(.secondary).help("抖动（标准差）")
-                Text(String(format: "%.0f%%", m.loss))
-                    .foregroundStyle(m.loss >= 20 ? Color.red : (m.loss > 0 ? Color.orange : .secondary))
-                    .frame(minWidth: 36, alignment: .trailing).help("丢包率")
-            }
-        }
-        .padding(.vertical, 8)
-    }
 }
 
-private struct Header: View {
-    @ObservedObject var model: Monitor
+private struct SystemCard: View {
     @ObservedObject var metrics: LiveMetrics
 
     var body: some View {
-        let verdict = NetworkVerdict(model.readings)
-        let color: Color = model.readings.isEmpty ? .secondary :
-            (verdict.severity == .healthy ? .green : verdict.severity == .critical ? .red : .orange)
-        let label = model.readings.isEmpty ? "探测中" : verdict.alert.isEmpty ? "全部正常" : verdict.alert
-        return HStack(spacing: 6) {
-            Text(label).fontWeight(.semibold)
-                .padding(.vertical, 5).padding(.horizontal, 8)
-                .background(color.opacity(0.18), in: Capsule())
-            Spacer(minLength: 0)
-            Text("CPU \(Int(metrics.cpu.rounded()))%")
-            Text("↓\(DisplayMode.speed(metrics.download)) ↑\(DisplayMode.speed(metrics.upload))")
-                .help("下载与上传速率（字节/秒）")
-            Button { model.refresh(manual: true) } label: {
-                Image(systemName: "arrow.clockwise")
-                    .symbolEffect(.pulse, isActive: model.busy)
-            }
-            .disabled(model.busy).buttonStyle(.plain).help("立即刷新")
+        VStack(spacing: 7) {
+            metricRow(
+                title: "CPU",
+                ratio: min(1, max(0, metrics.cpu / 100)),
+                tint: metrics.cpu < 60 ? .blue : (metrics.cpu < 85 ? .orange : .red),
+                value: "\(Int(metrics.cpu.rounded()))%"
+            )
+            metricRow(
+                title: "内存",
+                ratio: metrics.memoryUsage,
+                tint: metrics.memoryPressure >= 4 ? .red : (metrics.memoryPressure >= 2 ? .orange : .blue),
+                value: SystemMetrics.formatMemory(used: metrics.memoryUsed, total: metrics.memoryTotal)
+            )
+            metricRow(
+                title: "硬盘",
+                ratio: metrics.diskUsage,
+                tint: metrics.diskUsage < 0.8 ? .blue : (metrics.diskUsage < 0.9 ? .orange : .red),
+                value: SystemMetrics.formatDisk(used: metrics.diskUsed, total: metrics.diskTotal)
+            )
+            .help("剩余可用 \(SystemMetrics.formatDiskAvailable(metrics.diskAvailable))")
         }
-        .lineLimit(1).minimumScaleFactor(0.8)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func metricRow(title: String, ratio: Double, tint: Color, value: String) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .fontWeight(.medium)
+                .frame(width: 28, alignment: .leading)
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.quaternary)
+                    Capsule()
+                        .fill(tint)
+                        .frame(width: max(0, min(1, ratio)) * geo.size.width)
+                }
+            }
+            .frame(height: 6)
+            Text(value)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(width: 112, alignment: .trailing)
+                .lineLimit(1)
+        }
     }
 }
 
-private struct Trends: View {
+private struct NetworkSection: View {
     @ObservedObject var model: Monitor
 
     var body: some View {
         VStack(spacing: 9) {
             HStack(spacing: 6) {
+                VerdictBadge(readings: model.readings, metrics: model.metrics)
+                Spacer(minLength: 0)
+                ThroughputLabel(metrics: model.metrics)
+                Button { model.refresh(manual: true) } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .symbolEffect(.pulse, isActive: model.busy)
+                }
+                .disabled(model.busy)
+                .buttonStyle(.plain)
+                .help("立即刷新")
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+
+            HStack(spacing: 6) {
                 ForEach(Layer.allCases, id: \.self) { item in
-                    Button {
-                        model.layer = item
-                    } label: {
-                        Text(item.label)
-                            .fontWeight(model.layer == item ? .semibold : .regular)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 4)
-                            .background(
-                                model.layer == item ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.1),
-                                in: Capsule()
-                            )
-                    }
-                    .buttonStyle(.plain)
+                    layerTab(item)
                 }
             }
+
+            selectedLayerStrip
+
             Picker("时段", selection: $model.window) {
                 ForEach(HistoryWindow.allCases, id: \.self) { Text($0.name).tag($0) }
             }
             .pickerStyle(.segmented)
             .labelsHidden()
             .controlSize(.small)
-            if model.historyError {
-                Text("本地历史读写失败").frame(height: 110)
-            } else if model.buckets.isEmpty {
-                Text("此时段暂无采样").foregroundStyle(.secondary).frame(height: 110)
-            } else {
-                plot
-                summary
+
+            TrendsChart(model: model)
+        }
+    }
+
+    private func layerTab(_ item: Layer) -> some View {
+        let selected = model.layer == item
+        let (statusText, issueSeverity) = tabStatus(for: item)
+        let issueColor: Color? = switch issueSeverity {
+        case .critical: .red
+        case .warning: .orange
+        case .healthy: nil
+        }
+        return Button {
+            model.layer = item
+        } label: {
+            HStack(spacing: 4) {
+                if let issueColor {
+                    Circle().fill(issueColor).frame(width: 6, height: 6)
+                }
+                Text(item.label)
+                    .fontWeight(selected ? .semibold : .medium)
+                Text(statusText)
+                    .font(.caption)
+                    .foregroundStyle(issueColor ?? (selected ? .primary : .secondary))
             }
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 5)
+            .padding(.horizontal, 6)
+            .background(
+                selected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.1),
+                in: RoundedRectangle(cornerRadius: 8)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func tabStatus(for item: Layer) -> (String, Severity) {
+        guard let reading = model.readings[item] else { return ("…", .healthy) }
+        switch reading {
+        case .disabled:
+            return ("关", .healthy)
+        case .notConfigured:
+            return ("未开", .healthy)
+        case .active(_, let m):
+            if m.disconnected { return ("断", .critical) }
+            let degraded = m.loss >= 20 || (m.avgLatencyMs ?? 0) >= item.warningLimit
+            let text = m.avgLatencyMs.map { "\(Int($0.rounded()))ms" } ?? "—"
+            return (text, degraded ? .warning : .healthy)
+        }
+    }
+
+    private var selectedLayerStrip: some View {
+        let reading = model.readings[model.layer]
+        return HStack(spacing: 6) {
+            Text(reading?.target ?? "探测中")
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(reading?.target ?? "")
+            Spacer(minLength: 0)
+            if let m = reading?.measurement {
+                Text("±\(ms(m.jitterMs))")
+                    .foregroundStyle(.secondary)
+                    .help("抖动（标准差）")
+                Text(String(format: "近1分丢包 %.0f%%", m.loss))
+                    .foregroundStyle(m.loss >= 20 ? Color.red : (m.loss > 0 ? Color.orange : .secondary))
+            }
+        }
+        .font(.caption)
+    }
+}
+
+private struct VerdictBadge: View {
+    let readings: Samples
+    @ObservedObject var metrics: LiveMetrics
+
+    var body: some View {
+        let verdict = NetworkVerdict(readings, system: metrics.systemAlert)
+        let pending = readings.isEmpty && metrics.systemAlert == nil
+        let color: Color = pending ? .secondary :
+            (verdict.severity == .healthy ? .green : (verdict.severity == .critical ? .red : .orange))
+        let label = pending ? "探测中" : (verdict.detail.isEmpty ? "网络正常" : verdict.detail)
+        Text(label)
+            .fontWeight(.semibold)
+            .padding(.vertical, 5)
+            .padding(.horizontal, 8)
+            .background(color.opacity(0.18), in: Capsule())
+    }
+}
+
+private struct ThroughputLabel: View {
+    @ObservedObject var metrics: LiveMetrics
+
+    var body: some View {
+        Text("↓\(DisplayMode.speed(metrics.download)) ↑\(DisplayMode.speed(metrics.upload))")
+            .foregroundStyle(.secondary)
+            .help("下载与上传速率（字节/秒）")
+    }
+}
+
+private struct TrendsChart: View {
+    @ObservedObject var model: Monitor
+
+    var body: some View {
+        if model.historyError {
+            Text("本地历史读写失败").frame(height: 110)
+        } else if model.buckets.isEmpty {
+            Text("此时段暂无采样").foregroundStyle(.secondary).frame(height: 110)
+        } else {
+            plot
+            summary
         }
     }
 
@@ -177,11 +287,11 @@ private struct Trends: View {
         let loss = data.reduce(0.0) { $0 + $1.loss * Double($1.samples) }
         let count = data.reduce(0) { $0 + $1.samples }
         return HStack {
-            Text("均值 " + ms(responses > 0 ? total / Double(responses) : nil)).foregroundStyle(.blue)
+            Text("区间均值 " + ms(responses > 0 ? total / Double(responses) : nil)).foregroundStyle(.blue)
             Spacer()
             Text("最高 " + ms(data.compactMap(\.maximum).max()))
             Spacer()
-            Text(String(format: "丢包 %.1f%%", loss / Double(max(1, count)))).foregroundStyle(.red)
+            Text(String(format: "区间丢包 %.1f%%", loss / Double(max(1, count)))).foregroundStyle(.red)
         }.font(.caption)
     }
 }

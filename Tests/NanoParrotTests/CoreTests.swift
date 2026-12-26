@@ -314,6 +314,29 @@ final class CoreTests: XCTestCase {
         metrics.sample()
         metrics.sample()
         XCTAssertTrue((0...100).contains(metrics.cpu))
+        XCTAssertGreaterThan(metrics.memoryTotal, 0)
+        XCTAssertGreaterThan(metrics.memoryUsed, 0)
+        XCTAssertLessThanOrEqual(metrics.memoryUsed, metrics.memoryTotal)
+        XCTAssertTrue((0...1).contains(metrics.memoryUsage))
+        XCTAssertGreaterThanOrEqual(metrics.memoryPressure, 1)
+        XCTAssertGreaterThan(metrics.diskTotal, 0)
+        XCTAssertEqual(metrics.diskUsed + metrics.diskAvailable, metrics.diskTotal)
+        XCTAssertTrue((0...1).contains(metrics.diskUsage))
+
+        let gib: UInt64 = 1_073_741_824
+        XCTAssertEqual(
+            SystemMetrics.formatMemory(used: UInt64(11.8 * Double(gib)), total: 16 * gib),
+            "11.8/16G · 74%"
+        )
+        XCTAssertEqual(
+            SystemMetrics.formatDisk(used: 125_000_000_000, total: 245_000_000_000),
+            "125/245G · 51%"
+        )
+        XCTAssertEqual(
+            SystemMetrics.formatDisk(used: 1_200_000_000_000, total: 2_000_000_000_000),
+            "1.2/2T · 60%"
+        )
+        XCTAssertEqual(SystemMetrics.formatDiskAvailable(120_400_000_000), "120.4 GB")
     }
 
     func testHistory() async throws {

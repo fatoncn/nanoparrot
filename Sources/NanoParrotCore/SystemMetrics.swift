@@ -5,18 +5,69 @@ public struct SystemMetrics {
     public private(set) var cpu = 0.0
     public private(set) var download = 0.0
     public private(set) var upload = 0.0
+    public private(set) var memoryUsed: UInt64 = 0
+    public private(set) var memoryTotal: UInt64 = ProcessInfo.processInfo.physicalMemory
     public private(set) var memoryPressure = 1
+    public private(set) var diskUsed: UInt64 = 0
+    public private(set) var diskAvailable: UInt64 = 0
+    public private(set) var diskTotal: UInt64 = 0
     public private(set) var systemAlert: SystemAlert?
     private var previousTicks: [UInt32] = []
     private var counters: [String: (UInt32, UInt32)] = [:]
     private var timestamp = ProcessInfo.processInfo.systemUptime
+    private var lastDiskSample = -Double.infinity
     private var alertTracker = SystemAlertTracker()
+
+    public var memoryUsage: Double {
+        guard memoryTotal > 0 else { return 0 }
+        return min(1, max(0, Double(memoryUsed) / Double(memoryTotal)))
+    }
+
+    public var diskUsage: Double {
+        guard diskTotal > 0 else { return 0 }
+        return min(1, max(0, Double(diskUsed) / Double(diskTotal)))
+    }
 
     public init() {}
 
     public static func fps(cpu: Double) -> Double {
         let clamped = min(100, max(0, cpu))
         return 4.5 + 31.5 * pow(clamped / 100, 0.7)
+    }
+
+    public static func formatMemory(used: UInt64, total: UInt64) -> String {
+        let gib = 1_073_741_824.0
+        let usedG = Double(used) / gib
+        let totalG = Double(total) / gib
+        let totalText = abs(totalG - totalG.rounded()) < 0.05
+            ? "\(Int(totalG.rounded()))G"
+            : String(format: "%.1fG", totalG)
+        let pct = total > 0 ? Int((min(1, max(0, Double(used) / Double(total))) * 100).rounded()) : 0
+        return String(format: "%.1f/%@ · %d%%", usedG, totalText, pct)
+    }
+
+    public static func formatDisk(used: UInt64, total: UInt64) -> String {
+        let pct = total > 0 ? Int((min(1, max(0, Double(used) / Double(total))) * 100).rounded()) : 0
+        if total >= 1_000_000_000_000 {
+            let tb = 1_000_000_000_000.0
+            let usedT = Double(used) / tb
+            let totalT = Double(total) / tb
+            let totalText = abs(totalT - totalT.rounded()) < 0.05
+                ? "\(Int(totalT.rounded()))T"
+                : String(format: "%.1fT", totalT)
+            return String(format: "%.1f/%@ · %d%%", usedT, totalText, pct)
+        }
+        let gb = 1_000_000_000.0
+        let usedG = Int((Double(used) / gb).rounded())
+        let totalG = Int((Double(total) / gb).rounded())
+        return "\(usedG)/\(totalG)G · \(pct)%"
+    }
+
+    public static func formatDiskAvailable(_ bytes: UInt64) -> String {
+        if bytes >= 1_000_000_000_000 {
+            return String(format: "%.2f TB", Double(bytes) / 1_000_000_000_000.0)
+        }
+        return String(format: "%.1f GB", Double(bytes) / 1_000_000_000.0)
     }
 
     public mutating func sample(recordAlert: Bool = true) {
@@ -45,9 +96,51 @@ public struct SystemMetrics {
             }
             previousTicks = ticks
         }
+
+        var pageSize: vm_size_t = 0
+        if host_page_size(host, &pageSize) != KERN_SUCCESS || pageSize == 0 {
+            pageSize = vm_size_t(vm_kernel_page_size)
+        }
+        var vm = vm_statistics64()
+        var vmCount = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
+        let vmResult = withUnsafeMutablePointer(to: &vm) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(vmCount)) {
+                host_statistics64(host, HOST_VM_INFO64, $0, &vmCount)
+            }
+        }
+        memoryTotal = ProcessInfo.processInfo.physicalMemory
+        if vmResult == KERN_SUCCESS, pageSize > 0 {
+            let internalPages = UInt64(vm.internal_page_count)
+            let purgeablePages = UInt64(vm.purgeable_count)
+            let appPages = internalPages - min(internalPages, purgeablePages)
+            let usedBytes = (appPages + UInt64(vm.wire_count) + UInt64(vm.compressor_page_count)) * UInt64(pageSize)
+            memoryUsed = min(memoryTotal, usedBytes)
+        }
         memoryPressure = Self.readMemoryPressure()
         if recordAlert && hasCPUDiff {
             systemAlert = alertTracker.update(cpu: cpu, memoryPressure: memoryPressure)
+        }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        if diskTotal == 0 || now - lastDiskSample >= 15 {
+            var root = URL(fileURLWithPath: "/")
+            root.removeAllCachedResourceValues()
+            if let values = try? root.resourceValues(forKeys: [
+                .volumeTotalCapacityKey,
+                .volumeAvailableCapacityForImportantUsageKey,
+                .volumeAvailableCapacityKey
+            ]) {
+                let total = UInt64(max(0, values.volumeTotalCapacity ?? 0))
+                let availRaw = values.volumeAvailableCapacityForImportantUsage ?? Int64(values.volumeAvailableCapacity ?? 0)
+                let available = min(total, UInt64(max(0, availRaw)))
+                let used = total > available ? total - available : 0
+                if total > 0 {
+                    diskTotal = total
+                    diskAvailable = available
+                    diskUsed = used
+                    lastDiskSample = now
+                }
+            }
         }
 
         var list: UnsafeMutablePointer<ifaddrs>?
@@ -64,8 +157,8 @@ public struct SystemMetrics {
             let values = data.assumingMemoryBound(to: if_data.self).pointee
             current[name] = (values.ifi_ibytes, values.ifi_obytes)
         }
-        let now = ProcessInfo.processInfo.systemUptime
-        let elapsed = max(now - timestamp, 0.001)
+        let netNow = ProcessInfo.processInfo.systemUptime
+        let elapsed = max(netNow - timestamp, 0.001)
         download = 0
         upload = 0
         for (name, pair) in current {
@@ -74,7 +167,7 @@ public struct SystemMetrics {
             upload += Self.delta(pair.1, old.1) / elapsed
         }
         counters = current
-        timestamp = now
+        timestamp = netNow
     }
 
     static func delta(_ new: UInt32, _ old: UInt32) -> Double {

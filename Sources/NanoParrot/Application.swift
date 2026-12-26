@@ -13,6 +13,14 @@ final class LiveMetrics: ObservableObject {
     var cpu: Double { current.cpu }
     var download: Double { current.download }
     var upload: Double { current.upload }
+    var memoryUsed: UInt64 { current.memoryUsed }
+    var memoryTotal: UInt64 { current.memoryTotal }
+    var memoryPressure: Int { current.memoryPressure }
+    var memoryUsage: Double { current.memoryUsage }
+    var diskUsed: UInt64 { current.diskUsed }
+    var diskAvailable: UInt64 { current.diskAvailable }
+    var diskTotal: UInt64 { current.diskTotal }
+    var diskUsage: Double { current.diskUsage }
     var systemAlert: SystemAlert? { current.systemAlert }
 
     func sample(publish: Bool, recordAlert: Bool = true) {
