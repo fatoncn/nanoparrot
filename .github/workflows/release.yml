@@ -11,15 +11,23 @@ permissions:
 
 jobs:
   release:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Validate version and tag
         run: |
-          VERSION="$(tr -d '[:space:]' < VERSION)"
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+          set -euo pipefail
+          LINE_COUNT="$(awk 'END { print NR }' VERSION)"
+          if [[ "$LINE_COUNT" -ne 1 ]]; then
+            echo "Invalid VERSION: expected single line, got ${LINE_COUNT} lines" >&2
+            exit 1
+          fi
+          VERSION=""
+          IFS= read -r VERSION < VERSION || [[ -n "$VERSION" ]]
+          VERSION="${VERSION%$'\r'}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
             echo "Invalid VERSION content: $VERSION" >&2
             exit 1
           fi
@@ -39,8 +47,9 @@ jobs:
       - name: Build universal release archive
         run: ./scripts/build-app.sh --universal
 
-      - name: Verify universal binary and archive checksums
+      - name: Verify universal binary, minos 14.0, and archive checksums
         run: |
+          set -euo pipefail
           ZIP="NanoParrot-${TAG}-macos-universal.zip"
           test -f "dist/${ZIP}"
           test -f "dist/${ZIP}.sha256"
@@ -48,14 +57,28 @@ jobs:
           ARCHS="$(lipo -archs dist/NanoParrot.app/Contents/MacOS/NanoParrot)"
           echo "Binary architectures: ${ARCHS}"
           [[ "$ARCHS" == *arm64* && "$ARCHS" == *x86_64* ]]
+          VTOOL_OUT="$(vtool -show-build dist/NanoParrot.app/Contents/MacOS/NanoParrot)"
+          echo "$VTOOL_OUT"
+          printf '%s\n' "$VTOOL_OUT" | awk '
+            /\(architecture x86_64\):/ { arch="x86_64" }
+            /\(architecture arm64\):/  { arch="arm64" }
+            $1 == "minos" { minos[arch] = $2; count++ }
+            END {
+              if (count != 2 || minos["x86_64"] != "14.0" || minos["arm64"] != "14.0") {
+                printf "Expected minos 14.0 on both slices, got count=%d x86_64=%s arm64=%s\n", count, minos["x86_64"], minos["arm64"] > "/dev/stderr"
+                exit 1
+              }
+            }
+          '
           (cd dist && shasum -a 256 -c "${ZIP}.sha256")
 
       - name: Extract release notes from CHANGELOG
         run: |
+          set -euo pipefail
           awk -v ver="$VERSION" '
-            $0 ~ "^## \\[" ver "\\]" { found=1; next }
             found && /^## \[/ { exit }
             found && /^\[.*\]: https?:\/\// { exit }
+            index($0, "## [" ver "]") == 1 && (length($0) == length("## [" ver "]") || substr($0, length("## [" ver "]") + 1, 1) == " ") { found=1; next }
             found { print }
           ' CHANGELOG.md | sed -e '/./,$!d' > /tmp/release-notes.md
 
@@ -67,16 +90,45 @@ jobs:
           fi
 
       - name: Publish GitHub Release
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if [[ -s /tmp/release-notes.md ]]; then
-            gh release view "$TAG" >/dev/null 2>&1 \
-              && { gh release upload "$TAG" dist/*.zip dist/*.sha256 --clobber && gh release edit "$TAG" --title "NanoParrot $TAG" --notes-file /tmp/release-notes.md; } \
-              || gh release create "$TAG" dist/*.zip dist/*.sha256 --title "NanoParrot $TAG" --notes-file /tmp/release-notes.md
-          else
-            gh release view "$TAG" >/dev/null 2>&1 \
-              && gh release upload "$TAG" dist/*.zip dist/*.sha256 --clobber \
-              || gh release create "$TAG" dist/*.zip dist/*.sha256 --title "NanoParrot $TAG" --generate-notes
-          fi
+          set -euo pipefail
+          ZIP="dist/NanoParrot-${TAG}-macos-universal.zip"
+          SHA="${ZIP}.sha256"
+          API_OUT="$(gh api -i "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" 2>&1)" && API_RC=0 || API_RC=$?
+          HTTP_STATUS="$(printf '%s\n' "$API_OUT" | awk 'NR==1 { sub(/\r$/, ""); if ($1 ~ /^HTTP\//) print $2 }')"
+
+          case "$HTTP_STATUS" in
+            200)
+              gh release upload "$TAG" "$ZIP" "$SHA" --clobber || exit $?
+              EDIT_ARGS=("$TAG" --title "NanoParrot $TAG")
+              if [[ "$VERSION" == *-* ]]; then
+                EDIT_ARGS+=(--prerelease)
+              else
+                EDIT_ARGS+=(--prerelease=false)
+              fi
+              if [[ -s /tmp/release-notes.md ]]; then
+                EDIT_ARGS+=(--notes-file /tmp/release-notes.md)
+              fi
+              gh release edit "${EDIT_ARGS[@]}" || exit $?
+              ;;
+            404)
+              CREATE_ARGS=("$TAG" "$ZIP" "$SHA" --title "NanoParrot $TAG")
+              if [[ "$VERSION" == *-* ]]; then
+                CREATE_ARGS+=(--prerelease --latest=false)
+              fi
+              if [[ -s /tmp/release-notes.md ]]; then
+                CREATE_ARGS+=(--notes-file /tmp/release-notes.md)
+              else
+                CREATE_ARGS+=(--generate-notes)
+              fi
+              gh release create "${CREATE_ARGS[@]}" || exit $?
+              ;;
+            *)
+              echo "Failed to query release ${TAG} (HTTP status: ${HTTP_STATUS:-unknown}, exit: ${API_RC})" >&2
+              printf '%s\n' "$API_OUT" >&2
+              exit 1
+              ;;
+          esac

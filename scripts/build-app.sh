@@ -13,11 +13,32 @@ for arg in "$@"; do
     esac
 done
 
-raw_version="${NANOPARROT_VERSION:-$(tr -d '[:space:]' < VERSION)}"
+if [[ -n "${NANOPARROT_VERSION+x}" ]]; then
+    if [[ "$NANOPARROT_VERSION" == *$'\n'* || "$NANOPARROT_VERSION" == *$'\r'* ]]; then
+        echo "Invalid multi-line NANOPARROT_VERSION" >&2
+        exit 1
+    fi
+    raw_version="$NANOPARROT_VERSION"
+else
+    line_count="$(awk 'END { print NR }' VERSION)"
+    if [[ "$line_count" -ne 1 ]]; then
+        echo "Invalid VERSION: expected single line, got ${line_count} lines" >&2
+        exit 1
+    fi
+    raw_version=""
+    IFS= read -r raw_version < VERSION || [[ -n "$raw_version" ]]
+    raw_version="${raw_version%$'\r'}"
+fi
+
 version="${raw_version#v}"
-if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
     echo "Invalid version: $raw_version" >&2
     exit 1
+fi
+base_version="${version%%-*}"
+display_version_entry=""
+if [[ "$version" == *-* ]]; then
+    display_version_entry=$'\n    <key>NanoParrotDisplayVersion</key><string>'"${version}"'</string>'
 fi
 
 if $universal; then
@@ -53,8 +74,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundleExecutable</key><string>NanoParrot</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>${version}</string>
-    <key>CFBundleVersion</key><string>${version}</string>
+    <key>CFBundleShortVersionString</key><string>${base_version}</string>
+    <key>CFBundleVersion</key><string>${base_version}</string>${display_version_entry}
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
