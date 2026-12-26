@@ -109,6 +109,8 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(DisplayMode.iconLatencyAndSpeed.title(samples, download: 1_200_000), "14ms ↓1.2M")
         samples[.proxy] = .disabled
         check("", .healthy)
+        XCTAssertEqual(Layer.allCases.map(\.chartMinScale), [40, 90, 450])
+        XCTAssertEqual(Layer.allCases.map(\.warningLimit), [80, 180, 900])
     }
 
     func testProxyDiscoveryAndWindow() {

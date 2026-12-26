@@ -4,6 +4,8 @@ public enum Layer: Int, CaseIterable, Sendable {
     case gateway, direct, proxy
 
     public var name: String { ["内网网关", "直连宽带", "代理出口"][rawValue] }
+    public var chartMinScale: Double { [40, 90, 450][rawValue] }
+    public var warningLimit: Double { limit }
     var label: String { ["Wi-Fi", "宽带", "代理"][rawValue] }
     var limit: Double { [80, 180, 900][rawValue] }
 }

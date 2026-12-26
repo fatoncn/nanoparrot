@@ -55,7 +55,8 @@ struct PopoverView: View {
             if let m = reading?.measurement {
                 Text(ms(m.avgLatencyMs))
                 Text("±\(ms(m.jitterMs))").foregroundStyle(.secondary).help("抖动（标准差）")
-                Text(String(format: "%.0f%%", m.loss)).foregroundStyle(m.loss >= 20 ? Color.red : .secondary)
+                Text(String(format: "%.0f%%", m.loss))
+                    .foregroundStyle(m.loss >= 20 ? Color.red : (m.loss > 0 ? Color.orange : .secondary))
                     .frame(minWidth: 36, alignment: .trailing).help("丢包率")
             }
         }
@@ -117,19 +118,27 @@ private struct Trends: View {
 
     private var plot: some View {
         let start = model.end.addingTimeInterval(-Double(model.window.rawValue))
-        let scale = max(1, (model.buckets.compactMap(\.average).max() ?? 0).rounded(.up))
-        return Chart(model.buckets, id: \.date) { bucket in
-            if bucket.loss > 0 {
-                BarMark(x: .value("时间", bucket.date), y: .value("丢包率", bucket.loss * scale / 100),
-                        width: .fixed(2))
-                    .foregroundStyle(.red.opacity(0.65))
-                    .accessibilityValue("\(bucket.loss.formatted())%")
+        let maxLatency = model.buckets.compactMap(\.average).max() ?? 0
+        let scale = max(model.layer.chartMinScale, (maxLatency * 1.15).rounded(.up))
+        return Chart {
+            if scale >= model.layer.warningLimit {
+                RuleMark(y: .value("告警阈值", model.layer.warningLimit))
+                    .foregroundStyle(Color.orange.opacity(0.45))
+                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
             }
-            if let latency = bucket.average {
-                LineMark(x: .value("时间", bucket.date), y: .value("延迟", latency))
-                    .foregroundStyle(.blue).lineStyle(StrokeStyle(lineWidth: 1.6))
-                PointMark(x: .value("时间", bucket.date), y: .value("延迟", latency))
-                    .foregroundStyle(.blue).symbolSize(model.buckets.count < 6 ? 15 : 3)
+            ForEach(model.buckets, id: \.date) { bucket in
+                if bucket.loss > 0 {
+                    BarMark(x: .value("时间", bucket.date), y: .value("丢包率", bucket.loss * scale / 100),
+                            width: .fixed(2))
+                        .foregroundStyle(.red.opacity(0.65))
+                        .accessibilityValue("\(bucket.loss.formatted())%")
+                }
+                if let latency = bucket.average {
+                    LineMark(x: .value("时间", bucket.date), y: .value("延迟", latency))
+                        .foregroundStyle(.blue).lineStyle(StrokeStyle(lineWidth: 1.6))
+                    PointMark(x: .value("时间", bucket.date), y: .value("延迟", latency))
+                        .foregroundStyle(.blue).symbolSize(model.buckets.count < 6 ? 15 : 3)
+                }
             }
         }
         .chartXScale(domain: start...model.end)
