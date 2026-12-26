@@ -268,8 +268,8 @@ public struct SystemMetrics {
             swapTotal = swap.xsu_total
         }
         memoryPressure = pressureReader()
-        if recordAlert && hasCPUDiff {
-            systemAlert = alertTracker.update(cpu: cpu, memoryPressure: memoryPressure)
+        if recordAlert {
+            systemAlert = alertTracker.update(cpu: hasCPUDiff ? cpu : 0, memoryPressure: memoryPressure)
         }
 
         let now = ProcessInfo.processInfo.systemUptime

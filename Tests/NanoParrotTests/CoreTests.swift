@@ -135,6 +135,59 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(mock.pingCalls, 6)
         XCTAssertEqual(afterWake[.gateway]?.measurement?.loss, 0)
         XCTAssertEqual(afterWake[.direct]?.measurement?.loss, 0)
+
+        // discardPendingInterval drops buffered pre-sleep interval samples so they cannot leak into post-wake writes
+        mock.lock.withLock {
+            mock.now = mock.now.addingTimeInterval(3)
+            mock.rtt = nil
+        }
+        _ = await gapProber.probe(direct: "223.5.5.5", proxy: .disabled, url: NetworkProber.defaultURL)
+        await gapProber.discardPendingInterval()
+        mock.lock.withLock {
+            mock.now = mock.now.addingTimeInterval(3)
+            mock.rtt = 11
+        }
+        _ = await gapProber.probe(direct: "223.5.5.5", proxy: .disabled, url: NetworkProber.defaultURL)
+        let cleanDrained = await gapProber.drainIntervalReadings()
+        XCTAssertEqual(cleanDrained[.gateway]?.measurement?.loss, 0)
+        XCTAssertEqual(cleanDrained[.direct]?.measurement?.loss, 0)
+
+        // Pure predicates: shouldRecordHistory (including wall-clock rollback) & isProbeInterruptedBySleep
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        XCTAssertTrue(NetworkProber.shouldRecordHistory(
+            manual: false, wake: false, hasRecordedInitial: false, now: t0, lastRecordAt: t0
+        ))
+        XCTAssertFalse(NetworkProber.shouldRecordHistory(
+            manual: false, wake: false, hasRecordedInitial: true, now: t0.addingTimeInterval(14.4), lastRecordAt: t0
+        ))
+        XCTAssertTrue(NetworkProber.shouldRecordHistory(
+            manual: false, wake: false, hasRecordedInitial: true, now: t0.addingTimeInterval(14.5), lastRecordAt: t0
+        ))
+        XCTAssertTrue(NetworkProber.shouldRecordHistory(
+            manual: false, wake: false, hasRecordedInitial: true, now: t0.addingTimeInterval(-3600), lastRecordAt: t0
+        ))
+        XCTAssertTrue(NetworkProber.shouldRecordHistory(
+            manual: true, wake: false, hasRecordedInitial: true, now: t0.addingTimeInterval(1), lastRecordAt: t0
+        ))
+        XCTAssertTrue(NetworkProber.shouldRecordHistory(
+            manual: false, wake: true, hasRecordedInitial: true, now: t0.addingTimeInterval(1), lastRecordAt: t0
+        ))
+
+        XCTAssertFalse(NetworkProber.isProbeInterruptedBySleep(
+            generation: 2, currentGeneration: 2, wake: false, startedAt: t0, now: t0.addingTimeInterval(2.5)
+        ))
+        XCTAssertTrue(NetworkProber.isProbeInterruptedBySleep(
+            generation: 1, currentGeneration: 2, wake: false, startedAt: t0, now: t0.addingTimeInterval(1)
+        ))
+        XCTAssertTrue(NetworkProber.isProbeInterruptedBySleep(
+            generation: 2, currentGeneration: 2, wake: false, startedAt: t0, now: t0.addingTimeInterval(20.1)
+        ))
+        XCTAssertFalse(NetworkProber.isProbeInterruptedBySleep(
+            generation: 2, currentGeneration: 2, wake: true, startedAt: t0, now: t0.addingTimeInterval(25)
+        ))
+        XCTAssertTrue(NetworkProber.isProbeInterruptedBySleep(
+            generation: 2, currentGeneration: 2, wake: false, startedAt: t0, now: t0.addingTimeInterval(-5)
+        ))
     }
 
     func testPriorityAndTitles() {
@@ -390,13 +443,39 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(SystemMetrics.delta(20, .max - 4), 25)
         XCTAssertEqual(SystemMetrics.delta(0, 10000), 0)
         var wall = Date(timeIntervalSince1970: 1_700_000_000)
-        var metrics = SystemMetrics(wallClock: { wall })
-        metrics.sample()
+        var simulatedPressure = 4
+        var metrics = SystemMetrics(wallClock: { wall }, pressureReader: { simulatedPressure })
+        metrics.sample(recordAlert: false)
+        // Feed 4 consecutive 1s samples of critical memoryPressure: 4 -> streak reaches 4 (not yet alerting)
+        for _ in 0..<4 {
+            wall = wall.addingTimeInterval(1)
+            metrics.sample()
+            XCTAssertNil(metrics.systemAlert)
+        }
+        // Without a >5s gap, a 5th sample WOULD trigger .memoryCritical (proves test fails if reset is removed)
+        var control = metrics
         wall = wall.addingTimeInterval(1)
+        control.sample()
+        XCTAssertEqual(control.systemAlert, .memoryCritical)
+
+        // Advance wall clock by 6s (>5s sleep gap from t+4 to t+10) on metrics -> resets streak so 5th sample stays nil
+        wall = wall.addingTimeInterval(5) // total +6s since metrics's last sample at t+4
         metrics.sample()
+        XCTAssertNil(metrics.systemAlert)
         XCTAssertTrue((0...100).contains(metrics.cpu))
-        // Simulate >5s sleep gap -> baseline resets cleanly without spurious diff
-        wall = wall.addingTimeInterval(10)
+
+        // Feed 4 more 1s samples of memoryPressure: 4 (making 5 consecutive post-wake samples) -> triggers .memoryCritical
+        for i in 1...4 {
+            wall = wall.addingTimeInterval(1)
+            metrics.sample()
+            if i < 4 {
+                XCTAssertNil(metrics.systemAlert)
+            } else {
+                XCTAssertEqual(metrics.systemAlert, .memoryCritical)
+            }
+        }
+        simulatedPressure = 1
+        wall = wall.addingTimeInterval(1)
         metrics.sample()
         XCTAssertNil(metrics.systemAlert)
         XCTAssertGreaterThan(metrics.memoryTotal, 0)
@@ -441,13 +520,32 @@ final class CoreTests: XCTestCase {
         XCTAssertFalse(metrics.cpuProcessesReady) // Baseline established on first scan
         XCTAssertFalse(metrics.topMemoryProcesses.isEmpty)
         Thread.sleep(forTimeInterval: 0.06)
-        // Burn a tiny bit of CPU so current process has measurable ticks
         var spin = 0
-        for i in 0..<50_000 { spin &+= i }
+        for i in 0..<80_000 { spin &+= i }
         XCTAssertNotEqual(spin, -1)
         metrics.sampleProcesses(includeCPU: true, includeMemory: true, appNames: [getpid(): "NanoParrotTests"])
         XCTAssertTrue(metrics.cpuProcessesReady)
-        metrics.clearProcessBaseline()
+        XCTAssertFalse(metrics.topMemoryProcesses.isEmpty)
+
+        // clearCPUBaseline clears CPU readiness/list while preserving topMemoryProcesses
+        metrics.clearCPUBaseline()
+        XCTAssertFalse(metrics.cpuProcessesReady)
+        XCTAssertTrue(metrics.topCPUProcesses.isEmpty)
+        XCTAssertFalse(metrics.topMemoryProcesses.isEmpty)
+
+        // Re-establish cpuProcessesReady == true, verify <=5s gap keeps it, and >5s sleep gap resets it
+        metrics.sampleProcesses(includeCPU: true, includeMemory: true, appNames: [getpid(): "NanoParrotTests"])
+        Thread.sleep(forTimeInterval: 0.06)
+        for i in 0..<80_000 { spin &+= i }
+        metrics.sampleProcesses(includeCPU: true, includeMemory: true, appNames: [getpid(): "NanoParrotTests"])
+        XCTAssertTrue(metrics.cpuProcessesReady)
+
+        wall = wall.addingTimeInterval(5) // Exactly 5.0s (not > 5s) -> preserved
+        metrics.sample()
+        XCTAssertTrue(metrics.cpuProcessesReady)
+
+        wall = wall.addingTimeInterval(6) // > 5s sleep gap -> automatically resets process baseline
+        metrics.sample()
         XCTAssertFalse(metrics.cpuProcessesReady)
         XCTAssertTrue(metrics.topCPUProcesses.isEmpty)
         XCTAssertTrue(metrics.topMemoryProcesses.isEmpty)
