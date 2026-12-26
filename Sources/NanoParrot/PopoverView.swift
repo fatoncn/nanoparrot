@@ -156,9 +156,10 @@ private struct SystemCard: View {
                 Text("缓存 \(SystemMetrics.formatBytesCompact(metrics.memoryCache)) · 交换 \(SystemMetrics.formatBytesCompact(metrics.swapUsed))")
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 4)
-                Text("压力\(metrics.memoryPressureLabel)").foregroundStyle(pressureColor)
+                Text(metrics.memoryPressureSummary).foregroundStyle(pressureColor)
             }
             .lineLimit(1)
+            .minimumScaleFactor(0.85)
             if !metrics.topMemoryProcesses.isEmpty {
                 processRows(metrics.topMemoryProcesses)
             }

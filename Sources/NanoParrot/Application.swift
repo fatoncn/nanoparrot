@@ -32,7 +32,9 @@ final class LiveMetrics: ObservableObject {
     var swapUsed: UInt64 { current.swapUsed }
     var swapTotal: UInt64 { current.swapTotal }
     var memoryPressure: Int { current.memoryPressure }
+    var memoryPressurePercent: Int { current.memoryPressurePercent }
     var memoryPressureLabel: String { current.memoryPressureLabel }
+    var memoryPressureSummary: String { current.memoryPressureSummary }
     var memoryUsage: Double { current.memoryUsage }
     var topMemoryProcesses: [ProcessUsage] { current.topMemoryProcesses }
     var diskUsed: UInt64 { current.diskUsed }

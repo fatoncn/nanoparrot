@@ -500,7 +500,17 @@ final class CoreTests: XCTestCase {
         )
         XCTAssertTrue((0...1).contains(metrics.memoryUsage))
         XCTAssertGreaterThanOrEqual(metrics.memoryPressure, 1)
+        XCTAssertTrue((0...100).contains(metrics.memoryPressurePercent))
         XCTAssertTrue(["正常", "警告", "严重"].contains(metrics.memoryPressureLabel))
+        XCTAssertEqual(
+            metrics.memoryPressureSummary,
+            SystemMetrics.formatMemoryPressure(percent: metrics.memoryPressurePercent, level: metrics.memoryPressure)
+        )
+        XCTAssertEqual(SystemMetrics.formatMemoryPressure(percent: 32, level: 1), "压力 32% · 正常")
+        XCTAssertEqual(SystemMetrics.formatMemoryPressure(percent: 68, level: 2), "压力 68% · 警告")
+        XCTAssertEqual(SystemMetrics.formatMemoryPressure(percent: 90, level: 4), "压力 90% · 严重")
+        XCTAssertEqual(SystemMetrics.formatMemoryPressure(percent: -5, level: 1), "压力 0% · 正常")
+        XCTAssertEqual(SystemMetrics.formatMemoryPressure(percent: 120, level: 4), "压力 100% · 严重")
         XCTAssertGreaterThan(metrics.diskTotal, 0)
         XCTAssertEqual(metrics.diskUsed + metrics.diskAvailable, metrics.diskTotal)
         XCTAssertEqual(metrics.diskStrictAvailable + metrics.diskPurgeable, metrics.diskAvailable)

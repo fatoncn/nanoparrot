@@ -37,6 +37,7 @@ public struct SystemMetrics {
     public private(set) var swapUsed: UInt64 = 0
     public private(set) var swapTotal: UInt64 = 0
     public private(set) var memoryPressure = 1
+    public private(set) var memoryPressurePercent: Int = 0
     public private(set) var topMemoryProcesses: [ProcessUsage] = []
     public private(set) var diskUsed: UInt64 = 0
     public private(set) var diskAvailable: UInt64 = 0
@@ -62,6 +63,10 @@ public struct SystemMetrics {
 
     public var memoryPressureLabel: String {
         memoryPressure >= 4 ? "严重" : (memoryPressure >= 2 ? "警告" : "正常")
+    }
+
+    public var memoryPressureSummary: String {
+        Self.formatMemoryPressure(percent: memoryPressurePercent, level: memoryPressure)
     }
 
     public var diskUsage: Double {
@@ -118,6 +123,11 @@ public struct SystemMetrics {
     public static func fps(cpu: Double) -> Double {
         let clamped = min(100, max(0, cpu))
         return 4.0 + 16.0 * pow(clamped / 100, 0.65)
+    }
+
+    public static func formatMemoryPressure(percent: Int, level: Int) -> String {
+        let label = level >= 4 ? "严重" : (level >= 2 ? "警告" : "正常")
+        return "压力 \(min(100, max(0, percent)))% · \(label)"
     }
 
     public static func formatMemory(used: UInt64, total: UInt64) -> String {
@@ -268,6 +278,7 @@ public struct SystemMetrics {
             swapTotal = swap.xsu_total
         }
         memoryPressure = pressureReader()
+        memoryPressurePercent = Self.readMemoryPressurePercent(fallbackLevel: memoryPressure)
         if recordAlert {
             systemAlert = alertTracker.update(cpu: hasCPUDiff ? cpu : nil, memoryPressure: memoryPressure)
         }
@@ -474,5 +485,15 @@ public struct SystemMetrics {
             return Int(level)
         }
         return 1
+    }
+
+    private static func readMemoryPressurePercent(fallbackLevel: Int) -> Int {
+        var freeLevel: Int32 = -1
+        var size = MemoryLayout<Int32>.size
+        if sysctlbyname("kern.memorystatus_level", &freeLevel, &size, nil, 0) == 0,
+           (0...100).contains(freeLevel) {
+            return min(100, max(0, 100 - Int(freeLevel)))
+        }
+        return fallbackLevel >= 4 ? 90 : (fallbackLevel >= 2 ? 65 : 25)
     }
 }
