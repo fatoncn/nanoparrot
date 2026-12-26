@@ -1,42 +1,175 @@
-# NanoParrot
+<div align="center">
+  <img src="docs/images/parrot-logo.png" width="88" alt="NanoParrot">
 
-Minimalist native macOS menu bar app combining an animated cute parrot head with collapsible CPU / Memory / Disk system metrics and 3-layer LAN / ISP / Proxy network health monitoring.
+  # NanoParrot
 
-极简原生 macOS 顶部菜单栏开源工具：一只随系统节奏律动的可爱风动态鹦鹉头，兼顾可折叠展开的 CPU / 内存 / 硬盘细项与内网网关、直连宽带、代理出口三层网络健康度实时监控。
+  **极简原生 macOS 菜单栏系统与三层网络健康监控小工具**
 
-## Features / 核心特性
+  平时只是顶部一只随负载轻轻点头的玄凤鹦鹉；断网、掉代理或内存吃紧时，一眼告诉你卡在哪一层。
 
-- **Cute Dynamic Parrot Head / 可爱风动态鹦鹉头**：平时在菜单栏仅展示可爱风动态鹦鹉头，律动帧率（`4–20 FPS`）随 CPU 负载平滑加速；当网络异常或系统处于严重级内存压力 / CPU 持续满载时自动切换警示表情，并浮现 2–3 字极简告警。
-- **Collapsible CPU · Memory · Disk Card / 可折叠系统资源细项卡片**：弹窗上部实时展示 **CPU、内存、硬盘** 占用与压力，默认收起、支持逐行独立点击展开主流细项——CPU（用户/系统/空闲占比、系统负载与按需 Top 3 进程）、内存（应用/联动/压缩/缓存/交换、内核压力等级与按需 Top 3 进程）、硬盘（内置盘实际空闲/可清除/可用空间与已挂载本地外置盘）。
-- **Unified 3-Layer Network Health & History / 三层网络健康定位与历史趋势**：下部单一网络区实时监测**内网网关（LAN）**、**直连宽带（ISP）**与**代理出口（Proxy）**三层延迟、抖动与近 1 分钟滑动丢包率，展示实时上下行速率与 `15m / 1h / 24h / 7d` SQLite 本地 30 天滚动历史趋势图；存在网络故障层时打开弹窗自动切至该层。
-- **Pure Native Swift, Zero Dependencies / 纯原生零依赖**：完全基于 `Swift + AppKit/SwiftUI + Swift Charts + SQLite3 + Darwin/libproc` 构建，不引入第三方依赖、WebView / Electron，系统指标采集零外部子进程，弹窗关闭时后台按需停止进程扫描以保持低能耗。
+  <p>
+    <a href="https://github.com/fatoncn/nanoparrot/releases/latest"><img src="https://img.shields.io/github/v/release/fatoncn/nanoparrot?label=Release&color=F59E0B" alt="GitHub Release"></a>
+    <img src="https://img.shields.io/badge/macOS-14%2B%20(Apple%20Silicon%20%26%20Intel)-111827" alt="macOS 14+ Universal">
+    <img src="https://img.shields.io/badge/Swift-5.10%2B-F05138" alt="Swift 5.10+">
+    <img src="https://img.shields.io/badge/%E4%BE%9D%E8%B5%96-%E9%9B%B6%E7%AC%AC%E4%B8%89%E6%96%B9%E4%BE%9D%E8%B5%96-10B981" alt="零第三方依赖">
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-3B82F6" alt="MIT License"></a>
+  </p>
 
-## Privacy / 隐私与安全
+  <p>
+    <strong>简体中文</strong> | <a href="./README_EN.md">English</a> | <a href="./CHANGELOG.md">更新日志 (CHANGELOG)</a>
+  </p>
 
-- 所有探测与统计数据仅保存在本地（`~/Library/Application Support/NanoParrot/`），不上传任何遥测或配置。
-- 默认网关、系统代理与已挂载卷均在运行时动态读取本机状态，仓库内不包含任何个人网络地址、卷名或凭证。
+  <p>
+    <img src="docs/images/menubar-preview.png" width="680" alt="NanoParrot 菜单栏平时静默与异常告警对比">
+  </p>
 
-## 构建与运行
+  <p>
+    <img src="docs/images/popover-collapsed.png" width="330" alt="NanoParrot 默认极简收起态" valign="top">
+    &nbsp;&nbsp;
+    <img src="docs/images/popover-expanded.png" width="330" alt="NanoParrot 按需展开细项与故障层自动定位态" valign="top">
+  </p>
+</div>
 
-需要 macOS 14 或更新版本，以及带 Swift 5.10 或更新版本的 Xcode 工具链。在仓库根目录执行以下命令。
+---
+
+## 为什么做 NanoParrot
+
+1. **拒绝菜单栏常驻数字焦虑**：多数监控工具把一长串 CPU、内存、上下行速率常年铺满刘海屏右侧。NanoParrot 默认采用**「平时静默、异常露头」**策略——健康时只有一只 `4–20 FPS` 随负载律动的小鹦鹉，出问题时才切换炸毛警示表情并浮现 `代理断`、`内存`、`CPU`、`宽带` 等 2–3 个字符的极简标签。
+2. **「网页打不开」一眼定责哪一层**：只看总网速无法区分是路由器 Wi-Fi 抖动、运营商宽带断流，还是本地代理节点超时。NanoParrot 同时独立探测**内网网关 · 直连宽带 · 系统代理**三层，当最高优先级告警归因于某网络层时点开弹窗自动聚焦该层，并配合本地保留 30 天历史、可查看最长 7 天多窗口趋势图回溯抖动与丢包。
+3. **纯原生零依赖、收起即低功耗**：100% 基于 macOS 系统内置框架（`AppKit/SwiftUI + Swift Charts + SQLite3 + Darwin/libproc`）编写，无任何第三方包、无 Electron/WebView；Top 3 高占用进程仅在弹窗打开且对应行展开时按需采样，收起弹窗即零额外进程扫描。
+
+## 安装与快速开始
+
+支持 **macOS 14.0（Sonoma）及更高版本**，原生通用二进制同时兼容 **Apple Silicon（M 系列）与 Intel** 芯片。
+
+### 方式一：直接下载安装包（推荐，免编译）
+
+1. 前往官方 [**GitHub Releases**](https://github.com/fatoncn/nanoparrot/releases/latest) 下载最新版本的 `NanoParrot-v*-macos-universal.zip` 与同名 `.sha256` 校验文件，并在下载目录核对 SHA-256 校验和确认来源完整一致：
 
 ```sh
-swift build
-swift test
-./scripts/build-app.sh
-open dist/NanoParrot.app
+shasum -a 256 -c NanoParrot-v*-macos-universal.zip.sha256
 ```
 
-打包脚本使用本机临时签名。启动后点菜单栏的鹦鹉头查看实时资源与网络趋势，点击 CPU / 内存 / 硬盘各行可展开细项，展开底部「设置」调整显示方式、探测目标和登录项。启用登录项前，建议先将应用移到「应用程序」并从那里启动。
+2. 解压后将 `NanoParrot.app` 拖入 `/Applications`（**应用程序**）目录。
+3. **首次启动说明**：开源发行包采用本地临时签名（Ad-hoc Signing），未购买付费 Apple Developer ID 证书与公证（Notarization）。浏览器下载带有隔离标记（Quarantine）的应用首次双击时，若 macOS 提示「未打开」或「无法验证开发者」，请先确认安装包来自官方 GitHub Releases 且 `.sha256` 校验通过，随后**优先推荐在系统设置中放行**：前往「**系统设置 → 隐私与安全性**」滑到底部，点击 NanoParrot 右侧的「**仍要打开**」（首次放行后，后续启动与开机自启均无需重复操作）。
+4. 若确认官方来源与 `.sha256` 校验无误后更习惯终端操作，也可手动移除应用包扩展属性后启动（注意：`xattr -cr /Applications/NanoParrot.app` 会递归清除该应用包上的全部扩展属性，含浏览器下载附加的 `com.apple.quarantine` 隔离属性）：
 
-## 如何读数
+```sh
+xattr -cr /Applications/NanoParrot.app && open /Applications/NanoParrot.app
+```
 
-- **错峰连续采样与超时预算**：启动首轮及手动刷新时，先向默认 IPv4 网关顺序发 3 个单包 ICMP（`ping -n -q -c 1 -W 800`），完成后再向直连目标（默认 `223.5.5.5`）顺序发 3 个单包；常规周期每 3 秒按「网关 1 包 → 直连 1 包」错峰顺序探测，避免本地 Wi-Fi 突发队列。ICMP 不经过系统 HTTP/SOCKS 代理，仍受 VPN/TUN 路由和防火墙影响；目标禁 ICMP 也会显示断开。
-- **系统代理探测**：自动模式依次查找系统 HTTPS、HTTP、SOCKS 代理，手动模式接受 HTTP 代理；仅配置 PAC 或未启用代理时跳过第三层。启用后按端点与目标复用内存态 `URLSession`（请求超时 `2.2s`、资源超时 `2.5s`）访问 `https://www.gstatic.com/generate_204`（首轮/刷新顺序 3 次，常规每 3 秒 1 次），并提取真实 HTTP 事务往返 RTT（不含冷 TLS 握手）。可通过 `UserDefaults` 的 `probeURL` 指定其他返回 204 的 HTTPS 网址。
-- **滑动窗口、独立落盘与睡眠隔离**：三层各自维护容量 20（约 1 分钟）的实时滑动窗口——延迟与 `±` 抖动（总体标准差）取窗口内最近至多 5 个成功样本，实时丢包率取窗口内失败占比，全部失败或最近连续 3 次失败立即判断开。每约 15 秒墙钟间隔将本段独立累积样本写入一次本地 `history.sqlite3`（不跨区间重复涂抹前序滑窗丢包）；系统睡眠唤醒或长采样间隙后自动清空睡前旧样本与告警基线并重采新鲜数据。
-- **极简告警优先级**：顶部菜单栏外露文案固定 2–3 字，按优先级依次为：网络断开（`内网断` → `宽带断` → `代理断`）> 内存严重压力（内核等级 `>= 4` 连续 5 秒，外露 `内存`）> CPU 持续满载（30 秒均值 `>= 92%` 且近 5 秒 `>= 85%`，带 `< 85%` / 近 5 秒 `< 75%` 滞回恢复，外露 `CPU`）> 网络劣化（任一层丢包 `>= 20%` 或内网/宽带/代理延迟分别达到 `80 / 180 / 900ms`，外露 `内网` → `宽带` → `代理`）。
-- **网速与图表**：网速合计活动 `en*` 接口字节差分（`K / M / G` 为十进制字节/秒）。历史图蓝线为平均延迟（左轴，带健康保底刻度与橙色告警阈值虚线），红柱为区间丢包率（右轴）。
+### 方式二：从源码编译安装
 
-## License
+需安装带 Swift 5.10+ 的 Xcode 或 Command Line Tools：
 
-[MIT](./LICENSE)
+```sh
+git clone https://github.com/fatoncn/nanoparrot.git
+cd nanoparrot
+
+# 快速构建当前芯片架构应用包并安装到「应用程序」
+./scripts/build-app.sh
+cp -R dist/NanoParrot.app /Applications/
+open /Applications/NanoParrot.app
+```
+
+如需在本机打包与 GitHub Release 一致的双架构通用发行包（`.zip` + `.sha256`）及运行单元测试：
+
+```sh
+swift test
+./scripts/build-app.sh --universal
+```
+
+## 核心功能一览
+
+- **动态玄凤鹦鹉头与极简外露告警**
+  - 微侧脸白脸实心双豆眼矢量绘制，律动帧率按 `4–20 FPS` 随 CPU 占用平滑加速，每隔 `5–10 秒` 自然眨眼。
+  - 默认「**仅异常**」模式零文字打扰；也可在底部设置中一键切换为常驻显示「**延迟**」或「**延迟+网速**」。
+- **可折叠 CPU · 内存 · 硬盘主流细项**
+  - 默认收起只看三根核心进度条；点击任意一行即可独立展开细项（展开偏好自动记忆）：
+    - **CPU**：用户 / 系统 / 空闲占比、`1 / 5 / 15 分钟`系统负载（Load Average）与按需 Top 3 进程。
+    - **内存**：应用 / 联动（Wired）/ 压缩、缓存 / 交换（Swap）、结合内核 `100 - kern.memorystatus_level` 与压力等级计算的 **`压力 xx% · 正常/警告/严重`** 状态指示，以及按需 Top 3 物理内存进程。
+    - **硬盘**：内置盘实际空闲 / 可清除（Purgeable）/ 可用空间拆解，以及自动识别已挂载的本地外置硬盘容量。
+- **三层网络健康定责与本地多窗口趋势图**
+  - 同一面板并列展示**内网**、**宽带**、**代理**延迟与状态圆点，自动汇总活动 `en*` 网卡实时上下行速率。
+  - 每约 `15 秒` 将独立区间样本写入本地 SQLite WAL 数据库（不跨区间重复涂抹滑窗旧丢包），本地自动滚动保留 `30 天` 历史，可查看最长 `7 天`（`15分 / 1小时 / 24小时 / 7天`）的平均延迟（左轴蓝线）与丢包率（右轴红柱）多窗口趋势图。
+  - **故障层自动切层与唤醒隔离**：当当前最高优先级告警归因于某一网络层时，点击菜单栏图标打开弹窗会自动切到该故障层；系统睡眠唤醒、长采样间隙或墙钟回拨时，自动重置对应的探测窗口与资源告警基线。
+- **无下拉框顺滑内联设置与开机自启**
+  - 全内联分段控件配置菜单栏显示方式、直连探测目标、系统代理模式（自动 / 手动 HTTP / 关闭）与 `SMAppService` 登录时启动；点击弹窗外部或切换前台应用立即收起弹窗。
+
+## 三层探测机制与菜单栏告警口径
+
+### 三层网络探测机制
+
+每 `3 秒` 执行一轮探测（启动首轮、手动刷新及睡眠唤醒时各连续采样 `3 次` 快速建窗；常规周期每轮各 `1 次`，网关与直连错峰顺序发包以避免本地 Wi-Fi 突发队列）：
+
+| 层级 | 探测目标发现方式 | 探测协议与超时预算 | 实时滑窗与状态判定 |
+| :--- | :--- | :--- | :--- |
+| **内网**（LAN） | 运行时每 `60s` 从系统默认路由（`route -n get default`）动态提取 IPv4 默认网关 | 单包 ICMP（`ping -n -q -c 1 -W 800`，超时 `800ms`），不经过系统代理 | 容量 `20`（约 1 分钟）算丢包率；平均延迟与 `±` 抖动取最近至多 `5` 个成功样本 |
+| **宽带**（ISP） | 默认公网地址 `223.5.5.5`（可在弹窗设置中自定义任意主机或 IPv4） | 与内网网关错峰顺序发送单包 ICMP（超时 `800ms`），显式绕过系统代理 | 窗口全败或最近**连续 `3` 次失败**判定`断`；丢包 `>= 20%` 或延迟 `>= 180ms`（内网 `>= 80ms`）判定劣化 |
+| **代理**（Proxy） | 通过 `SCDynamicStore` 自动发现系统显式 `HTTPS → HTTP → SOCKS` 代理；支持手动指定 HTTP 代理或关闭 | 复用内存态温连接 `URLSession` 访问 `https://www.gstatic.com/generate_204`（请求超时 `2.2s` / 资源超时 `2.5s`），优先提取 HTTP 事务 RTT（不含冷 TLS 握手，指标缺失时回退单次请求总耗时） | 未开系统代理或仅配 PAC 时自动显示`未开`且不告警；连续 `3` 次失败判`断`，丢包 `>= 20%` 或延迟 `>= 900ms` 判定劣化 |
+
+> 高级自定义：如需将代理层探测网址替换为其他返回 `204` 的 HTTPS 地址（如 `https://cp.cloudflare.com/generate_204`），可执行 `defaults write com.fatoncn.nanoparrot probeURL "https://cp.cloudflare.com/generate_204"`。
+
+### 顶部菜单栏极简告警优先级
+
+菜单栏异常外露文案严格控制在 **2–3 个字符**，按以下优先级从高到低判定：
+
+| 优先级 | 故障类别 | 触发条件 | 恢复 / 滞回条件 | 图标状态 | 菜单栏文案 |
+| :---: | :--- | :--- | :--- | :--- | :--- |
+| **1** | **网络断开** | 任一已启用层级滑窗丢包 `100%` 或最近连续 `3` 次探测失败（按 内网 → 宽带 → 代理 顺序定责） | 最新探测恢复成功 | 红色炸毛警示 | `内网断` / `宽带断` / `代理断` |
+| **2** | **内存严重压力** | 每秒采样连续 `5` 次（约 5 秒）内核压力等级 `kern.memorystatus_vm_pressure_level >= 4` | 内核压力等级回落至 `< 4` | 红色炸毛警示 | `内存` |
+| **3** | **CPU 持续满载** | 近 `30 秒` 均值 `>= 92%` **且** 近 `5 秒` 均值 `>= 85%` | 近 `30 秒` 均值 `< 85%` **或** 近 `5 秒` 均值 `< 75%` | 橙色炸毛警示 | `CPU` |
+| **4** | **网络劣化** | 任一已启用层级近 1 分钟丢包 `>= 20%`，或平均延迟达到 `80ms`（内网）/ `180ms`（宽带）/ `900ms`（代理） | 丢包 `< 20%` 且平均延迟低于对应阈值 | 橙色炸毛警示 | `内网` / `宽带` / `代理` |
+
+## 架构、版本发版与目录结构
+
+### 纯原生技术栈
+
+- **界面与图表**：`AppKit`（`NSStatusItem` + `NSPopover`、`LSUIElement` 无 Dock 图标常驻）、`SwiftUI`、`Swift Charts`
+- **系统采集与持久化**：`Darwin` / `Mach`（`host_processor_info`、`host_statistics64`、`sysctl`、`getifaddrs`）、`libproc`（`proc_listallpids`、`proc_pid_rusage`）、系统内置 `SQLite3`（WAL 模式）、`SystemConfiguration`（`SCDynamicStore`）、`ServiceManagement`（`SMAppService`）
+
+### 目录结构
+
+```text
+nanoparrot/
+├── VERSION                         # 单一版本号真源（单行 SemVer，如 0.1.0）
+├── CHANGELOG.md                    # 版本更新日志（Keep a Changelog 规范）
+├── Package.swift                   # 纯原生 SwiftPM 清单（零第三方依赖）
+├── Sources/
+│   ├── NanoParrotCore/             # 核心监控、三层探测、SQLite 历史与矢量图标渲染库
+│   └── NanoParrot/                 # 菜单栏宿主生命周期与 SwiftUI 弹窗视图
+├── Tests/
+│   └── NanoParrotTests/            # 采样窗口、告警滞回、SQLite 聚合与图标帧单测
+├── scripts/
+│   ├── generate-icon.swift         # 原生生成 AppIcon.icns 与高清文档图标
+│   └── build-app.sh                # 本地打包签名与 --universal 通用发行包脚本
+└── .github/workflows/release.yml   # Git Tag 触发的自动化测试与 GitHub Release 工作流
+```
+
+### 版本与发版约定
+
+仓库以根目录 `VERSION` 作为唯一版本号真源：`scripts/build-app.sh` 自动从中读取版本号写入 `Info.plist` 并生成 `AppIcon.icns`。维护者更新 `VERSION` 与 `CHANGELOG.md` 并合入 `main` 后，推送匹配的 `vX.Y.Z` 标签（例如 `git tag v0.1.0 && git push origin v0.1.0`），GitHub Actions 即会自动跑通全套单测、构建 `arm64 + x86_64`（`minos 14.0`）通用 `.zip` 与 `.sha256` 校验文件，并提取对应 `CHANGELOG.md` 章节发布 GitHub Release。
+
+## 隐私承诺、本地数据与彻底卸载
+
+- **零遥测、零隐私上传**：NanoParrot 不包含任何统计分析 SDK、崩溃上报或云端同步；除向本机默认网关、所选公网直连地址（默认 `223.5.5.5`）及返回 `204` 的标准连通性探针发起只读连通探测外，不发送任何网络请求。
+- **本地存储路径**：
+  - 30 天滚动网络采样历史库：`~/Library/Application Support/NanoParrot/history.sqlite3`
+  - 界面与探测偏好项：`~/Library/Preferences/com.fatoncn.nanoparrot.plist`
+- **三行命令彻底卸载**（注：下方文件清理命令不会显式向 `SMAppService` 注销登录项；若曾开启「登录时启动」，建议先在弹窗「设置」中关闭该开关再执行卸载）：
+
+```sh
+osascript -e 'tell application "NanoParrot" to quit' 2>/dev/null || killall NanoParrot 2>/dev/null || true
+rm -rf /Applications/NanoParrot.app "$HOME/Library/Application Support/NanoParrot"
+defaults delete com.fatoncn.nanoparrot 2>/dev/null || true
+```
+
+## 已知边界
+
+- **ICMP 路由与防火墙策略**：内网与宽带层基于系统 `ping` 发送单包 ICMP。若所连网络或目标主机禁用了 ICMP 回显，对应层级会提示断开，可在「设置」中将直连目标改为当前网络允许 ping 的公网地址（如 `1.1.1.1`）。
+- **TUN 虚拟网卡与 PAC 自动代理**：当 VPN 或代理客户端开启全局 TUN 模式接管默认路由且未暴露常规 IPv4 网关地址时，内网网关层可能显示无有效路由；代理自动模式读取系统显式配置的 HTTP / HTTPS / SOCKS 代理端口，不执行 PAC 脚本解析（仅使用 PAC 时可在设置中手动填入本地 HTTP 代理端口）。
+- **本地临时签名与首次打开提示**：发行包采用本地临时签名（Ad-hoc Signing），浏览器下载后首次运行若触发系统安全提示，请先核对官方 Releases `.sha256` 校验和，再通过「系统设置 → 隐私与安全性 → 仍要打开」放行（或按上方安装说明用 `xattr -cr` 清除该应用包的扩展属性）。
+
+## 开源协议
+
+本项目基于 [MIT License](./LICENSE) 开源。

@@ -9,6 +9,16 @@ private func ms(_ value: Double?) -> String {
 }
 
 struct PopoverView: View {
+    private static let appVersion: String = {
+        for key in ["NanoParrotDisplayVersion", "CFBundleShortVersionString"] {
+            if let raw = (Bundle.main.object(forInfoDictionaryKey: key) as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                return raw
+            }
+        }
+        return "0.1.0"
+    }()
+
     @ObservedObject var model: Monitor
     @State private var expanded = false
 
@@ -26,6 +36,15 @@ struct PopoverView: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
+            .overlay {
+                Text("v\(Self.appVersion)")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: 130)
+                    .allowsHitTesting(false)
+            }
             if expanded { SettingsStrip(model: model) }
         }
         .font(.system(size: 12))
