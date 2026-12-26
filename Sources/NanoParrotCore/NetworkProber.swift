@@ -137,8 +137,10 @@ public actor NetworkProber {
     public static let defaultURL = "https://www.gstatic.com/generate_204"
     private let clock: @Sendable () -> Date
     private let fetchRoute: @Sendable () async -> String
+    private let pingOne: @Sendable (String) async -> Double?
     private var gateway: String?
     private var lastRoute: Date?
+    private var lastProbeAt: Date?
     private var lastGateway: String?
     private var lastDirect: String?
     private var lastEndpoint: Endpoint?
@@ -157,11 +159,17 @@ public actor NetworkProber {
     public init(now: @escaping @Sendable () -> Date = { Date() }) {
         clock = now
         fetchRoute = { await Self.command("/sbin/route", ["-n", "get", "default"]) }
+        pingOne = { await Self.singlePing($0) }
     }
 
-    init(now: @escaping @Sendable () -> Date, fetchRoute: @escaping @Sendable () async -> String) {
+    init(
+        now: @escaping @Sendable () -> Date,
+        fetchRoute: @escaping @Sendable () async -> String,
+        pingOne: @escaping @Sendable (String) async -> Double? = { await NetworkProber.singlePing($0) }
+    ) {
         clock = now
         self.fetchRoute = fetchRoute
+        self.pingOne = pingOne
     }
 
     deinit {
@@ -192,8 +200,20 @@ public actor NetworkProber {
         return gateway
     }
 
-    public func probe(direct: String, proxy: ProxyMode, url: String, refresh: Bool = false) async -> Samples {
-        let local = await resolveGateway(refresh: refresh)
+    public func probe(direct: String, proxy: ProxyMode, url: String, refresh: Bool = false, wake: Bool = false) async -> Samples {
+        let startedAt = clock()
+        let staleGap = lastProbeAt.map { startedAt.timeIntervalSince($0) > 30 || startedAt < $0 } ?? false
+        if wake || staleGap {
+            gatewayWindow.reset()
+            directWindow.reset()
+            proxyWindow.reset()
+            gatewayInterval.reset()
+            directInterval.reset()
+            proxyInterval.reset()
+            invalidateProxySession()
+        }
+        let forceRefresh = refresh || wake || staleGap
+        let local = await resolveGateway(refresh: forceRefresh)
         let validLocal = (local != nil && Self.validHost(local!)) ? local : nil
         if validLocal != lastGateway {
             gatewayWindow.reset()
@@ -207,14 +227,16 @@ public actor NetworkProber {
             directInterval.reset()
             lastDirect = validDirect
         }
-        let gatewayCount = (refresh || gatewayWindow.isEmpty) ? 3 : 1
-        let directCount = (refresh || directWindow.isEmpty) ? 3 : 1
+        let gatewayCount = (forceRefresh || gatewayWindow.isEmpty) ? 3 : 1
+        let directCount = (forceRefresh || directWindow.isEmpty) ? 3 : 1
+        let runner = pingOne
 
         async let icmp = Self.probeICMPStaggered(
             gateway: validLocal, gatewayCount: gatewayCount,
-            direct: validDirect, directCount: directCount
+            direct: validDirect, directCount: directCount,
+            pingOne: runner
         )
-        let exit = await probeProxy(proxy, url: url, refresh: refresh)
+        let exit = await probeProxy(proxy, url: url, refresh: forceRefresh)
         let (lanAttempts, ispAttempts) = await icmp
 
         let lan: Reading
@@ -235,6 +257,7 @@ public actor NetworkProber {
         }
         let result: Samples = [.gateway: lan, .direct: isp, .proxy: exit]
         latestReadings = result
+        lastProbeAt = clock()
         return result
     }
 
@@ -268,28 +291,37 @@ public actor NetworkProber {
         return nil
     }
 
-    private static func pingSamples(_ host: String, count: Int) async -> [Double?] {
+    private static func singlePing(_ host: String) async -> Double? {
+        let output = await command("/sbin/ping", ["-n", "-q", "-c", "1", "-W", "800", host])
+        let parsed = parsePing(output)
+        return parsed.disconnected ? nil : parsed.avgLatencyMs
+    }
+
+    private static func pingSamples(
+        _ host: String,
+        count: Int,
+        pingOne: @Sendable (String) async -> Double?
+    ) async -> [Double?] {
         var results: [Double?] = []
         results.reserveCapacity(count)
         for _ in 0..<count {
-            let output = await command("/sbin/ping", ["-n", "-q", "-c", "1", "-W", "1000", host])
-            let parsed = parsePing(output)
-            results.append(parsed.disconnected ? nil : parsed.avgLatencyMs)
+            results.append(await pingOne(host))
         }
         return results
     }
 
     private static func probeICMPStaggered(
         gateway: String?, gatewayCount: Int,
-        direct: String?, directCount: Int
+        direct: String?, directCount: Int,
+        pingOne: @Sendable (String) async -> Double?
     ) async -> ([Double?]?, [Double?]?) {
         let lan: [Double?]? = if let gateway {
-            await pingSamples(gateway, count: gatewayCount)
+            await pingSamples(gateway, count: gatewayCount, pingOne: pingOne)
         } else {
             nil
         }
         let isp: [Double?]? = if let direct {
-            await pingSamples(direct, count: directCount)
+            await pingSamples(direct, count: directCount, pingOne: pingOne)
         } else {
             nil
         }
@@ -371,8 +403,8 @@ public actor NetworkProber {
         config.connectionProxyDictionary = endpoint.dictionary
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.urlCache = nil
-        config.timeoutIntervalForRequest = 4
-        config.timeoutIntervalForResource = 4
+        config.timeoutIntervalForRequest = 2.2
+        config.timeoutIntervalForResource = 2.5
         config.urlCredentialStorage = nil
         let created = URLSession(configuration: config)
         proxySession = created

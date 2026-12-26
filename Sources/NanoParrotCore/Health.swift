@@ -58,6 +58,12 @@ public struct SystemAlertTracker: Sendable, Equatable {
 
     public init() {}
 
+    public mutating func reset() {
+        criticalMemoryStreak = 0
+        cpuSamples.removeAll(keepingCapacity: true)
+        cpuAlertActive = false
+    }
+
     @discardableResult
     public mutating func update(cpu: Double, memoryPressure: Int) -> SystemAlert? {
         if memoryPressure >= 4 {
@@ -71,16 +77,14 @@ public struct SystemAlertTracker: Sendable, Equatable {
             cpuSamples.removeFirst(cpuSamples.count - 30)
         }
         let avg30 = cpuSamples.reduce(0, +) / Double(cpuSamples.count)
+        let recent5 = cpuSamples.suffix(5)
+        let avg5 = recent5.reduce(0, +) / Double(recent5.count)
         if !cpuAlertActive {
-            if cpuSamples.count == 30 && avg30 >= 92 {
+            if cpuSamples.count == 30 && avg30 >= 92 && recent5.count == 5 && avg5 >= 85 {
                 cpuAlertActive = true
             }
-        } else {
-            let recent5 = cpuSamples.suffix(5)
-            let avg5 = recent5.reduce(0, +) / Double(recent5.count)
-            if avg30 < 85 || (recent5.count == 5 && avg5 < 75) {
-                cpuAlertActive = false
-            }
+        } else if avg30 < 85 || (recent5.count == 5 && avg5 < 75) {
+            cpuAlertActive = false
         }
 
         if criticalMemoryStreak >= 5 {
@@ -97,6 +101,7 @@ public struct NetworkVerdict: Sendable, Equatable {
     public let severity: Severity
     public let alert: String
     public let detail: String
+    public let culprit: Layer?
 
     public init(_ samples: Samples, system: SystemAlert? = nil) {
         for layer in Layer.allCases {
@@ -104,18 +109,21 @@ public struct NetworkVerdict: Sendable, Equatable {
             severity = .critical
             alert = "\(layer.label)断"
             detail = "\(layer.label)断开"
+            culprit = layer
             return
         }
         if case .memoryCritical = system {
             severity = .critical
             alert = "内存"
             detail = "内存压力严重"
+            culprit = nil
             return
         }
         if case .cpuSustained(let avg) = system {
             severity = .warning
             alert = "CPU"
             detail = "CPU 持续满载 \(Int(avg.rounded()))%"
+            culprit = nil
             return
         }
         for layer in Layer.allCases {
@@ -124,18 +132,21 @@ public struct NetworkVerdict: Sendable, Equatable {
                 severity = .warning
                 alert = layer.label
                 detail = "\(layer.label)丢包 \(Int(m.loss.rounded()))%"
+                culprit = layer
                 return
             }
             if let ms = m.avgLatencyMs, ms >= layer.limit {
                 severity = .warning
                 alert = layer.label
                 detail = "\(layer.label)延迟 \(Int(ms.rounded()))ms"
+                culprit = layer
                 return
             }
         }
         severity = .healthy
         alert = ""
         detail = ""
+        culprit = nil
     }
 }
 

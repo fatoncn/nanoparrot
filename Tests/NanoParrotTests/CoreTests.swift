@@ -76,6 +76,65 @@ final class CoreTests: XCTestCase {
         let forced = await prober.resolveGateway(refresh: true)
         XCTAssertEqual(forced, "198.51.100.254")
         XCTAssertEqual(state.calls, 3)
+
+        // Verify >30s wall-clock gap and wake: true reset stale rolling windows and resample 3 fresh packets
+        final class ProbeMock: @unchecked Sendable {
+            let lock = NSLock()
+            var now = Date(timeIntervalSince1970: 1_700_000_000)
+            var rtt: Double? = nil
+            var pingCalls = 0
+        }
+        let mock = ProbeMock()
+        let gapProber = NetworkProber(
+            now: { mock.lock.withLock { mock.now } },
+            fetchRoute: { "  gateway: 203.0.113.1\n interface: en0" },
+            pingOne: { _ in
+                mock.lock.withLock {
+                    mock.pingCalls += 1
+                    return mock.rtt
+                }
+            }
+        )
+        let failedRound = await gapProber.probe(direct: "223.5.5.5", proxy: .disabled, url: NetworkProber.defaultURL)
+        XCTAssertEqual(failedRound[.gateway]?.measurement?.loss, 100)
+        XCTAssertEqual(mock.pingCalls, 6) // 3 gateway + 3 direct on initial empty window
+
+        // Advance >30s and restore healthy RTT -> stale failures cleared, resamples 3+3 packets with 0% loss
+        mock.lock.withLock {
+            mock.now = mock.now.addingTimeInterval(35)
+            mock.rtt = 12
+            mock.pingCalls = 0
+        }
+        let afterGap = await gapProber.probe(direct: "223.5.5.5", proxy: .disabled, url: NetworkProber.defaultURL)
+        XCTAssertEqual(afterGap[.gateway]?.measurement?.loss, 0)
+        XCTAssertEqual(afterGap[.direct]?.measurement?.loss, 0)
+        XCTAssertEqual(mock.pingCalls, 6)
+
+        // Inject 1 failure in normal 3s cycle (1+1 packets -> 1/4 = 25% loss), then wake: true resets and resamples 3+3
+        mock.lock.withLock {
+            mock.now = mock.now.addingTimeInterval(3)
+            mock.rtt = nil
+            mock.pingCalls = 0
+        }
+        let withDrop = await gapProber.probe(direct: "223.5.5.5", proxy: .disabled, url: NetworkProber.defaultURL)
+        XCTAssertEqual(mock.pingCalls, 2)
+        XCTAssertEqual(withDrop[.gateway]?.measurement?.loss, 25)
+
+        mock.lock.withLock {
+            mock.now = mock.now.addingTimeInterval(1)
+            mock.rtt = 10
+            mock.pingCalls = 0
+        }
+        let afterWake = await gapProber.probe(
+            direct: "223.5.5.5",
+            proxy: .disabled,
+            url: NetworkProber.defaultURL,
+            refresh: true,
+            wake: true
+        )
+        XCTAssertEqual(mock.pingCalls, 6)
+        XCTAssertEqual(afterWake[.gateway]?.measurement?.loss, 0)
+        XCTAssertEqual(afterWake[.direct]?.measurement?.loss, 0)
     }
 
     func testPriorityAndTitles() {
@@ -84,49 +143,50 @@ final class CoreTests: XCTestCase {
         }
         let down = Reading.active("", Measurement())
         var samples: Samples = [.gateway: down, .direct: down, .proxy: down]
-        func check(_ title: String, _ detail: String, _ severity: Severity, system: SystemAlert? = nil) {
+        func check(_ title: String, _ detail: String, _ severity: Severity, culprit: Layer? = nil, system: SystemAlert? = nil) {
             XCTAssertEqual(DisplayMode.iconOnlyAlertOnIssue.title(samples, download: 0, system: system), title)
             let verdict = NetworkVerdict(samples, system: system)
             XCTAssertEqual(verdict.alert, title)
             XCTAssertEqual(verdict.detail, detail)
             XCTAssertEqual(verdict.severity, severity)
+            XCTAssertEqual(verdict.culprit, culprit)
         }
         // 1. Disconnected network outranks memoryCritical & cpuSustained
-        check("内网断", "内网断开", .critical, system: .memoryCritical)
+        check("内网断", "内网断开", .critical, culprit: .gateway, system: .memoryCritical)
         samples[.gateway] = active(80)
-        check("宽带断", "宽带断开", .critical, system: .memoryCritical)
+        check("宽带断", "宽带断开", .critical, culprit: .direct, system: .memoryCritical)
         samples[.direct] = active(14)
-        check("代理断", "代理断开", .critical, system: .memoryCritical)
+        check("代理断", "代理断开", .critical, culprit: .proxy, system: .memoryCritical)
 
-        // 2. memoryCritical & cpuSustained outrank degraded network (warning)
+        // 2. memoryCritical & cpuSustained outrank degraded network (warning) -> culprit is nil
         samples[.proxy] = active(900)
-        check("内存", "内存压力严重", .critical, system: .memoryCritical)
-        check("CPU", "CPU 持续满载 96%", .warning, system: .cpuSustained(95.6))
+        check("内存", "内存压力严重", .critical, culprit: nil, system: .memoryCritical)
+        check("CPU", "CPU 持续满载 96%", .warning, culprit: nil, system: .cpuSustained(95.6))
         XCTAssertEqual(DisplayMode.iconAndLatency.title(samples, download: 0, system: .cpuSustained(95.6)), "CPU")
 
         // 3. Degraded network (loss >= 20% or avg >= limit): gateway -> direct -> proxy
-        check("内网", "内网延迟 80ms", .warning)
+        check("内网", "内网延迟 80ms", .warning, culprit: .gateway)
         samples[.gateway] = active(1, 20)
-        check("内网", "内网丢包 20%", .warning)
+        check("内网", "内网丢包 20%", .warning, culprit: .gateway)
         samples[.gateway] = active(1)
         samples[.direct] = active(180)
-        check("宽带", "宽带延迟 180ms", .warning)
+        check("宽带", "宽带延迟 180ms", .warning, culprit: .direct)
         samples[.direct] = active(14, 30)
-        check("宽带", "宽带丢包 30%", .warning)
+        check("宽带", "宽带丢包 30%", .warning, culprit: .direct)
         samples[.direct] = active(14)
-        check("代理", "代理延迟 900ms", .warning)
+        check("代理", "代理延迟 900ms", .warning, culprit: .proxy)
         samples[.proxy] = active(210, 40)
-        check("代理", "代理丢包 40%", .warning)
+        check("代理", "代理丢包 40%", .warning, culprit: .proxy)
 
         // 4. All healthy
         samples[.proxy] = active(210)
-        check("", "", .healthy)
+        check("", "", .healthy, culprit: nil)
         XCTAssertEqual(DisplayMode.iconAndLatency.title(samples, download: 0), "14/210ms")
         samples[.proxy] = .notConfigured
-        check("", "", .healthy)
+        check("", "", .healthy, culprit: nil)
         XCTAssertEqual(DisplayMode.iconLatencyAndSpeed.title(samples, download: 1_200_000), "14ms ↓1.2M")
         samples[.proxy] = .disabled
-        check("", "", .healthy)
+        check("", "", .healthy, culprit: nil)
         XCTAssertEqual(Layer.allCases.map(\.label), ["内网", "宽带", "代理"])
         XCTAssertEqual(Layer.allCases.map(\.chartMinScale), [40, 90, 450])
         XCTAssertEqual(Layer.allCases.map(\.warningLimit), [80, 180, 900])
@@ -185,7 +245,26 @@ final class CoreTests: XCTestCase {
             XCTAssertNotNil(fastTracker.update(cpu: 70, memoryPressure: 1))
         }
         // 5th sample gives recent-5 [70, 70, 70, 70, 70] -> avg 70% < 75% while 30s avg is 93.3% >= 85% -> clears!
-        XCTAssertNil(fastTracker.update(cpu: 70, memoryPressure: 1))
+        // Subsequent 25 samples at 70% must NEVER re-trigger oscillation while 30s average decays
+        for _ in 5...30 {
+            XCTAssertNil(fastTracker.update(cpu: 70, memoryPressure: 1))
+        }
+
+        // Also verify 30x 100% -> 30x 70% zero oscillation and reset() behavior
+        var maxTracker = SystemAlertTracker()
+        for _ in 0..<30 { _ = maxTracker.update(cpu: 100, memoryPressure: 1) }
+        for i in 1...30 {
+            let alert = maxTracker.update(cpu: 70, memoryPressure: 1)
+            if i < 5 {
+                XCTAssertNotNil(alert)
+            } else {
+                XCTAssertNil(alert, "Unexpected oscillation at step \(i)")
+            }
+        }
+        for _ in 0..<5 { _ = maxTracker.update(cpu: 99, memoryPressure: 4) }
+        XCTAssertEqual(maxTracker.update(cpu: 99, memoryPressure: 4), .memoryCritical)
+        maxTracker.reset()
+        XCTAssertNil(maxTracker.update(cpu: 99, memoryPressure: 4))
     }
 
     func testProxyDiscoveryAndWindow() {
@@ -303,17 +382,23 @@ final class CoreTests: XCTestCase {
     }
 
     func testCPUAndCounters() {
-        XCTAssertEqual(SystemMetrics.fps(cpu: 0), 4.5, accuracy: 0.001)
-        XCTAssertEqual(SystemMetrics.fps(cpu: 100), 36.0, accuracy: 0.001)
+        XCTAssertEqual(SystemMetrics.fps(cpu: 0), 4.0, accuracy: 0.001)
+        XCTAssertEqual(SystemMetrics.fps(cpu: 100), 20.0, accuracy: 0.001)
         for i in 1...100 {
             XCTAssertGreaterThan(SystemMetrics.fps(cpu: Double(i)), SystemMetrics.fps(cpu: Double(i - 1)))
         }
         XCTAssertEqual(SystemMetrics.delta(20, .max - 4), 25)
         XCTAssertEqual(SystemMetrics.delta(0, 10000), 0)
-        var metrics = SystemMetrics()
+        var wall = Date(timeIntervalSince1970: 1_700_000_000)
+        var metrics = SystemMetrics(wallClock: { wall })
         metrics.sample()
+        wall = wall.addingTimeInterval(1)
         metrics.sample()
         XCTAssertTrue((0...100).contains(metrics.cpu))
+        // Simulate >5s sleep gap -> baseline resets cleanly without spurious diff
+        wall = wall.addingTimeInterval(10)
+        metrics.sample()
+        XCTAssertNil(metrics.systemAlert)
         XCTAssertGreaterThan(metrics.memoryTotal, 0)
         XCTAssertGreaterThan(metrics.memoryUsed, 0)
         XCTAssertLessThanOrEqual(metrics.memoryUsed, metrics.memoryTotal)

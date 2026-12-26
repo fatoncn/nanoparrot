@@ -12,6 +12,8 @@ public struct SystemMetrics {
     public private(set) var diskAvailable: UInt64 = 0
     public private(set) var diskTotal: UInt64 = 0
     public private(set) var systemAlert: SystemAlert?
+    private let wallClock: () -> Date
+    private var lastWallDate: Date?
     private var previousTicks: [UInt32] = []
     private var counters: [String: (UInt32, UInt32)] = [:]
     private var timestamp = ProcessInfo.processInfo.systemUptime
@@ -28,11 +30,25 @@ public struct SystemMetrics {
         return min(1, max(0, Double(diskUsed) / Double(diskTotal)))
     }
 
-    public init() {}
+    public init() {
+        wallClock = { Date() }
+    }
+
+    init(wallClock: @escaping () -> Date) {
+        self.wallClock = wallClock
+    }
+
+    public mutating func resetAfterWake() {
+        previousTicks.removeAll(keepingCapacity: true)
+        counters.removeAll(keepingCapacity: true)
+        alertTracker.reset()
+        systemAlert = nil
+        lastWallDate = nil
+    }
 
     public static func fps(cpu: Double) -> Double {
         let clamped = min(100, max(0, cpu))
-        return 4.5 + 31.5 * pow(clamped / 100, 0.7)
+        return 4.0 + 16.0 * pow(clamped / 100, 0.65)
     }
 
     public static func formatMemory(used: UInt64, total: UInt64) -> String {
@@ -71,6 +87,12 @@ public struct SystemMetrics {
     }
 
     public mutating func sample(recordAlert: Bool = true) {
+        let wallNow = wallClock()
+        if let prev = lastWallDate, wallNow.timeIntervalSince(prev) > 5 || wallNow < prev {
+            resetAfterWake()
+        }
+        defer { lastWallDate = wallNow }
+
         var count: mach_msg_type_number_t = 0
         var processors: natural_t = 0
         var buffer: processor_info_array_t?
@@ -122,7 +144,8 @@ public struct SystemMetrics {
         }
 
         let now = ProcessInfo.processInfo.systemUptime
-        if diskTotal == 0 || now - lastDiskSample >= 15 {
+        if now - lastDiskSample >= 15 {
+            lastDiskSample = now
             var root = URL(fileURLWithPath: "/")
             root.removeAllCachedResourceValues()
             if let values = try? root.resourceValues(forKeys: [
@@ -138,7 +161,6 @@ public struct SystemMetrics {
                     diskTotal = total
                     diskAvailable = available
                     diskUsed = used
-                    lastDiskSample = now
                 }
             }
         }

@@ -28,6 +28,10 @@ final class LiveMetrics: ObservableObject {
         current.sample(recordAlert: recordAlert)
     }
 
+    func resetAfterWake() {
+        current.resetAfterWake()
+    }
+
     func notify() {
         objectWillChange.send()
     }
@@ -49,8 +53,9 @@ final class Monitor: ObservableObject {
     private var history: HistoryStore?
     private var chartRequest = 0
     private var pendingManualRefresh = false
+    private var pendingWakeRefresh = false
     private var hasRecordedInitial = false
-    private var periodicSamplesSinceRecord = 0
+    private var lastRecordAt = Date.distantPast
 
     func start() {
         do { _ = try ensureHistory() } catch { historyFailure("open", error) }
@@ -61,6 +66,11 @@ final class Monitor: ObservableObject {
                 do { try await self.history?.prune() } catch { self.historyFailure("prune", error) }
             }
         }
+    }
+
+    func handleWake() {
+        metrics.resetAfterWake()
+        refresh(manual: true, wake: true)
     }
 
     private func ensureHistory() throws -> HistoryStore {
@@ -79,9 +89,10 @@ final class Monitor: ObservableObject {
         RunLoop.main.add(timer, forMode: .common)
     }
 
-    func refresh(manual: Bool = false) {
+    func refresh(manual: Bool = false, wake: Bool = false) {
         guard !busy else {
-            if manual { pendingManualRefresh = true }
+            if wake { pendingWakeRefresh = true }
+            else if manual { pendingManualRefresh = true }
             return
         }
         busy = true
@@ -95,30 +106,35 @@ final class Monitor: ObservableObject {
         let direct = prefs.string(forKey: "directHost") ?? NetworkProber.defaultHost
         let url = prefs.string(forKey: "probeURL") ?? NetworkProber.defaultURL
         Task {
-            readings = await prober.probe(direct: direct, proxy: proxy, url: url, refresh: manual)
+            readings = await prober.probe(
+                direct: direct,
+                proxy: proxy,
+                url: url,
+                refresh: manual || wake,
+                wake: wake
+            )
             onUpdate?()
-            let shouldRecord: Bool
-            if manual || !hasRecordedInitial {
-                shouldRecord = true
-            } else {
-                periodicSamplesSinceRecord += 1
-                shouldRecord = periodicSamplesSinceRecord >= 5
-            }
+            let now = Date()
+            let shouldRecord = manual || wake || !hasRecordedInitial || now.timeIntervalSince(lastRecordAt) >= 14.5
             if shouldRecord {
                 hasRecordedInitial = true
-                periodicSamplesSinceRecord = 0
+                lastRecordAt = now
                 let drained = await prober.drainIntervalReadings()
                 let payload = drained.isEmpty ? readings : drained
                 do {
                     let store = try ensureHistory()
-                    try await store.record(payload)
+                    try await store.record(payload, at: now)
                 } catch {
                     historyFailure(history == nil ? "open" : "record", error)
                 }
             }
             busy = false
             if visible && shouldRecord { loadChart() }
-            if pendingManualRefresh {
+            if pendingWakeRefresh {
+                pendingWakeRefresh = false
+                pendingManualRefresh = false
+                refresh(manual: true, wake: true)
+            } else if pendingManualRefresh {
                 pendingManualRefresh = false
                 refresh(manual: true)
             }
@@ -191,7 +207,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.monitor.refresh(manual: true) }
+            Task { @MainActor in self?.monitor.handleWake() }
         }
         monitor.metrics.sample(publish: false, recordAlert: false)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
@@ -270,7 +286,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         removePopoverMonitors()
         monitor.visible = true
         monitor.metrics.notify()
-        monitor.loadChart()
+        if let culprit = NetworkVerdict(monitor.readings, system: monitor.metrics.systemAlert).culprit,
+           monitor.layer != culprit {
+            monitor.layer = culprit
+        } else {
+            monitor.loadChart()
+        }
         NSRunningApplication.current.activate(options: [.activateAllWindows])
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
