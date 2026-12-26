@@ -18,9 +18,25 @@ final class IconTests: XCTestCase {
             NSGraphicsContext.current = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: bitmap))
             icon.draw(in: NSRect(origin: .zero, size: icon.size))
             let data = try XCTUnwrap(bitmap.bitmapData)
-            let opaque = (0..<1296).filter { data[$0 * 4 + 3] > 128 }.count
-            XCTAssertTrue((300...900).contains(opaque))
-            frames.insert(Data(bytes: data, count: bitmap.bytesPerRow * 36))
+            let rowStride = bitmap.bytesPerRow
+            var opaque = 0
+            var rawPixels = Data(capacity: 36 * 36 * 4)
+            for y in 0..<36 {
+                for x in 0..<36 {
+                    let offset = y * rowStride + x * 4
+                    let alpha = data[offset + 3]
+                    if alpha > 128 { opaque += 1 }
+                    if x == 0 || x == 35 || y == 0 || y == 35 {
+                        XCTAssertLessThanOrEqual(alpha, 32, "Clipped border pixel at (\(x), \(y)) frame=\(frame) severity=\(severity) blink=\(blink)")
+                    }
+                    rawPixels.append(data[offset])
+                    rawPixels.append(data[offset + 1])
+                    rawPixels.append(data[offset + 2])
+                    rawPixels.append(alpha)
+                }
+            }
+            XCTAssertTrue((300...900).contains(opaque), "Unexpected opaque pixel count \(opaque)")
+            frames.insert(rawPixels)
         }
         for i in 0..<6 { try draw(i, .healthy) }
         try draw(0, .healthy, blink: true)

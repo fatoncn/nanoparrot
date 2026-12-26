@@ -176,8 +176,8 @@ final class CoreTests: XCTestCase {
     }
 
     func testCPUAndCounters() {
-        XCTAssertEqual(SystemMetrics.fps(cpu: 0), 1.5)
-        XCTAssertEqual(SystemMetrics.fps(cpu: 100), 15)
+        XCTAssertEqual(SystemMetrics.fps(cpu: 0), 4.5, accuracy: 0.001)
+        XCTAssertEqual(SystemMetrics.fps(cpu: 100), 36.0, accuracy: 0.001)
         for i in 1...100 {
             XCTAssertGreaterThan(SystemMetrics.fps(cpu: Double(i)), SystemMetrics.fps(cpu: Double(i - 1)))
         }

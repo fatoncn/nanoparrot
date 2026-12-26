@@ -12,7 +12,8 @@ public struct SystemMetrics {
     public init() {}
 
     public static func fps(cpu: Double) -> Double {
-        1.5 + min(100, max(0, cpu)) * 0.135
+        let clamped = min(100, max(0, cpu))
+        return 4.5 + 31.5 * pow(clamped / 100, 0.7)
     }
 
     public mutating func sample() {

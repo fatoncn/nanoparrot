@@ -169,12 +169,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             Task { @MainActor in self?.monitor.refresh(manual: true) }
         }
         monitor.metrics.sample(publish: false)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            guard let self else { return }
+            self.monitor.metrics.sample(publish: self.monitor.visible)
+            self.preemptAnimationIfNeeded()
+        }
         monitor.repeatEvery(1) {
             self.monitor.metrics.sample(publish: self.monitor.visible)
+            self.preemptAnimationIfNeeded()
             self.updateTitle()
         }
         monitor.start()
         updateStatus()
+    }
+
+    private func preemptAnimationIfNeeded() {
+        guard NetworkVerdict(monitor.readings).severity == .healthy,
+              let timer = animation, timer.isValid else { return }
+        let targetDelay = 1 / SystemMetrics.fps(cpu: monitor.metrics.cpu)
+        if timer.fireDate.timeIntervalSinceNow > targetDelay * 1.25 {
+            timer.invalidate()
+            animate()
+        }
     }
 
     private func updateTitle() {
