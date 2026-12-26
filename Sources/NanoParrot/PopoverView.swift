@@ -14,7 +14,7 @@ struct PopoverView: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            SystemCard(metrics: model.metrics)
+            SystemCard(metrics: model.metrics, visible: model.visible)
             NetworkSection(model: model)
             Divider()
             HStack {
@@ -38,53 +38,175 @@ struct PopoverView: View {
 
 private struct SystemCard: View {
     @ObservedObject var metrics: LiveMetrics
+    let visible: Bool
+    @AppStorage("expandedMetrics") private var expandedRaw = ""
+
+    private var expandedSet: Set<String> {
+        Set(expandedRaw.split(separator: ",").map(String.init))
+    }
+
+    private func toggle(_ key: String) {
+        var next = expandedSet
+        if !next.insert(key).inserted { next.remove(key) }
+        withAnimation(.easeInOut(duration: 0.16)) {
+            expandedRaw = ["cpu", "memory", "disk"].filter { next.contains($0) }.joined(separator: ",")
+        }
+    }
 
     var body: some View {
+        let open = expandedSet
         VStack(spacing: 7) {
-            metricRow(
-                title: "CPU",
+            metricHeader(
+                key: "cpu", title: "CPU", isOpen: open.contains("cpu"),
                 ratio: min(1, max(0, metrics.cpu / 100)),
                 tint: metrics.cpu < 60 ? .blue : (metrics.cpu < 85 ? .orange : .red),
                 value: "\(Int(metrics.cpu.rounded()))%"
             )
-            metricRow(
-                title: "内存",
+            if open.contains("cpu") { cpuDetail }
+
+            metricHeader(
+                key: "memory", title: "内存", isOpen: open.contains("memory"),
                 ratio: metrics.memoryUsage,
                 tint: metrics.memoryPressure >= 4 ? .red : (metrics.memoryPressure >= 2 ? .orange : .blue),
                 value: SystemMetrics.formatMemory(used: metrics.memoryUsed, total: metrics.memoryTotal)
             )
-            metricRow(
-                title: "硬盘",
+            if open.contains("memory") { memoryDetail }
+
+            metricHeader(
+                key: "disk", title: "硬盘", isOpen: open.contains("disk"),
                 ratio: metrics.diskUsage,
                 tint: metrics.diskUsage < 0.8 ? .blue : (metrics.diskUsage < 0.9 ? .orange : .red),
                 value: SystemMetrics.formatDisk(used: metrics.diskUsed, total: metrics.diskTotal)
             )
             .help("剩余可用 \(SystemMetrics.formatDiskAvailable(metrics.diskAvailable))")
+            if open.contains("disk") { diskDetail }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 9)
         .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 12))
+        .onAppear { metrics.setExpandedMetrics(expandedSet, visible: visible) }
+        .onChange(of: expandedRaw) { metrics.setExpandedMetrics(expandedSet, visible: visible) }
     }
 
-    private func metricRow(title: String, ratio: Double, tint: Color, value: String) -> some View {
-        HStack(spacing: 8) {
-            Text(title)
-                .fontWeight(.medium)
-                .frame(width: 28, alignment: .leading)
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(.quaternary)
-                    Capsule()
-                        .fill(tint)
-                        .frame(width: max(0, min(1, ratio)) * geo.size.width)
-                }
+    private func metricHeader(
+        key: String, title: String, isOpen: Bool, ratio: Double, tint: Color, value: String
+    ) -> some View {
+        Button { toggle(key) } label: {
+            HStack(spacing: 6) {
+                Image(systemName: isOpen ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 9)
+                Text(title).fontWeight(.medium).frame(width: 28, alignment: .leading)
+                progressBar(ratio: ratio, tint: tint, height: 6)
+                Text(value)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 108, alignment: .trailing)
+                    .lineLimit(1)
             }
-            .frame(height: 6)
-            Text(value)
-                .font(.caption)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func progressBar(ratio: Double, tint: Color, height: CGFloat) -> some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(.quaternary)
+                Capsule().fill(tint).frame(width: max(0, min(1, ratio)) * geo.size.width)
+            }
+        }
+        .frame(height: height)
+    }
+
+    private var cpuDetail: some View {
+        let load = metrics.loadAverage
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Text("用户 \(Int(metrics.cpuUser.rounded()))% · 系统 \(Int(metrics.cpuSystem.rounded()))% · 空闲 \(Int(metrics.cpuIdle.rounded()))%")
+                Spacer(minLength: 4)
+                Text(String(format: "负载 %.1f/%.1f/%.1f", load.0, load.1, load.2))
+            }
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+
+            if !metrics.cpuProcessesReady {
+                Text("进程采样中…").foregroundStyle(.tertiary)
+            } else if metrics.topCPUProcesses.isEmpty {
+                Text("无高占用进程").foregroundStyle(.tertiary)
+            } else {
+                processRows(metrics.topCPUProcesses)
+            }
+        }
+        .font(.system(size: 11))
+        .padding(.leading, 15)
+        .padding(.bottom, 2)
+    }
+
+    private var memoryDetail: some View {
+        let pressureColor: Color = metrics.memoryPressure >= 4 ? .red :
+            (metrics.memoryPressure >= 2 ? .orange : .secondary)
+        return VStack(alignment: .leading, spacing: 4) {
+            Text("应用 \(SystemMetrics.formatBytesCompact(metrics.memoryApp)) · 联动 \(SystemMetrics.formatBytesCompact(metrics.memoryWired)) · 压缩 \(SystemMetrics.formatBytesCompact(metrics.memoryCompressed))")
                 .foregroundStyle(.secondary)
-                .frame(width: 112, alignment: .trailing)
                 .lineLimit(1)
+                .minimumScaleFactor(0.85)
+            HStack(spacing: 4) {
+                Text("缓存 \(SystemMetrics.formatBytesCompact(metrics.memoryCache)) · 交换 \(SystemMetrics.formatBytesCompact(metrics.swapUsed))")
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                Text("压力\(metrics.memoryPressureLabel)").foregroundStyle(pressureColor)
+            }
+            .lineLimit(1)
+            if !metrics.topMemoryProcesses.isEmpty {
+                processRows(metrics.topMemoryProcesses)
+            }
+        }
+        .font(.system(size: 11))
+        .padding(.leading, 15)
+        .padding(.bottom, 2)
+    }
+
+    private var diskDetail: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("空闲 \(SystemMetrics.formatDiskCompact(metrics.diskStrictAvailable)) · 可清除 \(SystemMetrics.formatDiskCompact(metrics.diskPurgeable)) · 可用 \(SystemMetrics.formatDiskCompact(metrics.diskAvailable))")
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+            ForEach(metrics.externalVolumes) { vol in
+                HStack(spacing: 6) {
+                    Image(systemName: "externaldrive").foregroundStyle(.secondary)
+                    Text(vol.name)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(width: 76, alignment: .leading)
+                    progressBar(
+                        ratio: vol.usage,
+                        tint: vol.usage < 0.8 ? .blue : (vol.usage < 0.9 ? .orange : .red),
+                        height: 5
+                    )
+                    Text(SystemMetrics.formatDisk(used: vol.used, total: vol.total))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 98, alignment: .trailing)
+                        .lineLimit(1)
+                }
+                .help("剩余可用 \(SystemMetrics.formatDiskAvailable(vol.available))")
+            }
+        }
+        .font(.system(size: 11))
+        .padding(.leading, 15)
+        .padding(.bottom, 2)
+    }
+
+    private func processRows(_ items: [ProcessUsage]) -> some View {
+        ForEach(items) { proc in
+            HStack(spacing: 6) {
+                Text(proc.name).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 4)
+                Text(proc.value).foregroundStyle(.secondary)
+            }
         }
     }
 }
@@ -100,7 +222,7 @@ private struct NetworkSection: View {
                 ThroughputLabel(metrics: model.metrics)
                 Button { model.refresh(manual: true) } label: {
                     Image(systemName: "arrow.clockwise")
-                        .symbolEffect(.pulse, isActive: model.busy)
+                        .symbolEffect(.pulse, isActive: model.visible && model.busy)
                 }
                 .disabled(model.busy)
                 .buttonStyle(.plain)
@@ -110,19 +232,29 @@ private struct NetworkSection: View {
             .minimumScaleFactor(0.85)
 
             HStack(spacing: 6) {
-                ForEach(Layer.allCases, id: \.self) { item in
-                    layerTab(item)
-                }
+                ForEach(Layer.allCases, id: \.self) { layerTab($0) }
             }
 
             selectedLayerStrip
 
-            Picker("时段", selection: $model.window) {
-                ForEach(HistoryWindow.allCases, id: \.self) { Text($0.name).tag($0) }
+            HStack(spacing: 6) {
+                ForEach(HistoryWindow.allCases, id: \.self) { win in
+                    let selected = model.window == win
+                    Button { model.window = win } label: {
+                        Text(win.name)
+                            .font(.caption)
+                            .fontWeight(selected ? .semibold : .regular)
+                            .foregroundStyle(selected ? .primary : .secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                            .background(
+                                selected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.1),
+                                in: RoundedRectangle(cornerRadius: 7)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.small)
 
             TrendsChart(model: model)
         }
@@ -136,15 +268,10 @@ private struct NetworkSection: View {
         case .warning: .orange
         case .healthy: nil
         }
-        return Button {
-            model.layer = item
-        } label: {
+        return Button { model.layer = item } label: {
             HStack(spacing: 4) {
-                if let issueColor {
-                    Circle().fill(issueColor).frame(width: 6, height: 6)
-                }
-                Text(item.label)
-                    .fontWeight(selected ? .semibold : .medium)
+                if let issueColor { Circle().fill(issueColor).frame(width: 6, height: 6) }
+                Text(item.label).fontWeight(selected ? .semibold : .medium)
                 Text(statusText)
                     .font(.caption)
                     .foregroundStyle(issueColor ?? (selected ? .primary : .secondary))
@@ -165,10 +292,8 @@ private struct NetworkSection: View {
     private func tabStatus(for item: Layer) -> (String, Severity) {
         guard let reading = model.readings[item] else { return ("…", .healthy) }
         switch reading {
-        case .disabled:
-            return ("关", .healthy)
-        case .notConfigured:
-            return ("未开", .healthy)
+        case .disabled: return ("关", .healthy)
+        case .notConfigured: return ("未开", .healthy)
         case .active(_, let m):
             if m.disconnected { return ("断", .critical) }
             let degraded = m.loss >= 20 || (m.avgLatencyMs ?? 0) >= item.warningLimit
@@ -187,9 +312,7 @@ private struct NetworkSection: View {
                 .help(reading?.target ?? "")
             Spacer(minLength: 0)
             if let m = reading?.measurement {
-                Text("±\(ms(m.jitterMs))")
-                    .foregroundStyle(.secondary)
-                    .help("抖动（标准差）")
+                Text("±\(ms(m.jitterMs))").foregroundStyle(.secondary).help("抖动（标准差）")
                 Text(String(format: "近1分丢包 %.0f%%", m.loss))
                     .foregroundStyle(m.loss >= 20 ? Color.red : (m.loss > 0 ? Color.orange : .secondary))
             }
@@ -241,7 +364,9 @@ private struct TrendsChart: View {
     }
 
     private var plot: some View {
-        let start = model.end.addingTimeInterval(-Double(model.window.rawValue))
+        let span = Double(model.window.rawValue)
+        let start = model.end.addingTimeInterval(-span)
+        let xTicks = [0.18, 0.50, 0.82].map { start.addingTimeInterval(span * $0) }
         let maxLatency = model.buckets.compactMap(\.average).max() ?? 0
         let scale = max(model.layer.chartMinScale, (maxLatency * 1.15).rounded(.up))
         return Chart {
@@ -267,14 +392,25 @@ private struct TrendsChart: View {
         }
         .chartXScale(domain: start...model.end)
         .chartYScale(domain: 0...scale)
-        .chartXAxis { AxisMarks(values: .automatic(desiredCount: 4)) }
+        .chartXAxis {
+            AxisMarks(values: xTicks) { _ in
+                AxisGridLine()
+                AxisTick()
+                if model.window == .week {
+                    AxisValueLabel(format: .dateTime.month(.defaultDigits).day(), anchor: .top)
+                } else {
+                    AxisValueLabel(format: .dateTime.hour().minute(), anchor: .top)
+                }
+            }
+        }
         .chartYAxis {
             AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) {
                 AxisGridLine()
-                AxisValueLabel().foregroundStyle(.blue)
+                AxisValueLabel(anchor: .trailing).foregroundStyle(.blue)
             }
-            AxisMarks(position: .trailing, values: [0.0, scale]) { tick in
-                AxisValueLabel { Text(tick.index == 0 ? "0%" : "100%").foregroundStyle(.red) }
+            AxisMarks(position: .trailing, values: [0.0, scale]) { value in
+                let top = (value.as(Double.self) ?? 0) > 0
+                AxisValueLabel(top ? "100%" : "0%", anchor: .leading).foregroundStyle(.red)
             }
         }
         .frame(height: 96)
