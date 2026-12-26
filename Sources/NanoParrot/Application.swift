@@ -9,31 +9,138 @@ enum ProxyChoice: String, CaseIterable {
 @MainActor
 final class LiveMetrics: ObservableObject {
     private(set) var current = SystemMetrics()
+    private(set) var expandedMetrics: Set<String> = []
+    private var lastProcessSampleAt = -Double.infinity
+    private var cpuWarmupTask: Task<Void, Never>?
 
     var cpu: Double { current.cpu }
+    var cpuUser: Double { current.cpuUser }
+    var cpuSystem: Double { current.cpuSystem }
+    var cpuIdle: Double { current.cpuIdle }
+    var loadAverage: (Double, Double, Double) { current.loadAverage }
+    var topCPUProcesses: [ProcessUsage] { current.topCPUProcesses }
+    var cpuProcessesReady: Bool { current.cpuProcessesReady }
     var download: Double { current.download }
     var upload: Double { current.upload }
     var memoryUsed: UInt64 { current.memoryUsed }
     var memoryTotal: UInt64 { current.memoryTotal }
+    var memoryApp: UInt64 { current.memoryApp }
+    var memoryWired: UInt64 { current.memoryWired }
+    var memoryCompressed: UInt64 { current.memoryCompressed }
+    var memoryCache: UInt64 { current.memoryCache }
+    var swapUsed: UInt64 { current.swapUsed }
+    var swapTotal: UInt64 { current.swapTotal }
     var memoryPressure: Int { current.memoryPressure }
+    var memoryPressureLabel: String { current.memoryPressureLabel }
     var memoryUsage: Double { current.memoryUsage }
+    var topMemoryProcesses: [ProcessUsage] { current.topMemoryProcesses }
     var diskUsed: UInt64 { current.diskUsed }
     var diskAvailable: UInt64 { current.diskAvailable }
+    var diskStrictAvailable: UInt64 { current.diskStrictAvailable }
+    var diskPurgeable: UInt64 { current.diskPurgeable }
     var diskTotal: UInt64 { current.diskTotal }
     var diskUsage: Double { current.diskUsage }
+    var externalVolumes: [VolumeUsage] { current.externalVolumes }
     var systemAlert: SystemAlert? { current.systemAlert }
 
     func sample(publish: Bool, recordAlert: Bool = true) {
         if publish { objectWillChange.send() }
         current.sample(recordAlert: recordAlert)
+        guard publish else { return }
+        let incCPU = expandedMetrics.contains("cpu")
+        let incMem = expandedMetrics.contains("memory")
+        if (incCPU || incMem) && ProcessInfo.processInfo.systemUptime - lastProcessSampleAt >= 1.95 {
+            sampleProcessesNow()
+        }
+    }
+
+    func setExpandedMetrics(_ updated: Set<String>, visible: Bool) {
+        let added = updated.subtracting(expandedMetrics)
+        expandedMetrics = updated
+        if !updated.contains("cpu") {
+            cpuWarmupTask?.cancel()
+            cpuWarmupTask = nil
+        }
+        guard visible else { return }
+        syncExpandedSampling(added: added)
+    }
+
+    func onPopoverOpened() {
+        objectWillChange.send()
+        syncExpandedSampling(added: expandedMetrics)
+    }
+
+    func onPopoverClosed() {
+        cpuWarmupTask?.cancel()
+        cpuWarmupTask = nil
+        lastProcessSampleAt = -Double.infinity
+        current.clearProcessBaseline()
     }
 
     func resetAfterWake() {
+        cpuWarmupTask?.cancel()
+        cpuWarmupTask = nil
+        lastProcessSampleAt = -Double.infinity
         current.resetAfterWake()
     }
 
     func notify() {
         objectWillChange.send()
+    }
+
+    private func syncExpandedSampling(added: Set<String>) {
+        var didSend = false
+        func willMutate() {
+            if !didSend {
+                objectWillChange.send()
+                didSend = true
+            }
+        }
+        if expandedMetrics.contains("disk") && current.secondsSinceLastDiskSample > 3 {
+            willMutate()
+            current.refreshDiskNow()
+        }
+        let incCPU = expandedMetrics.contains("cpu")
+        let incMem = expandedMetrics.contains("memory")
+        if !incCPU && !incMem {
+            if current.cpuProcessesReady || !current.topMemoryProcesses.isEmpty {
+                willMutate()
+                current.clearProcessBaseline()
+            }
+            return
+        }
+        if (incCPU && !current.cpuProcessesReady) || added.contains("cpu") || added.contains("memory") {
+            willMutate()
+            sampleProcessesNow()
+            if incCPU && !current.cpuProcessesReady {
+                scheduleCPUWarmup()
+            }
+        }
+    }
+
+    private func sampleProcessesNow() {
+        lastProcessSampleAt = ProcessInfo.processInfo.systemUptime
+        var appNames: [Int32: String] = [:]
+        for app in NSWorkspace.shared.runningApplications {
+            if app.processIdentifier > 0, let name = app.localizedName, !name.isEmpty {
+                appNames[app.processIdentifier] = name
+            }
+        }
+        current.sampleProcesses(
+            includeCPU: expandedMetrics.contains("cpu"),
+            includeMemory: expandedMetrics.contains("memory"),
+            appNames: appNames
+        )
+    }
+
+    private func scheduleCPUWarmup() {
+        cpuWarmupTask?.cancel()
+        cpuWarmupTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled, let self, self.expandedMetrics.contains("cpu") else { return }
+            self.objectWillChange.send()
+            self.sampleProcessesNow()
+        }
     }
 }
 
@@ -285,7 +392,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard let button = item.button, !popover.isShown else { return }
         removePopoverMonitors()
         monitor.visible = true
-        monitor.metrics.notify()
+        monitor.metrics.onPopoverOpened()
         if let culprit = NetworkVerdict(monitor.readings, system: monitor.metrics.systemAlert).culprit,
            monitor.layer != culprit {
             monitor.layer = culprit
@@ -319,6 +426,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func closePopover() {
         removePopoverMonitors()
         monitor.visible = false
+        monitor.metrics.onPopoverClosed()
         if popover.isShown {
             popover.performClose(nil)
         }
@@ -343,5 +451,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func popoverDidClose(_ notification: Notification) {
         removePopoverMonitors()
         monitor.visible = false
+        monitor.metrics.onPopoverClosed()
     }
 }

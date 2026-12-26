@@ -402,13 +402,63 @@ final class CoreTests: XCTestCase {
         XCTAssertGreaterThan(metrics.memoryTotal, 0)
         XCTAssertGreaterThan(metrics.memoryUsed, 0)
         XCTAssertLessThanOrEqual(metrics.memoryUsed, metrics.memoryTotal)
+        XCTAssertEqual(
+            metrics.memoryUsed,
+            min(metrics.memoryTotal, metrics.memoryApp + metrics.memoryWired + metrics.memoryCompressed)
+        )
         XCTAssertTrue((0...1).contains(metrics.memoryUsage))
         XCTAssertGreaterThanOrEqual(metrics.memoryPressure, 1)
+        XCTAssertTrue(["正常", "警告", "严重"].contains(metrics.memoryPressureLabel))
         XCTAssertGreaterThan(metrics.diskTotal, 0)
         XCTAssertEqual(metrics.diskUsed + metrics.diskAvailable, metrics.diskTotal)
+        XCTAssertEqual(metrics.diskStrictAvailable + metrics.diskPurgeable, metrics.diskAvailable)
         XCTAssertTrue((0...1).contains(metrics.diskUsage))
+        XCTAssertTrue((0...100).contains(metrics.cpuUser))
+        XCTAssertTrue((0...100).contains(metrics.cpuSystem))
+        XCTAssertTrue((0...100).contains(metrics.cpuIdle))
+        XCTAssertGreaterThanOrEqual(metrics.loadAverage.0, 0)
+
+        // Process CPU normalization, monotonicity, and underflow guard
+        XCTAssertEqual(
+            SystemMetrics.processCPUPercent(
+                currentTicks: 100, previousTicks: 200, numer: 1, denom: 1, elapsedNs: 1_000_000_000, coreCount: 4
+            ),
+            0
+        )
+        let halfSingleCoreOn4Cores = SystemMetrics.processCPUPercent(
+            currentTicks: 12_000_000, previousTicks: 0, numer: 125, denom: 3, elapsedNs: 1_000_000_000, coreCount: 4
+        )
+        // 12,000,000 * 125 / 3 = 500,000,000 ns (0.5 core-sec) / 4 core-sec = 12.5%
+        XCTAssertEqual(halfSingleCoreOn4Cores, 12.5, accuracy: 0.001)
+        let fullSingleCoreOn4Cores = SystemMetrics.processCPUPercent(
+            currentTicks: 24_000_000, previousTicks: 0, numer: 125, denom: 3, elapsedNs: 1_000_000_000, coreCount: 4
+        )
+        XCTAssertGreaterThan(fullSingleCoreOn4Cores, halfSingleCoreOn4Cores)
+        XCTAssertEqual(fullSingleCoreOn4Cores, 25.0, accuracy: 0.001)
+
+        // Live libproc process sampling (zero subprocesses)
+        metrics.sampleProcesses(includeCPU: true, includeMemory: true, appNames: [getpid(): "NanoParrotTests"])
+        XCTAssertFalse(metrics.cpuProcessesReady) // Baseline established on first scan
+        XCTAssertFalse(metrics.topMemoryProcesses.isEmpty)
+        Thread.sleep(forTimeInterval: 0.06)
+        // Burn a tiny bit of CPU so current process has measurable ticks
+        var spin = 0
+        for i in 0..<50_000 { spin &+= i }
+        XCTAssertNotEqual(spin, -1)
+        metrics.sampleProcesses(includeCPU: true, includeMemory: true, appNames: [getpid(): "NanoParrotTests"])
+        XCTAssertTrue(metrics.cpuProcessesReady)
+        metrics.clearProcessBaseline()
+        XCTAssertFalse(metrics.cpuProcessesReady)
+        XCTAssertTrue(metrics.topCPUProcesses.isEmpty)
+        XCTAssertTrue(metrics.topMemoryProcesses.isEmpty)
 
         let gib: UInt64 = 1_073_741_824
+        let mib: UInt64 = 1_048_576
+        XCTAssertEqual(SystemMetrics.formatBytesCompact(4 * gib), "4.0G")
+        XCTAssertEqual(SystemMetrics.formatBytesCompact(692 * mib), "692M")
+        XCTAssertEqual(SystemMetrics.formatBytesCompact(128 * 1024), "128K")
+        XCTAssertEqual(SystemMetrics.formatDiskCompact(75_400_000_000), "75.4G")
+        XCTAssertEqual(SystemMetrics.formatDiskCompact(1_250_000_000_000), "1.25T")
         XCTAssertEqual(
             SystemMetrics.formatMemory(used: UInt64(11.8 * Double(gib)), total: 16 * gib),
             "11.8/16G · 74%"
