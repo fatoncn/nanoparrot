@@ -10,6 +10,7 @@ enum ProxyChoice: String, CaseIterable {
 final class LiveMetrics: ObservableObject {
     private(set) var current = SystemMetrics()
     private(set) var expandedMetrics: Set<String> = []
+    private(set) var isPopoverVisible = false
     private var lastProcessSampleAt = -Double.infinity
     private var cpuWarmupTask: Task<Void, Never>?
 
@@ -54,23 +55,39 @@ final class LiveMetrics: ObservableObject {
         }
     }
 
-    func setExpandedMetrics(_ updated: Set<String>, visible: Bool) {
+    func setExpandedMetrics(_ updated: Set<String>) {
+        guard updated != expandedMetrics else { return }
         let added = updated.subtracting(expandedMetrics)
         expandedMetrics = updated
+        var didSend = false
+        func willMutate() {
+            if isPopoverVisible && !didSend {
+                objectWillChange.send()
+                didSend = true
+            }
+        }
         if !updated.contains("cpu") {
             cpuWarmupTask?.cancel()
             cpuWarmupTask = nil
+            willMutate()
+            current.clearCPUBaseline()
         }
-        guard visible else { return }
-        syncExpandedSampling(added: added)
+        if !updated.contains("memory") && !current.topMemoryProcesses.isEmpty {
+            willMutate()
+            current.clearMemoryProcesses()
+        }
+        guard isPopoverVisible else { return }
+        syncExpandedSampling(targets: added, didSend: didSend)
     }
 
     func onPopoverOpened() {
+        isPopoverVisible = true
         objectWillChange.send()
-        syncExpandedSampling(added: expandedMetrics)
+        syncExpandedSampling(targets: expandedMetrics, didSend: true)
     }
 
     func onPopoverClosed() {
+        isPopoverVisible = false
         cpuWarmupTask?.cancel()
         cpuWarmupTask = nil
         lastProcessSampleAt = -Double.infinity
@@ -88,31 +105,22 @@ final class LiveMetrics: ObservableObject {
         objectWillChange.send()
     }
 
-    private func syncExpandedSampling(added: Set<String>) {
-        var didSend = false
+    private func syncExpandedSampling(targets: Set<String>, didSend: Bool) {
+        var sent = didSend
         func willMutate() {
-            if !didSend {
+            if !sent {
                 objectWillChange.send()
-                didSend = true
+                sent = true
             }
         }
-        if expandedMetrics.contains("disk") && current.secondsSinceLastDiskSample > 3 {
+        if targets.contains("disk") && current.secondsSinceLastDiskSample > 3 {
             willMutate()
             current.refreshDiskNow()
         }
-        let incCPU = expandedMetrics.contains("cpu")
-        let incMem = expandedMetrics.contains("memory")
-        if !incCPU && !incMem {
-            if current.cpuProcessesReady || !current.topMemoryProcesses.isEmpty {
-                willMutate()
-                current.clearProcessBaseline()
-            }
-            return
-        }
-        if (incCPU && !current.cpuProcessesReady) || added.contains("cpu") || added.contains("memory") {
+        if targets.contains("cpu") || targets.contains("memory") {
             willMutate()
             sampleProcessesNow()
-            if incCPU && !current.cpuProcessesReady {
+            if targets.contains("cpu") && !current.cpuProcessesReady {
                 scheduleCPUWarmup()
             }
         }
@@ -137,7 +145,7 @@ final class LiveMetrics: ObservableObject {
         cpuWarmupTask?.cancel()
         cpuWarmupTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 350_000_000)
-            guard !Task.isCancelled, let self, self.expandedMetrics.contains("cpu") else { return }
+            guard !Task.isCancelled, let self, self.isPopoverVisible, self.expandedMetrics.contains("cpu") else { return }
             self.objectWillChange.send()
             self.sampleProcessesNow()
         }
@@ -159,6 +167,7 @@ final class Monitor: ObservableObject {
     private let prober = NetworkProber()
     private var history: HistoryStore?
     private var chartRequest = 0
+    private var probeGeneration = 0
     private var pendingManualRefresh = false
     private var pendingWakeRefresh = false
     private var hasRecordedInitial = false
@@ -176,6 +185,7 @@ final class Monitor: ObservableObject {
     }
 
     func handleWake() {
+        probeGeneration &+= 1
         metrics.resetAfterWake()
         refresh(manual: true, wake: true)
     }
@@ -212,17 +222,40 @@ final class Monitor: ObservableObject {
         }
         let direct = prefs.string(forKey: "directHost") ?? NetworkProber.defaultHost
         let url = prefs.string(forKey: "probeURL") ?? NetworkProber.defaultURL
+        let generation = probeGeneration
+        let startedAt = Date()
         Task {
-            readings = await prober.probe(
+            let sampled = await prober.probe(
                 direct: direct,
                 proxy: proxy,
                 url: url,
                 refresh: manual || wake,
                 wake: wake
             )
-            onUpdate?()
             let now = Date()
-            let shouldRecord = manual || wake || !hasRecordedInitial || now.timeIntervalSince(lastRecordAt) >= 14.5
+            if NetworkProber.isProbeInterruptedBySleep(
+                generation: generation,
+                currentGeneration: probeGeneration,
+                wake: wake,
+                startedAt: startedAt,
+                now: now
+            ) {
+                await prober.discardPendingInterval()
+                busy = false
+                pendingWakeRefresh = false
+                pendingManualRefresh = false
+                refresh(manual: true, wake: true)
+                return
+            }
+            readings = sampled
+            onUpdate?()
+            let shouldRecord = NetworkProber.shouldRecordHistory(
+                manual: manual,
+                wake: wake,
+                hasRecordedInitial: hasRecordedInitial,
+                now: now,
+                lastRecordAt: lastRecordAt
+            )
             if shouldRecord {
                 hasRecordedInitial = true
                 lastRecordAt = now

@@ -14,7 +14,7 @@ struct PopoverView: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            SystemCard(metrics: model.metrics, visible: model.visible)
+            SystemCard(metrics: model.metrics)
             NetworkSection(model: model)
             Divider()
             HStack {
@@ -38,7 +38,6 @@ struct PopoverView: View {
 
 private struct SystemCard: View {
     @ObservedObject var metrics: LiveMetrics
-    let visible: Bool
     @AppStorage("expandedMetrics") private var expandedRaw = ""
 
     private var expandedSet: Set<String> {
@@ -84,8 +83,8 @@ private struct SystemCard: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 9)
         .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 12))
-        .onAppear { metrics.setExpandedMetrics(expandedSet, visible: visible) }
-        .onChange(of: expandedRaw) { metrics.setExpandedMetrics(expandedSet, visible: visible) }
+        .onAppear { metrics.setExpandedMetrics(expandedSet) }
+        .onChange(of: expandedRaw) { metrics.setExpandedMetrics(expandedSet) }
     }
 
     private func metricHeader(

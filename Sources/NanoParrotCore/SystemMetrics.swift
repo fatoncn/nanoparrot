@@ -45,6 +45,7 @@ public struct SystemMetrics {
     public private(set) var externalVolumes: [VolumeUsage] = []
     public private(set) var systemAlert: SystemAlert?
     private let wallClock: () -> Date
+    private let pressureReader: () -> Int
     private var lastWallDate: Date?
     private var previousTicks: [UInt32] = []
     private var counters: [String: (UInt32, UInt32)] = [:]
@@ -78,10 +79,15 @@ public struct SystemMetrics {
 
     public init() {
         wallClock = { Date() }
+        pressureReader = { Self.readMemoryPressure() }
     }
 
-    init(wallClock: @escaping () -> Date) {
+    init(
+        wallClock: @escaping () -> Date,
+        pressureReader: @escaping () -> Int = { SystemMetrics.readMemoryPressure() }
+    ) {
         self.wallClock = wallClock
+        self.pressureReader = pressureReader
     }
 
     public mutating func resetAfterWake() {
@@ -93,11 +99,19 @@ public struct SystemMetrics {
         clearProcessBaseline()
     }
 
-    public mutating func clearProcessBaseline() {
+    public mutating func clearCPUBaseline() {
         processCPUTicks.removeAll(keepingCapacity: false)
         lastProcessMachTicks = 0
         cpuProcessesReady = false
         topCPUProcesses = []
+    }
+
+    public mutating func clearMemoryProcesses() {
+        topMemoryProcesses = []
+    }
+
+    public mutating func clearProcessBaseline() {
+        clearCPUBaseline()
         topMemoryProcesses = []
     }
 
@@ -253,7 +267,7 @@ public struct SystemMetrics {
             swapUsed = swap.xsu_used
             swapTotal = swap.xsu_total
         }
-        memoryPressure = Self.readMemoryPressure()
+        memoryPressure = pressureReader()
         if recordAlert && hasCPUDiff {
             systemAlert = alertTracker.update(cpu: cpu, memoryPressure: memoryPressure)
         }
@@ -313,30 +327,32 @@ public struct SystemMetrics {
             }
         }
 
-        let keys: [URLResourceKey] = [
+        let idKeys: [URLResourceKey] = [
             .volumeNameKey, .volumeIsLocalKey, .volumeIsRootFileSystemKey,
-            .volumeIsInternalKey, .volumeIsBrowsableKey,
+            .volumeIsInternalKey, .volumeIsBrowsableKey
+        ]
+        let capKeys: Set<URLResourceKey> = [
             .volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey
         ]
         guard let urls = FileManager.default.mountedVolumeURLs(
-            includingResourceValuesForKeys: keys,
+            includingResourceValuesForKeys: idKeys,
             options: [.skipHiddenVolumes]
         ) else { return }
         var vols: [VolumeUsage] = []
-        let keySet = Set(keys)
-        for var url in urls {
-            url.removeAllCachedResourceValues()
-            guard let v = try? url.resourceValues(forKeys: keySet),
-                  v.volumeIsLocal == true,
-                  v.volumeIsRootFileSystem != true,
-                  v.volumeIsInternal == false,
-                  v.volumeIsBrowsable != false else { continue }
-            let total = UInt64(max(0, v.volumeTotalCapacity ?? 0))
+        let idKeySet = Set(idKeys)
+        for url in urls {
+            guard let id = try? url.resourceValues(forKeys: idKeySet),
+                  id.volumeIsLocal == true,
+                  id.volumeIsRootFileSystem != true,
+                  id.volumeIsInternal == false,
+                  id.volumeIsBrowsable != false,
+                  let cap = try? url.resourceValues(forKeys: capKeys) else { continue }
+            let total = UInt64(max(0, cap.volumeTotalCapacity ?? 0))
             guard total > 0 else { continue }
-            let availRaw = v.volumeAvailableCapacityForImportantUsage ?? Int64(v.volumeAvailableCapacity ?? 0)
+            let availRaw = cap.volumeAvailableCapacityForImportantUsage ?? Int64(cap.volumeAvailableCapacity ?? 0)
             let avail = min(total, UInt64(max(0, availRaw)))
             let used = total > avail ? total - avail : 0
-            let name = (v.volumeName?.isEmpty == false) ? v.volumeName! : url.lastPathComponent
+            let name = (id.volumeName?.isEmpty == false) ? id.volumeName! : url.lastPathComponent
             vols.append(VolumeUsage(
                 path: url.path,
                 name: name,
@@ -350,15 +366,8 @@ public struct SystemMetrics {
     }
 
     public mutating func sampleProcesses(includeCPU: Bool, includeMemory: Bool, appNames: [Int32: String]) {
-        if !includeCPU {
-            processCPUTicks.removeAll(keepingCapacity: false)
-            lastProcessMachTicks = 0
-            cpuProcessesReady = false
-            topCPUProcesses = []
-        }
-        if !includeMemory {
-            topMemoryProcesses = []
-        }
+        if !includeCPU { clearCPUBaseline() }
+        if !includeMemory { clearMemoryProcesses() }
         guard includeCPU || includeMemory else { return }
 
         let estimate = max(64, Int(proc_listallpids(nil, 0)) + 32)

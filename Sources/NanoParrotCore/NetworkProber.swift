@@ -189,6 +189,24 @@ public actor NetworkProber {
             (!manual || (validHost(cleanHost) && (1...65535).contains(Int(cleanPort) ?? 0)))
     }
 
+    public static func isProbeInterruptedBySleep(
+        generation: Int, currentGeneration: Int, wake: Bool, startedAt: Date, now: Date
+    ) -> Bool {
+        generation != currentGeneration || (!wake && (now.timeIntervalSince(startedAt) > 20 || now < startedAt))
+    }
+
+    public static func shouldRecordHistory(
+        manual: Bool, wake: Bool, hasRecordedInitial: Bool, now: Date, lastRecordAt: Date
+    ) -> Bool {
+        manual || wake || !hasRecordedInitial || now.timeIntervalSince(lastRecordAt) >= 14.5 || now < lastRecordAt
+    }
+
+    public func discardPendingInterval() {
+        gatewayInterval.reset()
+        directInterval.reset()
+        proxyInterval.reset()
+    }
+
     func resolveGateway(refresh: Bool = false) async -> String? {
         let current = clock()
         let expired = lastRoute.map { current.timeIntervalSince($0) >= 60 || current < $0 } ?? true
