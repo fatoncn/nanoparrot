@@ -1,0 +1,182 @@
+import Foundation
+import SystemConfiguration
+import Darwin
+
+public enum ProxyMode: Sendable {
+    case systemAuto, manual(String, Int), disabled
+}
+
+struct Endpoint: Equatable, Sendable {
+    let host: String
+    let port: Int
+    var socks = false
+
+    static func discover(_ settings: [String: Any]) -> Endpoint? {
+        for key in ["HTTPS", "HTTP", "SOCKS"] {
+            guard (settings[key + "Enable"] as? NSNumber)?.boolValue == true,
+                  let host = settings[key + "Proxy"] as? String, !host.isEmpty,
+                  let port = settings[key + "Port"] as? Int, (1...65535).contains(port) else { continue }
+            return Endpoint(host: host, port: port, socks: key == "SOCKS")
+        }
+        return nil
+    }
+
+    var dictionary: [AnyHashable: Any] {
+        if socks { return ["SOCKSEnable": 1, "SOCKSProxy": host, "SOCKSPort": port] }
+        return ["HTTPEnable": 1, "HTTPProxy": host, "HTTPPort": port,
+                "HTTPSEnable": 1, "HTTPSProxy": host, "HTTPSPort": port]
+    }
+}
+
+struct ProxyWindow {
+    private var failures: [Bool] = []
+
+    mutating func append(_ attempts: [Double?]) -> Measurement {
+        failures = Array((failures + attempts.map { $0 == nil }).suffix(12))
+        let loss = 100 * Double(failures.filter { $0 }.count) / Double(max(1, failures.count))
+        let times = attempts.compactMap { $0 }
+        guard !times.isEmpty else { return Measurement(loss: loss) }
+        let avg = times.reduce(0, +) / Double(times.count)
+        let variance = times.reduce(0) { $0 + ($1 - avg) * ($1 - avg) } / Double(times.count)
+        return Measurement(avg: avg, jitter: sqrt(variance), loss: loss)
+    }
+}
+
+public actor NetworkProber {
+    public static let defaultHost = "223.5.5.5"
+    public static let defaultURL = "https://www.gstatic.com/generate_204"
+    private var gateway: String?
+    private var lastRoute = -Double.infinity
+    private var lastEndpoint: Endpoint?
+    private var lastURL: String?
+    private var window = ProxyWindow()
+
+    public init() {}
+
+    public static func validHost(_ host: String) -> Bool {
+        !host.isEmpty && host.count <= 253 && !host.hasPrefix("-") &&
+            host.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || ".-:".contains($0)) }
+    }
+
+    public func probe(direct: String, proxy: ProxyMode, url: String, refresh: Bool = false) async -> Samples {
+        let now = ProcessInfo.processInfo.systemUptime
+        if refresh || gateway == nil || now - lastRoute >= 60 {
+            let route = await Self.command("/sbin/route", ["-n", "get", "default"])
+            gateway = Self.parseRoute(route)
+            lastRoute = now
+        }
+        let local = gateway
+        async let lan = Self.ping(local)
+        async let isp = Self.ping(direct)
+        let exit = await probeProxy(proxy, url: url)
+        return await [.gateway: lan, .direct: isp, .proxy: exit]
+    }
+
+    static func parseRoute(_ output: String) -> String? {
+        for line in output.split(separator: "\n") {
+            let fields = line.split(whereSeparator: \.isWhitespace)
+            guard fields.count == 2, fields[0] == "gateway:" else { continue }
+            let address = String(fields[1])
+            var ip = in_addr()
+            if inet_pton(AF_INET, address, &ip) == 1 { return address }
+        }
+        return nil
+    }
+
+    private static func ping(_ host: String?) async -> Reading {
+        guard let host, validHost(host) else { return .active("无有效路由或目标", Measurement()) }
+        let output = await command("/sbin/ping", ["-n", "-q", "-c", "5", "-W", "1000", "-i", "0.2", host])
+        return .active(host, parsePing(output))
+    }
+
+    static func parsePing(_ output: String) -> Measurement {
+        guard let range = output.range(of: "% packet loss"),
+              let token = output[..<range.lowerBound].split(whereSeparator: \.isWhitespace).last,
+              let loss = Double(token), (0...100).contains(loss) else { return Measurement() }
+        guard loss < 100, let line = output.split(separator: "\n").first(where: { $0.contains("round-trip") }),
+              let values = line.split(separator: "=").last?.split(whereSeparator: \.isWhitespace).first
+        else { return Measurement(loss: loss) }
+        let numbers = values.split(separator: "/").compactMap { Double($0) }
+        guard numbers.count == 4, numbers.allSatisfy({ $0.isFinite && $0 >= 0 }) else {
+            return Measurement(loss: loss)
+        }
+        return Measurement(avg: numbers[1], jitter: numbers[3], loss: loss)
+    }
+
+    // Both commands have small bounded output. Keep all process waits off the cooperative pool.
+    private static func command(_ path: String, _ arguments: [String]) async -> String {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let task = Process()
+                let pipe = Pipe()
+                task.executableURL = URL(fileURLWithPath: path)
+                task.arguments = arguments
+                task.environment = ["LC_ALL": "C"]
+                task.standardOutput = pipe
+                task.standardError = FileHandle.nullDevice
+                let ended = DispatchSemaphore(value: 0)
+                task.terminationHandler = { _ in ended.signal() }
+                do {
+                    try task.run()
+                    if ended.wait(timeout: .now() + 6) == .timedOut, task.isRunning {
+                        kill(task.processIdentifier, SIGKILL)
+                    }
+                    task.waitUntilExit()
+                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                    continuation.resume(returning: String(decoding: data, as: UTF8.self))
+                } catch {
+                    continuation.resume(returning: "")
+                }
+            }
+        }
+    }
+
+    private func probeProxy(_ mode: ProxyMode, url: String) async -> Reading {
+        let endpoint: Endpoint?
+        switch mode {
+        case .disabled:
+            lastEndpoint = nil
+            return .disabled
+        case .manual(let host, let port):
+            guard Self.validHost(host), (1...65535).contains(port) else {
+                lastEndpoint = nil
+                return .active("配置无效", Measurement())
+            }
+            endpoint = Endpoint(host: host, port: port)
+        case .systemAuto:
+            endpoint = Endpoint.discover(SCDynamicStoreCopyProxies(nil) as? [String: Any] ?? [:])
+        }
+        if endpoint != lastEndpoint || url != lastURL { window = ProxyWindow() }
+        lastEndpoint = endpoint
+        lastURL = url
+        guard let endpoint else { return .notConfigured }
+        let label = "\(endpoint.host):\(endpoint.port)"
+        guard let target = URL(string: url), target.scheme == "https", target.host != nil,
+              target.user == nil, target.password == nil else { return .active("探测网址无效", Measurement()) }
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = endpoint.dictionary
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 4
+        config.timeoutIntervalForResource = 4
+        config.urlCredentialStorage = nil
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+        let times = await withTaskGroup(of: Double?.self) { group in
+            for _ in 0..<3 {
+                group.addTask {
+                    let start = ProcessInfo.processInfo.systemUptime
+                    do {
+                        let (_, response) = try await session.data(from: target)
+                        guard let http = response as? HTTPURLResponse, http.statusCode == 204,
+                              http.url == target else { return nil }
+                        return (ProcessInfo.processInfo.systemUptime - start) * 1000
+                    } catch { return nil }
+                }
+            }
+            var results: [Double?] = []
+            for await result in group { results.append(result) }
+            return results
+        }
+        return .active(label, window.append(times))
+    }
+}
