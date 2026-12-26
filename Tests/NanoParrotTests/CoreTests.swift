@@ -67,6 +67,52 @@ final class CoreTests: XCTestCase {
         let outage = window.append([nil, nil, nil])
         XCTAssertEqual(outage.loss, 25)
         XCTAssertTrue(outage.disconnected)
+
+        var sequential = ProxyWindow()
+        let r1 = sequential.append([220, 250, 280])
+        XCTAssertEqual(r1.avgLatencyMs ?? -1, 250, accuracy: 0.001)
+        XCTAssertEqual(r1.jitterMs ?? -1, sqrt(600), accuracy: 0.001)
+        XCTAssertEqual(r1.loss, 0)
+        let r2 = sequential.append([240, nil, 300])
+        XCTAssertEqual(r2.avgLatencyMs ?? -1, 270, accuracy: 0.001)
+        XCTAssertEqual(r2.jitterMs ?? -1, 30, accuracy: 0.001)
+        XCTAssertEqual(r2.loss, 100.0 / 6.0, accuracy: 0.001)
+
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let firstTx = ProxyTransactionTiming(
+            requestStart: base,
+            responseStart: base.addingTimeInterval(1.2),
+            responseEnd: base.addingTimeInterval(1.25)
+        )
+        let lastTx = ProxyTransactionTiming(
+            requestStart: base.addingTimeInterval(1.5),
+            responseStart: base.addingTimeInterval(1.74),
+            responseEnd: base.addingTimeInterval(1.75)
+        )
+        XCTAssertEqual(NetworkProber.transactionRTTMs([firstTx, lastTx], fallback: 1800), 250, accuracy: 0.001)
+
+        let startOnlyResponse = ProxyTransactionTiming(
+            requestStart: base,
+            responseStart: base.addingTimeInterval(0.31),
+            responseEnd: nil
+        )
+        XCTAssertEqual(NetworkProber.transactionRTTMs([startOnlyResponse], fallback: 1500), 310, accuracy: 0.001)
+
+        let missingRequest = ProxyTransactionTiming(
+            requestStart: nil,
+            responseStart: base.addingTimeInterval(0.2),
+            responseEnd: base.addingTimeInterval(0.21)
+        )
+        XCTAssertEqual(NetworkProber.transactionRTTMs([missingRequest], fallback: 420), 420, accuracy: 0.001)
+        XCTAssertEqual(NetworkProber.transactionRTTMs([], fallback: 380), 380, accuracy: 0.001)
+
+        let negativeDelta = ProxyTransactionTiming(
+            requestStart: base.addingTimeInterval(0.5),
+            responseStart: base.addingTimeInterval(0.4),
+            responseEnd: base.addingTimeInterval(0.45)
+        )
+        XCTAssertEqual(NetworkProber.transactionRTTMs([negativeDelta], fallback: 500), 0, accuracy: 0.001)
+        XCTAssertEqual(NetworkProber.transactionRTTMs([], fallback: -25), 0, accuracy: 0.001)
     }
 
     func testCPUAndCounters() {

@@ -42,6 +42,39 @@ struct ProxyWindow {
     }
 }
 
+struct ProxyTransactionTiming: Sendable, Equatable {
+    let requestStart: Date?
+    let responseStart: Date?
+    let responseEnd: Date?
+}
+
+private final class ProxyMetricsCollector: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var timings: [ProxyTransactionTiming] = []
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        let collected = metrics.transactionMetrics
+            .filter { $0.resourceFetchType != .localCache }
+            .map {
+                ProxyTransactionTiming(
+                    requestStart: $0.requestStartDate,
+                    responseStart: $0.responseStartDate,
+                    responseEnd: $0.responseEndDate
+                )
+            }
+        lock.lock()
+        timings = collected
+        lock.unlock()
+    }
+
+    func rttMs(fallback: Double) -> Double {
+        lock.lock()
+        let snapshot = timings
+        lock.unlock()
+        return NetworkProber.transactionRTTMs(snapshot, fallback: fallback)
+    }
+}
+
 public actor NetworkProber {
     public static let defaultHost = "223.5.5.5"
     public static let defaultURL = "https://www.gstatic.com/generate_204"
@@ -49,9 +82,16 @@ public actor NetworkProber {
     private var lastRoute = -Double.infinity
     private var lastEndpoint: Endpoint?
     private var lastURL: String?
+    private var proxySession: URLSession?
+    private var sessionEndpoint: Endpoint?
+    private var sessionTarget: URL?
     private var window = ProxyWindow()
 
     public init() {}
+
+    deinit {
+        proxySession?.finishTasksAndInvalidate()
+    }
 
     public static func validHost(_ host: String) -> Bool {
         !host.isEmpty && host.count <= 253 && !host.hasPrefix("-") &&
@@ -133,14 +173,52 @@ public actor NetworkProber {
         }
     }
 
+    static func transactionRTTMs(_ transactions: [ProxyTransactionTiming], fallback: Double) -> Double {
+        if let last = transactions.last,
+           let start = last.requestStart,
+           let end = last.responseEnd ?? last.responseStart {
+            let ms = end.timeIntervalSince(start) * 1000
+            if ms.isFinite { return max(0, ms) }
+        }
+        return fallback.isFinite ? max(0, fallback) : 0
+    }
+
+    private func invalidateProxySession() {
+        proxySession?.finishTasksAndInvalidate()
+        proxySession = nil
+        sessionEndpoint = nil
+        sessionTarget = nil
+    }
+
+    private func session(for endpoint: Endpoint, target: URL) -> URLSession {
+        if let existing = proxySession, sessionEndpoint == endpoint, sessionTarget == target {
+            return existing
+        }
+        invalidateProxySession()
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = endpoint.dictionary
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 4
+        config.timeoutIntervalForResource = 4
+        config.urlCredentialStorage = nil
+        let created = URLSession(configuration: config)
+        proxySession = created
+        sessionEndpoint = endpoint
+        sessionTarget = target
+        return created
+    }
+
     private func probeProxy(_ mode: ProxyMode, url: String) async -> Reading {
         let endpoint: Endpoint?
         switch mode {
         case .disabled:
+            invalidateProxySession()
             lastEndpoint = nil
             return .disabled
         case .manual(let host, let port):
             guard Self.validHost(host), (1...65535).contains(port) else {
+                invalidateProxySession()
                 lastEndpoint = nil
                 return .active("配置无效", Measurement())
             }
@@ -151,33 +229,34 @@ public actor NetworkProber {
         if endpoint != lastEndpoint || url != lastURL { window = ProxyWindow() }
         lastEndpoint = endpoint
         lastURL = url
-        guard let endpoint else { return .notConfigured }
+        guard let endpoint else {
+            invalidateProxySession()
+            return .notConfigured
+        }
         let label = "\(endpoint.host):\(endpoint.port)"
         guard let target = URL(string: url), target.scheme == "https", target.host != nil,
-              target.user == nil, target.password == nil else { return .active("探测网址无效", Measurement()) }
-        let config = URLSessionConfiguration.ephemeral
-        config.connectionProxyDictionary = endpoint.dictionary
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.timeoutIntervalForRequest = 4
-        config.timeoutIntervalForResource = 4
-        config.urlCredentialStorage = nil
-        let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
-        let times = await withTaskGroup(of: Double?.self) { group in
-            for _ in 0..<3 {
-                group.addTask {
-                    let start = ProcessInfo.processInfo.systemUptime
-                    do {
-                        let (_, response) = try await session.data(from: target)
-                        guard let http = response as? HTTPURLResponse, http.statusCode == 204,
-                              http.url == target else { return nil }
-                        return (ProcessInfo.processInfo.systemUptime - start) * 1000
-                    } catch { return nil }
+              target.user == nil, target.password == nil else {
+            invalidateProxySession()
+            return .active("探测网址无效", Measurement())
+        }
+        let activeSession = session(for: endpoint, target: target)
+        var times: [Double?] = []
+        times.reserveCapacity(3)
+        for _ in 0..<3 {
+            let collector = ProxyMetricsCollector()
+            let start = ProcessInfo.processInfo.systemUptime
+            do {
+                let (_, response) = try await activeSession.data(from: target, delegate: collector)
+                let elapsed = (ProcessInfo.processInfo.systemUptime - start) * 1000
+                guard let http = response as? HTTPURLResponse, http.statusCode == 204,
+                      http.url == target else {
+                    times.append(nil)
+                    continue
                 }
+                times.append(collector.rttMs(fallback: elapsed))
+            } catch {
+                times.append(nil)
             }
-            var results: [Double?] = []
-            for await result in group { results.append(result) }
-            return results
         }
         return .active(label, window.append(times))
     }
