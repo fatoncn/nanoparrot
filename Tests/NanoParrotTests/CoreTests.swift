@@ -8,6 +8,10 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(NetworkProber.parsePing(stats), Measurement(avg: 3.2, jitter: 2, loss: 0))
         XCTAssertEqual(NetworkProber.parsePing(stats.replacingOccurrences(of: "0.0%", with: "40.0%")),
                        Measurement(avg: 3.2, jitter: 2, loss: 40))
+        let singlePacketNan = "1 packets transmitted, 1 packets received, 0.0% packet loss\nround-trip min/avg/max/stddev = 12.068/12.068/12.068/nan ms"
+        let parsedNan = NetworkProber.parsePing(singlePacketNan)
+        XCTAssertEqual(parsedNan, Measurement(avg: 12.068, jitter: 0, loss: 0))
+        XCTAssertFalse(parsedNan.disconnected)
         XCTAssertEqual(NetworkProber.parsePing("5 packets transmitted, 0 packets received, 100.0% packet loss"), Measurement())
         XCTAssertTrue(NetworkProber.parsePing("").disconnected)
         XCTAssertNil(NetworkProber.parseRoute("route: not in table"))
@@ -168,6 +172,27 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(fullLoss.loss, 100.0, accuracy: 0.001)
         XCTAssertNil(fullLoss.avgLatencyMs)
         XCTAssertTrue(fullLoss.disconnected)
+
+        // Independent 15s interval buffer does not carry prior 60s rolling drops into subsequent clean 15s intervals
+        var rolling = SampleWindow()
+        var interval = IntervalBuffer()
+        let batch1: [Double?] = [10, nil, 20, 20, 30]
+        _ = rolling.append(batch1)
+        interval.append(batch1)
+        let firstInterval = try? XCTUnwrap(interval.drain())
+        XCTAssertEqual(firstInterval?.loss ?? -1, 20.0, accuracy: 0.001)
+        XCTAssertEqual(firstInterval?.avgLatencyMs ?? -1, 20.0, accuracy: 0.001)
+        XCTAssertTrue(interval.isEmpty)
+        XCTAssertNil(interval.drain())
+
+        let batch2: [Double?] = [12, 14, 16, 18, 20]
+        let rollingAfterClean = rolling.append(batch2)
+        interval.append(batch2)
+        let secondInterval = try? XCTUnwrap(interval.drain())
+        XCTAssertEqual(rollingAfterClean.loss, 10.0, accuracy: 0.001) // 60s rolling still tracks 1/10
+        XCTAssertEqual(secondInterval?.loss ?? -1, 0.0, accuracy: 0.001) // clean 15s interval records 0% loss
+        XCTAssertEqual(secondInterval?.avgLatencyMs ?? -1, 16.0, accuracy: 0.001)
+        XCTAssertEqual(secondInterval?.jitterMs ?? -1, sqrt(8), accuracy: 0.001)
 
         let base = Date(timeIntervalSince1970: 1_700_000_000)
         let firstTx = ProxyTransactionTiming(

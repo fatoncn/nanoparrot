@@ -98,9 +98,11 @@ final class Monitor: ObservableObject {
             if shouldRecord {
                 hasRecordedInitial = true
                 periodicSamplesSinceRecord = 0
+                let drained = await prober.drainIntervalReadings()
+                let payload = drained.isEmpty ? readings : drained
                 do {
                     let store = try ensureHistory()
-                    try await store.record(readings)
+                    try await store.record(payload)
                 } catch {
                     historyFailure(history == nil ? "open" : "record", error)
                 }

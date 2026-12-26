@@ -71,6 +71,34 @@ struct SampleWindow {
     }
 }
 
+struct IntervalBuffer {
+    private var samples: [Double?] = []
+
+    var isEmpty: Bool { samples.isEmpty }
+
+    mutating func reset() {
+        samples.removeAll(keepingCapacity: true)
+    }
+
+    mutating func append(_ attempts: [Double?]) {
+        samples.append(contentsOf: attempts)
+    }
+
+    mutating func drain() -> Measurement? {
+        guard !samples.isEmpty else { return nil }
+        defer { samples.removeAll(keepingCapacity: true) }
+        let failed = samples.filter { $0 == nil }.count
+        let loss = 100 * Double(failed) / Double(samples.count)
+        let valid = samples.compactMap { $0 }
+        guard !valid.isEmpty else {
+            return Measurement(loss: loss, disconnected: true)
+        }
+        let avg = valid.reduce(0, +) / Double(valid.count)
+        let variance = valid.reduce(0) { $0 + ($1 - avg) * ($1 - avg) } / Double(valid.count)
+        return Measurement(avg: avg, jitter: sqrt(variance), loss: loss, disconnected: loss == 100)
+    }
+}
+
 struct ProxyTransactionTiming: Sendable, Equatable {
     let requestStart: Date?
     let responseStart: Date?
@@ -121,6 +149,10 @@ public actor NetworkProber {
     private var gatewayWindow = SampleWindow()
     private var directWindow = SampleWindow()
     private var proxyWindow = SampleWindow()
+    private var gatewayInterval = IntervalBuffer()
+    private var directInterval = IntervalBuffer()
+    private var proxyInterval = IntervalBuffer()
+    private var latestReadings: Samples = [:]
 
     public init(now: @escaping @Sendable () -> Date = { Date() }) {
         clock = now
@@ -165,12 +197,14 @@ public actor NetworkProber {
         let validLocal = (local != nil && Self.validHost(local!)) ? local : nil
         if validLocal != lastGateway {
             gatewayWindow.reset()
+            gatewayInterval.reset()
             lastGateway = validLocal
         }
         let cleanDirect = direct.trimmingCharacters(in: .whitespacesAndNewlines)
         let validDirect = Self.validHost(cleanDirect) ? cleanDirect : nil
         if validDirect != lastDirect {
             directWindow.reset()
+            directInterval.reset()
             lastDirect = validDirect
         }
         let gatewayCount = (refresh || gatewayWindow.isEmpty) ? 3 : 1
@@ -183,17 +217,44 @@ public actor NetworkProber {
         let exit = await probeProxy(proxy, url: url, refresh: refresh)
         let (lanAttempts, ispAttempts) = await icmp
 
-        let lan: Reading = if let validLocal, let lanAttempts {
-            .active(validLocal, gatewayWindow.append(lanAttempts))
+        let lan: Reading
+        if let validLocal, let lanAttempts {
+            gatewayInterval.append(lanAttempts)
+            lan = .active(validLocal, gatewayWindow.append(lanAttempts))
         } else {
-            .active("无有效路由或目标", Measurement())
+            gatewayInterval.reset()
+            lan = .active("无有效路由或目标", Measurement())
         }
-        let isp: Reading = if let validDirect, let ispAttempts {
-            .active(validDirect, directWindow.append(ispAttempts))
+        let isp: Reading
+        if let validDirect, let ispAttempts {
+            directInterval.append(ispAttempts)
+            isp = .active(validDirect, directWindow.append(ispAttempts))
         } else {
-            .active("无有效路由或目标", Measurement())
+            directInterval.reset()
+            isp = .active("无有效路由或目标", Measurement())
         }
-        return [.gateway: lan, .direct: isp, .proxy: exit]
+        let result: Samples = [.gateway: lan, .direct: isp, .proxy: exit]
+        latestReadings = result
+        return result
+    }
+
+    public func drainIntervalReadings() -> Samples {
+        var snapshot: Samples = [:]
+        for layer in Layer.allCases {
+            guard let reading = latestReadings[layer] else { continue }
+            switch reading {
+            case .notConfigured, .disabled:
+                snapshot[layer] = reading
+            case .active(let target, let fallback):
+                let drained: Measurement? = switch layer {
+                case .gateway: gatewayInterval.drain()
+                case .direct: directInterval.drain()
+                case .proxy: proxyInterval.drain()
+                }
+                snapshot[layer] = .active(target, drained ?? fallback)
+            }
+        }
+        return snapshot
     }
 
     static func parseRoute(_ output: String) -> String? {
@@ -242,11 +303,16 @@ public actor NetworkProber {
         guard loss < 100, let line = output.split(separator: "\n").first(where: { $0.contains("round-trip") }),
               let values = line.split(separator: "=").last?.split(whereSeparator: \.isWhitespace).first
         else { return Measurement(loss: loss) }
-        let numbers = values.split(separator: "/").compactMap { Double($0) }
-        guard numbers.count == 4, numbers.allSatisfy({ $0.isFinite && $0 >= 0 }) else {
+        let numbers = values.split(separator: "/").map { Double($0) }
+        guard numbers.count == 4,
+              let minMs = numbers[0], minMs.isFinite, minMs >= 0,
+              let avgMs = numbers[1], avgMs.isFinite, avgMs >= 0,
+              let maxMs = numbers[2], maxMs.isFinite, maxMs >= 0 else {
             return Measurement(loss: loss)
         }
-        return Measurement(avg: numbers[1], jitter: numbers[3], loss: loss)
+        let rawJitter = numbers[3] ?? 0
+        let jitterMs = (rawJitter.isFinite && rawJitter >= 0) ? rawJitter : 0
+        return Measurement(avg: avgMs, jitter: jitterMs, loss: loss)
     }
 
     // Both commands have small bounded output. Keep all process waits off the cooperative pool.
@@ -321,12 +387,14 @@ public actor NetworkProber {
         case .disabled:
             invalidateProxySession()
             proxyWindow.reset()
+            proxyInterval.reset()
             lastEndpoint = nil
             return .disabled
         case .manual(let host, let port):
             guard Self.validHost(host), (1...65535).contains(port) else {
                 invalidateProxySession()
                 proxyWindow.reset()
+                proxyInterval.reset()
                 lastEndpoint = nil
                 return .active("配置无效", Measurement())
             }
@@ -334,12 +402,16 @@ public actor NetworkProber {
         case .systemAuto:
             endpoint = Endpoint.discover(SCDynamicStoreCopyProxies(nil) as? [String: Any] ?? [:])
         }
-        if endpoint != lastEndpoint || url != lastURL { proxyWindow.reset() }
+        if endpoint != lastEndpoint || url != lastURL {
+            proxyWindow.reset()
+            proxyInterval.reset()
+        }
         lastEndpoint = endpoint
         lastURL = url
         guard let endpoint else {
             invalidateProxySession()
             proxyWindow.reset()
+            proxyInterval.reset()
             return .notConfigured
         }
         let label = "\(endpoint.host):\(endpoint.port)"
@@ -347,6 +419,7 @@ public actor NetworkProber {
               target.user == nil, target.password == nil else {
             invalidateProxySession()
             proxyWindow.reset()
+            proxyInterval.reset()
             return .active("探测网址无效", Measurement())
         }
         let activeSession = session(for: endpoint, target: target)
@@ -369,6 +442,7 @@ public actor NetworkProber {
                 times.append(nil)
             }
         }
+        proxyInterval.append(times)
         return .active(label, proxyWindow.append(times))
     }
 }
