@@ -7,8 +7,26 @@ enum ProxyChoice: String, CaseIterable {
 }
 
 @MainActor
+final class LiveMetrics: ObservableObject {
+    private(set) var current = SystemMetrics()
+
+    var cpu: Double { current.cpu }
+    var download: Double { current.download }
+    var upload: Double { current.upload }
+
+    func sample(publish: Bool) {
+        if publish { objectWillChange.send() }
+        current.sample()
+    }
+
+    func notify() {
+        objectWillChange.send()
+    }
+}
+
+@MainActor
 final class Monitor: ObservableObject {
-    @Published var metrics = SystemMetrics()
+    let metrics = LiveMetrics()
     @Published var readings: Samples = [:]
     @Published var busy = false
     @Published var historyError = false
@@ -148,9 +166,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         ) { [weak self] _ in
             Task { @MainActor in self?.monitor.refresh(manual: true) }
         }
-        monitor.metrics.sample()
+        monitor.metrics.sample(publish: false)
         monitor.repeatEvery(1) {
-            self.monitor.metrics.sample()
+            self.monitor.metrics.sample(publish: self.monitor.visible)
             self.updateTitle()
         }
         monitor.start()
@@ -158,10 +176,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func updateTitle() {
+        guard let button = item.button else { return }
         let mode = DisplayMode(rawValue: UserDefaults.standard.string(forKey: "display") ?? "") ?? .iconOnlyAlertOnIssue
         let title = mode.title(monitor.readings, download: monitor.metrics.download)
-        item.button?.title = title
-        item.button?.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
+        let position: NSControl.ImagePosition = title.isEmpty ? .imageOnly : .imageLeading
+        if button.title != title { button.title = title }
+        if button.imagePosition != position { button.imagePosition = position }
     }
 
     private func updateStatus() {
@@ -184,6 +204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let delay = blinking ? 0.11 : 1 / SystemMetrics.fps(cpu: monitor.metrics.cpu)
         let timer = Timer(timeInterval: delay, target: self, selector: #selector(animate), userInfo: nil, repeats: false)
         timer.fireDate = Date().addingTimeInterval(delay)
+        timer.tolerance = delay * 0.1
         animation = timer
         RunLoop.main.add(timer, forMode: .common)
     }
@@ -192,6 +213,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard let button = item.button else { return }
         if popover.isShown { popover.performClose(nil); return }
         monitor.visible = true
+        monitor.metrics.notify()
         monitor.loadChart()
         NSApp.activate()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)

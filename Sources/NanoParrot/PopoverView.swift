@@ -14,7 +14,7 @@ struct PopoverView: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            header
+            Header(model: model, metrics: model.metrics)
             VStack(spacing: 0) {
                 ForEach(Layer.allCases, id: \.self) { layer in
                     if layer != .gateway { Divider() }
@@ -43,28 +43,6 @@ struct PopoverView: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    private var header: some View {
-        let verdict = NetworkVerdict(model.readings)
-        let color: Color = model.readings.isEmpty ? .secondary :
-            (verdict.severity == .healthy ? .green : verdict.severity == .critical ? .red : .orange)
-        let label = model.readings.isEmpty ? "探测中" : verdict.alert.isEmpty ? "全部正常" : verdict.alert
-        return HStack(spacing: 6) {
-            Text(label).fontWeight(.semibold)
-                .padding(.vertical, 5).padding(.horizontal, 8)
-                .background(color.opacity(0.18), in: Capsule())
-            Spacer(minLength: 0)
-            Text("CPU \(Int(model.metrics.cpu.rounded()))%")
-            Text("↓\(DisplayMode.speed(model.metrics.download)) ↑\(DisplayMode.speed(model.metrics.upload))")
-                .help("下载与上传速率（字节/秒）")
-            Button { model.refresh(manual: true) } label: {
-                Image(systemName: "arrow.clockwise")
-                    .symbolEffect(.pulse, isActive: model.busy)
-            }
-            .disabled(model.busy).buttonStyle(.plain).help("立即刷新")
-        }
-        .lineLimit(1).minimumScaleFactor(0.8)
-    }
-
     private func row(_ layer: Layer) -> some View {
         let reading = model.readings[layer]
         return HStack(spacing: 6) {
@@ -82,6 +60,33 @@ struct PopoverView: View {
             }
         }
         .padding(.vertical, 8)
+    }
+}
+
+private struct Header: View {
+    @ObservedObject var model: Monitor
+    @ObservedObject var metrics: LiveMetrics
+
+    var body: some View {
+        let verdict = NetworkVerdict(model.readings)
+        let color: Color = model.readings.isEmpty ? .secondary :
+            (verdict.severity == .healthy ? .green : verdict.severity == .critical ? .red : .orange)
+        let label = model.readings.isEmpty ? "探测中" : verdict.alert.isEmpty ? "全部正常" : verdict.alert
+        return HStack(spacing: 6) {
+            Text(label).fontWeight(.semibold)
+                .padding(.vertical, 5).padding(.horizontal, 8)
+                .background(color.opacity(0.18), in: Capsule())
+            Spacer(minLength: 0)
+            Text("CPU \(Int(metrics.cpu.rounded()))%")
+            Text("↓\(DisplayMode.speed(metrics.download)) ↑\(DisplayMode.speed(metrics.upload))")
+                .help("下载与上传速率（字节/秒）")
+            Button { model.refresh(manual: true) } label: {
+                Image(systemName: "arrow.clockwise")
+                    .symbolEffect(.pulse, isActive: model.busy)
+            }
+            .disabled(model.busy).buttonStyle(.plain).help("立即刷新")
+        }
+        .lineLimit(1).minimumScaleFactor(0.8)
     }
 }
 
