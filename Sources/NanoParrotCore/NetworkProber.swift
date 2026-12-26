@@ -105,7 +105,15 @@ public actor NetworkProber {
 
     public static func validHost(_ host: String) -> Bool {
         !host.isEmpty && host.count <= 253 && !host.hasPrefix("-") &&
-            host.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || ".-:".contains($0)) }
+            host.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || ".-".contains($0)) }
+    }
+
+    public static func validSettings(direct: String, manual: Bool, host: String = "", port: String = "") -> Bool {
+        let cleanDirect = direct.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPort = port.trimmingCharacters(in: .whitespacesAndNewlines)
+        return validHost(cleanDirect) &&
+            (!manual || (validHost(cleanHost) && (1...65535).contains(Int(cleanPort) ?? 0)))
     }
 
     func resolveGateway(refresh: Bool = false) async -> String? {

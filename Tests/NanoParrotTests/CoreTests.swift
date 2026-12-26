@@ -13,6 +13,19 @@ final class CoreTests: XCTestCase {
         XCTAssertNil(NetworkProber.parseRoute("route: not in table"))
         XCTAssertEqual(NetworkProber.parseRoute("  gateway: 203.0.113.1\n interface: en0"), "203.0.113.1")
         XCTAssertFalse(NetworkProber.validHost("-f"))
+        XCTAssertFalse(NetworkProber.validHost("::1"))
+        XCTAssertFalse(NetworkProber.validHost("2001:db8::1"))
+        XCTAssertFalse(NetworkProber.validHost("example.org:8080"))
+        XCTAssertTrue(NetworkProber.validHost("223.5.5.5"))
+        XCTAssertTrue(NetworkProber.validSettings(
+            direct: "  223.5.5.5 \n",
+            manual: true,
+            host: "\texample.org ",
+            port: " 8080\n"
+        ))
+        XCTAssertFalse(NetworkProber.validSettings(direct: " ::1 ", manual: false))
+        XCTAssertFalse(NetworkProber.validSettings(direct: "223.5.5.5", manual: true, host: " ::1 ", port: "8080"))
+        XCTAssertFalse(NetworkProber.validSettings(direct: "   ", manual: false))
     }
 
     func testRouteWallClockRefresh() async {
@@ -24,16 +37,12 @@ final class CoreTests: XCTestCase {
         }
         let state = State()
         let prober = NetworkProber(
-            now: {
-                state.lock.lock()
-                defer { state.lock.unlock() }
-                return state.now
-            },
+            now: { state.lock.withLock { state.now } },
             fetchRoute: {
-                state.lock.lock()
-                defer { state.lock.unlock() }
-                state.calls += 1
-                return state.output
+                state.lock.withLock {
+                    state.calls += 1
+                    return state.output
+                }
             }
         )
 

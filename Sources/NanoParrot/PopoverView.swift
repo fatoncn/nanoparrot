@@ -174,8 +174,7 @@ private struct SettingsStrip: View {
     @State private var message = ""
 
     private var valid: Bool {
-        NetworkProber.validHost(direct) && (mode != .manual ||
-            (NetworkProber.validHost(host) && (1...65535).contains(Int(port) ?? 0)))
+        NetworkProber.validSettings(direct: direct, manual: mode == .manual, host: host, port: port)
     }
 
     var body: some View {
@@ -200,12 +199,18 @@ private struct SettingsStrip: View {
                 Toggle("登录时启动", isOn: Binding(get: { login }, set: setLogin))
                 Spacer()
                 Button("应用探测设置") {
+                    let cleanDirect = direct.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cleanPort = port.trimmingCharacters(in: .whitespacesAndNewlines)
+                    direct = cleanDirect
+                    host = cleanHost
+                    port = cleanPort
                     let prefs = UserDefaults.standard
-                    prefs.set(direct, forKey: "directHost")
+                    prefs.set(cleanDirect, forKey: "directHost")
                     prefs.set(mode.rawValue, forKey: "proxyMode")
                     if mode == .manual {
-                        prefs.set(host, forKey: "proxyHost")
-                        prefs.set(Int(port), forKey: "proxyPort")
+                        prefs.set(cleanHost, forKey: "proxyHost")
+                        prefs.set(Int(cleanPort), forKey: "proxyPort")
                     }
                     model.refresh(manual: true)
                 }.disabled(!valid || model.busy)
