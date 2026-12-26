@@ -149,6 +149,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var nextBlink = Date().addingTimeInterval(5)
     private var animation: Timer?
     private var wakeObserver: NSObjectProtocol?
+    private var globalClickMonitor: Any?
+    private var resignActiveObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         item.button?.target = self
@@ -210,14 +212,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     @objc private func toggle() {
-        guard let button = item.button else { return }
-        if popover.isShown { popover.performClose(nil); return }
+        if popover.isShown {
+            closePopover()
+        } else {
+            showPopover()
+        }
+    }
+
+    private func showPopover() {
+        guard let button = item.button, !popover.isShown else { return }
+        removePopoverMonitors()
         monitor.visible = true
         monitor.metrics.notify()
         monitor.loadChart()
+        NSRunningApplication.current.activate(options: [.activateAllWindows])
         NSApp.activate()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] _ in
+            Task { @MainActor in self?.closePopover() }
+        }
+        resignActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification, object: NSApp, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.closePopover() }
+        }
     }
 
-    func popoverDidClose(_ notification: Notification) { monitor.visible = false }
+    private func closePopover() {
+        removePopoverMonitors()
+        monitor.visible = false
+        if popover.isShown {
+            popover.performClose(nil)
+        }
+    }
+
+    private func removePopoverMonitors() {
+        if let globalClickMonitor {
+            NSEvent.removeMonitor(globalClickMonitor)
+            self.globalClickMonitor = nil
+        }
+        if let resignActiveObserver {
+            NotificationCenter.default.removeObserver(resignActiveObserver)
+            self.resignActiveObserver = nil
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !popover.isShown { showPopover() }
+        return true
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        removePopoverMonitors()
+        monitor.visible = false
+    }
 }
