@@ -65,32 +65,35 @@ public struct SystemAlertTracker: Sendable, Equatable {
     }
 
     @discardableResult
-    public mutating func update(cpu: Double, memoryPressure: Int) -> SystemAlert? {
+    public mutating func update(cpu: Double?, memoryPressure: Int) -> SystemAlert? {
         if memoryPressure >= 4 {
             criticalMemoryStreak += 1
         } else {
             criticalMemoryStreak = 0
         }
 
-        cpuSamples.append(min(100, max(0, cpu)))
-        if cpuSamples.count > 30 {
-            cpuSamples.removeFirst(cpuSamples.count - 30)
-        }
-        let avg30 = cpuSamples.reduce(0, +) / Double(cpuSamples.count)
-        let recent5 = cpuSamples.suffix(5)
-        let avg5 = recent5.reduce(0, +) / Double(recent5.count)
-        if !cpuAlertActive {
-            if cpuSamples.count == 30 && avg30 >= 92 && recent5.count == 5 && avg5 >= 85 {
-                cpuAlertActive = true
+        if let cpu {
+            cpuSamples.append(min(100, max(0, cpu)))
+            if cpuSamples.count > 30 {
+                cpuSamples.removeFirst(cpuSamples.count - 30)
             }
-        } else if avg30 < 85 || (recent5.count == 5 && avg5 < 75) {
-            cpuAlertActive = false
+            let avg30 = cpuSamples.reduce(0, +) / Double(cpuSamples.count)
+            let recent5 = cpuSamples.suffix(5)
+            let avg5 = recent5.reduce(0, +) / Double(recent5.count)
+            if !cpuAlertActive {
+                if cpuSamples.count == 30 && avg30 >= 92 && recent5.count == 5 && avg5 >= 85 {
+                    cpuAlertActive = true
+                }
+            } else if avg30 < 85 || (recent5.count == 5 && avg5 < 75) {
+                cpuAlertActive = false
+            }
         }
 
         if criticalMemoryStreak >= 5 {
             return .memoryCritical
         }
-        if cpuAlertActive {
+        if cpuAlertActive, !cpuSamples.isEmpty {
+            let avg30 = cpuSamples.reduce(0, +) / Double(cpuSamples.count)
             return .cpuSustained(avg30)
         }
         return nil

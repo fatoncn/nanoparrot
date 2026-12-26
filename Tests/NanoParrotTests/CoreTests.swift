@@ -318,6 +318,19 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(maxTracker.update(cpu: 99, memoryPressure: 4), .memoryCritical)
         maxTracker.reset()
         XCTAssertNil(maxTracker.update(cpu: 99, memoryPressure: 4))
+
+        // Nil CPU diff (e.g. first post-wake baseline tick or transient read failure) neither advances CPU window early nor clears active CPU alert
+        var wakeTracker = SystemAlertTracker()
+        XCTAssertNil(wakeTracker.update(cpu: nil, memoryPressure: 1))
+        for _ in 0..<29 {
+            XCTAssertNil(wakeTracker.update(cpu: 98, memoryPressure: 1))
+        }
+        XCTAssertEqual(wakeTracker.update(cpu: 98, memoryPressure: 1), .cpuSustained(98))
+
+        var active92 = SystemAlertTracker()
+        for _ in 0..<30 { _ = active92.update(cpu: 92, memoryPressure: 1) }
+        XCTAssertEqual(active92.update(cpu: 92, memoryPressure: 1), .cpuSustained(92))
+        XCTAssertEqual(active92.update(cpu: nil, memoryPressure: 1), .cpuSustained(92))
     }
 
     func testProxyDiscoveryAndWindow() {

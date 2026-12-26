@@ -225,8 +225,8 @@ public struct SystemMetrics {
                     cpuUser = user / total * 100
                     cpuSystem = sys / total * 100
                     cpuIdle = idle / total * 100
+                    hasCPUDiff = true
                 }
-                hasCPUDiff = true
             }
             previousTicks = ticks
         }
@@ -269,7 +269,7 @@ public struct SystemMetrics {
         }
         memoryPressure = pressureReader()
         if recordAlert {
-            systemAlert = alertTracker.update(cpu: hasCPUDiff ? cpu : 0, memoryPressure: memoryPressure)
+            systemAlert = alertTracker.update(cpu: hasCPUDiff ? cpu : nil, memoryPressure: memoryPressure)
         }
 
         let now = ProcessInfo.processInfo.systemUptime
