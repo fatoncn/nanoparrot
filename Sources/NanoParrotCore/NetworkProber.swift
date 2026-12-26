@@ -28,17 +28,46 @@ struct Endpoint: Equatable, Sendable {
     }
 }
 
-struct ProxyWindow {
-    private var failures: [Bool] = []
+struct SampleWindow {
+    let capacity: Int
+    private var samples: [Double?] = []
+
+    init(capacity: Int = 20) {
+        self.capacity = max(1, capacity)
+    }
+
+    var isEmpty: Bool { samples.isEmpty }
+
+    mutating func reset() {
+        samples.removeAll(keepingCapacity: true)
+    }
 
     mutating func append(_ attempts: [Double?]) -> Measurement {
-        failures = Array((failures + attempts.map { $0 == nil }).suffix(12))
-        let loss = 100 * Double(failures.filter { $0 }.count) / Double(max(1, failures.count))
-        let times = attempts.compactMap { $0 }
-        guard !times.isEmpty else { return Measurement(loss: loss) }
-        let avg = times.reduce(0, +) / Double(times.count)
-        let variance = times.reduce(0) { $0 + ($1 - avg) * ($1 - avg) } / Double(times.count)
-        return Measurement(avg: avg, jitter: sqrt(variance), loss: loss)
+        guard !attempts.isEmpty else { return current }
+        samples.append(contentsOf: attempts)
+        if samples.count > capacity {
+            samples.removeFirst(samples.count - capacity)
+        }
+        return current
+    }
+
+    private var current: Measurement {
+        guard !samples.isEmpty else { return Measurement() }
+        let failed = samples.filter { $0 == nil }.count
+        let loss = 100 * Double(failed) / Double(samples.count)
+        let trailingFailures = samples.reversed().prefix(while: { $0 == nil }).count
+        let recentValid = Array(samples.compactMap { $0 }.suffix(5))
+        guard !recentValid.isEmpty else {
+            return Measurement(loss: loss, disconnected: true)
+        }
+        let avg = recentValid.reduce(0, +) / Double(recentValid.count)
+        let variance = recentValid.reduce(0) { $0 + ($1 - avg) * ($1 - avg) } / Double(recentValid.count)
+        return Measurement(
+            avg: avg,
+            jitter: sqrt(variance),
+            loss: loss,
+            disconnected: loss == 100 || trailingFailures >= 3
+        )
     }
 }
 
@@ -82,12 +111,16 @@ public actor NetworkProber {
     private let fetchRoute: @Sendable () async -> String
     private var gateway: String?
     private var lastRoute: Date?
+    private var lastGateway: String?
+    private var lastDirect: String?
     private var lastEndpoint: Endpoint?
     private var lastURL: String?
     private var proxySession: URLSession?
     private var sessionEndpoint: Endpoint?
     private var sessionTarget: URL?
-    private var window = ProxyWindow()
+    private var gatewayWindow = SampleWindow()
+    private var directWindow = SampleWindow()
+    private var proxyWindow = SampleWindow()
 
     public init(now: @escaping @Sendable () -> Date = { Date() }) {
         clock = now
@@ -129,10 +162,38 @@ public actor NetworkProber {
 
     public func probe(direct: String, proxy: ProxyMode, url: String, refresh: Bool = false) async -> Samples {
         let local = await resolveGateway(refresh: refresh)
-        async let lan = Self.ping(local)
-        async let isp = Self.ping(direct)
-        let exit = await probeProxy(proxy, url: url)
-        return await [.gateway: lan, .direct: isp, .proxy: exit]
+        let validLocal = (local != nil && Self.validHost(local!)) ? local : nil
+        if validLocal != lastGateway {
+            gatewayWindow.reset()
+            lastGateway = validLocal
+        }
+        let cleanDirect = direct.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validDirect = Self.validHost(cleanDirect) ? cleanDirect : nil
+        if validDirect != lastDirect {
+            directWindow.reset()
+            lastDirect = validDirect
+        }
+        let gatewayCount = (refresh || gatewayWindow.isEmpty) ? 3 : 1
+        let directCount = (refresh || directWindow.isEmpty) ? 3 : 1
+
+        async let icmp = Self.probeICMPStaggered(
+            gateway: validLocal, gatewayCount: gatewayCount,
+            direct: validDirect, directCount: directCount
+        )
+        let exit = await probeProxy(proxy, url: url, refresh: refresh)
+        let (lanAttempts, ispAttempts) = await icmp
+
+        let lan: Reading = if let validLocal, let lanAttempts {
+            .active(validLocal, gatewayWindow.append(lanAttempts))
+        } else {
+            .active("无有效路由或目标", Measurement())
+        }
+        let isp: Reading = if let validDirect, let ispAttempts {
+            .active(validDirect, directWindow.append(ispAttempts))
+        } else {
+            .active("无有效路由或目标", Measurement())
+        }
+        return [.gateway: lan, .direct: isp, .proxy: exit]
     }
 
     static func parseRoute(_ output: String) -> String? {
@@ -146,10 +207,32 @@ public actor NetworkProber {
         return nil
     }
 
-    private static func ping(_ host: String?) async -> Reading {
-        guard let host, validHost(host) else { return .active("无有效路由或目标", Measurement()) }
-        let output = await command("/sbin/ping", ["-n", "-q", "-c", "5", "-W", "1000", "-i", "0.2", host])
-        return .active(host, parsePing(output))
+    private static func pingSamples(_ host: String, count: Int) async -> [Double?] {
+        var results: [Double?] = []
+        results.reserveCapacity(count)
+        for _ in 0..<count {
+            let output = await command("/sbin/ping", ["-n", "-q", "-c", "1", "-W", "1000", host])
+            let parsed = parsePing(output)
+            results.append(parsed.disconnected ? nil : parsed.avgLatencyMs)
+        }
+        return results
+    }
+
+    private static func probeICMPStaggered(
+        gateway: String?, gatewayCount: Int,
+        direct: String?, directCount: Int
+    ) async -> ([Double?]?, [Double?]?) {
+        let lan: [Double?]? = if let gateway {
+            await pingSamples(gateway, count: gatewayCount)
+        } else {
+            nil
+        }
+        let isp: [Double?]? = if let direct {
+            await pingSamples(direct, count: directCount)
+        } else {
+            nil
+        }
+        return (lan, isp)
     }
 
     static func parsePing(_ output: String) -> Measurement {
@@ -232,16 +315,18 @@ public actor NetworkProber {
         return created
     }
 
-    private func probeProxy(_ mode: ProxyMode, url: String) async -> Reading {
+    private func probeProxy(_ mode: ProxyMode, url: String, refresh: Bool) async -> Reading {
         let endpoint: Endpoint?
         switch mode {
         case .disabled:
             invalidateProxySession()
+            proxyWindow.reset()
             lastEndpoint = nil
             return .disabled
         case .manual(let host, let port):
             guard Self.validHost(host), (1...65535).contains(port) else {
                 invalidateProxySession()
+                proxyWindow.reset()
                 lastEndpoint = nil
                 return .active("配置无效", Measurement())
             }
@@ -249,23 +334,26 @@ public actor NetworkProber {
         case .systemAuto:
             endpoint = Endpoint.discover(SCDynamicStoreCopyProxies(nil) as? [String: Any] ?? [:])
         }
-        if endpoint != lastEndpoint || url != lastURL { window = ProxyWindow() }
+        if endpoint != lastEndpoint || url != lastURL { proxyWindow.reset() }
         lastEndpoint = endpoint
         lastURL = url
         guard let endpoint else {
             invalidateProxySession()
+            proxyWindow.reset()
             return .notConfigured
         }
         let label = "\(endpoint.host):\(endpoint.port)"
         guard let target = URL(string: url), target.scheme == "https", target.host != nil,
               target.user == nil, target.password == nil else {
             invalidateProxySession()
+            proxyWindow.reset()
             return .active("探测网址无效", Measurement())
         }
         let activeSession = session(for: endpoint, target: target)
+        let count = (refresh || proxyWindow.isEmpty) ? 3 : 1
         var times: [Double?] = []
-        times.reserveCapacity(3)
-        for _ in 0..<3 {
+        times.reserveCapacity(count)
+        for _ in 0..<count {
             let collector = ProxyMetricsCollector()
             let start = ProcessInfo.processInfo.systemUptime
             do {
@@ -281,6 +369,6 @@ public actor NetworkProber {
                 times.append(nil)
             }
         }
-        return .active(label, window.append(times))
+        return .active(label, proxyWindow.append(times))
     }
 }

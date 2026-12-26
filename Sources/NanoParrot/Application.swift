@@ -40,11 +40,13 @@ final class Monitor: ObservableObject {
     private var history: HistoryStore?
     private var chartRequest = 0
     private var pendingManualRefresh = false
+    private var hasRecordedInitial = false
+    private var periodicSamplesSinceRecord = 0
 
     func start() {
         do { _ = try ensureHistory() } catch { historyFailure("open", error) }
         refresh()
-        repeatEvery(15) { self.refresh() }
+        repeatEvery(3) { self.refresh() }
         repeatEvery(3600) {
             Task {
                 do { try await self.history?.prune() } catch { self.historyFailure("prune", error) }
@@ -86,14 +88,25 @@ final class Monitor: ObservableObject {
         Task {
             readings = await prober.probe(direct: direct, proxy: proxy, url: url, refresh: manual)
             onUpdate?()
-            do {
-                let store = try ensureHistory()
-                try await store.record(readings)
-            } catch {
-                historyFailure(history == nil ? "open" : "record", error)
+            let shouldRecord: Bool
+            if manual || !hasRecordedInitial {
+                shouldRecord = true
+            } else {
+                periodicSamplesSinceRecord += 1
+                shouldRecord = periodicSamplesSinceRecord >= 5
+            }
+            if shouldRecord {
+                hasRecordedInitial = true
+                periodicSamplesSinceRecord = 0
+                do {
+                    let store = try ensureHistory()
+                    try await store.record(readings)
+                } catch {
+                    historyFailure(history == nil ? "open" : "record", error)
+                }
             }
             busy = false
-            if visible { loadChart() }
+            if visible && shouldRecord { loadChart() }
             if pendingManualRefresh {
                 pendingManualRefresh = false
                 refresh(manual: true)

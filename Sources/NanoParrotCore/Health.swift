@@ -14,11 +14,11 @@ public struct Measurement: Sendable, Equatable {
     public let loss: Double
     public let disconnected: Bool
 
-    init(avg: Double? = nil, jitter: Double? = nil, loss: Double = 100) {
+    init(avg: Double? = nil, jitter: Double? = nil, loss: Double = 100, disconnected: Bool? = nil) {
         avgLatencyMs = avg
         jitterMs = jitter
         self.loss = loss
-        disconnected = loss == 100 || avg == nil
+        self.disconnected = disconnected ?? (loss == 100 || avg == nil)
     }
 }
 

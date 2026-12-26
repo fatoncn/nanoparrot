@@ -117,26 +117,55 @@ final class CoreTests: XCTestCase {
             XCTAssertEqual(Endpoint.discover(config), Endpoint(host: "example.org", port: 443, socks: key == "SOCKS"))
         }
         XCTAssertNil(Endpoint.discover([:]))
-        var window = ProxyWindow()
-        let result = window.append([10, nil, 30])
-        XCTAssertEqual(result.avgLatencyMs, 20)
-        XCTAssertEqual(result.jitterMs, 10)
-        XCTAssertEqual(result.loss, 100.0 / 3)
-        for _ in 0..<3 { _ = window.append([2, 3, 4]) }
-        XCTAssertEqual(window.append([2, 3, 4]).loss, 0)
-        let outage = window.append([nil, nil, nil])
-        XCTAssertEqual(outage.loss, 25)
-        XCTAssertTrue(outage.disconnected)
 
-        var sequential = ProxyWindow()
-        let r1 = sequential.append([220, 250, 280])
-        XCTAssertEqual(r1.avgLatencyMs ?? -1, 250, accuracy: 0.001)
-        XCTAssertEqual(r1.jitterMs ?? -1, sqrt(600), accuracy: 0.001)
-        XCTAssertEqual(r1.loss, 0)
-        let r2 = sequential.append([240, nil, 300])
-        XCTAssertEqual(r2.avgLatencyMs ?? -1, 270, accuracy: 0.001)
-        XCTAssertEqual(r2.jitterMs ?? -1, 30, accuracy: 0.001)
-        XCTAssertEqual(r2.loss, 100.0 / 6.0, accuracy: 0.001)
+        // 20-sample rolling window: 1 drop out of 20 -> 5%, persists until sliding out after 20 new samples
+        var window = SampleWindow()
+        XCTAssertTrue(window.isEmpty)
+        for _ in 0..<19 { _ = window.append([20]) }
+        let singleLoss = window.append([nil])
+        XCTAssertFalse(window.isEmpty)
+        XCTAssertEqual(singleLoss.loss, 5.0, accuracy: 0.001)
+        XCTAssertFalse(singleLoss.disconnected)
+
+        for _ in 0..<19 {
+            let stillInWindow = window.append([20])
+            XCTAssertEqual(stillInWindow.loss, 5.0, accuracy: 0.001)
+            XCTAssertFalse(stillInWindow.disconnected)
+        }
+        let slidOut = window.append([20])
+        XCTAssertEqual(slidOut.loss, 0.0, accuracy: 0.001)
+        XCTAssertFalse(slidOut.disconnected)
+
+        // 3 consecutive trailing failures immediately report disconnected == true even with 17 prior successes (15% loss)
+        var outageWindow = SampleWindow()
+        for _ in 0..<17 { _ = outageWindow.append([15]) }
+        XCTAssertFalse(outageWindow.append([nil]).disconnected)
+        XCTAssertFalse(outageWindow.append([nil]).disconnected)
+        let outage = outageWindow.append([nil])
+        XCTAssertEqual(outage.loss, 15.0, accuracy: 0.001)
+        XCTAssertTrue(outage.disconnected)
+        XCTAssertEqual(NetworkVerdict([.direct: .active("223.5.5.5", outage)]).severity, .critical)
+
+        // Recovering 1 sample clears disconnected while retaining rolling loss
+        let recovered = outageWindow.append([18])
+        XCTAssertFalse(recovered.disconnected)
+        XCTAssertEqual(recovered.loss, 15.0, accuracy: 0.001)
+
+        // Average and jitter use up to the last 5 non-nil samples
+        var recent5 = SampleWindow()
+        _ = recent5.append([900, 800, 700, 10, 20, nil, 30, 40, 50])
+        let stats = recent5.append([nil])
+        XCTAssertEqual(stats.avgLatencyMs ?? -1, 30.0, accuracy: 0.001)
+        XCTAssertEqual(stats.jitterMs ?? -1, sqrt(200), accuracy: 0.001)
+        XCTAssertEqual(stats.loss, 20.0, accuracy: 0.001)
+        XCTAssertFalse(stats.disconnected)
+
+        // All-nil window reports 100% loss and disconnected
+        var allDown = SampleWindow()
+        let fullLoss = allDown.append([nil, nil])
+        XCTAssertEqual(fullLoss.loss, 100.0, accuracy: 0.001)
+        XCTAssertNil(fullLoss.avgLatencyMs)
+        XCTAssertTrue(fullLoss.disconnected)
 
         let base = Date(timeIntervalSince1970: 1_700_000_000)
         let firstTx = ProxyTransactionTiming(
