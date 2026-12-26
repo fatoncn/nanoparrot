@@ -23,14 +23,21 @@ final class Monitor: ObservableObject {
     private var chartRequest = 0
 
     func start() {
-        do { history = try HistoryStore() } catch { historyFailure("open") }
+        do { _ = try ensureHistory() } catch { historyFailure("open", error) }
         refresh()
         repeatEvery(15) { self.refresh() }
         repeatEvery(3600) {
             Task {
-                do { try await self.history?.prune() } catch { self.historyFailure("prune") }
+                do { try await self.history?.prune() } catch { self.historyFailure("prune", error) }
             }
         }
+    }
+
+    private func ensureHistory() throws -> HistoryStore {
+        if let history { return history }
+        let store = try HistoryStore()
+        history = store
+        return store
     }
 
     func repeatEvery(_ interval: Double, action: @escaping @MainActor () -> Void) {
@@ -57,14 +64,20 @@ final class Monitor: ObservableObject {
         Task {
             readings = await prober.probe(direct: direct, proxy: proxy, url: url, refresh: manual)
             onUpdate?()
-            do { try await history?.record(readings) } catch { historyFailure("record") }
+            do {
+                let store = try ensureHistory()
+                try await store.record(readings)
+            } catch {
+                historyFailure(history == nil ? "open" : "record", error)
+            }
             busy = false
             if visible { loadChart() }
         }
     }
 
-    private func historyFailure(_ operation: String) {
-        NSLog("module=NanoParrot component=history operation=%@ status=failed", operation)
+    private func historyFailure(_ operation: String, _ error: Error) {
+        let code = (error as? HistoryStore.Failure)?.code ?? Int32((error as NSError).code)
+        NSLog("module=NanoParrot component=history operation=%@ status=failed code=%d", operation, code)
         historyError = true
     }
 
@@ -74,11 +87,16 @@ final class Monitor: ObservableObject {
         let now = Date()
         Task {
             do {
-                let data = try await history?.buckets(layer: layer, window: window, now: now)
+                let store = try ensureHistory()
+                let data = try await store.buckets(layer: layer, window: window, now: now)
                 guard chartRequest == request else { return }
-                buckets = data ?? []
+                buckets = data
                 end = now
-            } catch { historyFailure("query") }
+                historyError = false
+            } catch {
+                guard chartRequest == request else { return }
+                historyFailure(history == nil ? "open" : "query", error)
+            }
         }
     }
 }

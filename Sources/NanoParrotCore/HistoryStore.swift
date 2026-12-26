@@ -26,8 +26,23 @@ public struct Bucket: Sendable {
 }
 
 public actor HistoryStore {
+    public struct Failure: Error, Sendable, Equatable {
+        public let code: Int32
+        public let message: String
+
+        init(_ db: OpaquePointer?, fallbackCode: Int32 = SQLITE_ERROR) {
+            if let db {
+                let err = sqlite3_errcode(db)
+                code = err == SQLITE_OK ? fallbackCode : err
+                message = sqlite3_errmsg(db).map { String(cString: $0) } ?? "sqlite error"
+            } else {
+                code = fallbackCode
+                message = String(cString: sqlite3_errstr(fallbackCode))
+            }
+        }
+    }
+
     private let db: OpaquePointer
-    private enum Failure: Error { case database }
 
     public init(path: String? = nil, now: Date = Date()) throws {
         let location: String
@@ -41,9 +56,11 @@ public actor HistoryStore {
             location = directory.appendingPathComponent("history.sqlite3").path
         }
         var handle: OpaquePointer?
-        guard sqlite3_open(location, &handle) == SQLITE_OK, let handle else {
+        let openCode = sqlite3_open(location, &handle)
+        guard openCode == SQLITE_OK, let handle else {
+            let failure = Failure(handle, fallbackCode: openCode)
             sqlite3_close(handle)
-            throw Failure.database
+            throw failure
         }
         sqlite3_busy_timeout(handle, 1000)
         do {
@@ -66,7 +83,8 @@ public actor HistoryStore {
     deinit { sqlite3_close(db) }
 
     private static func run(_ db: OpaquePointer, _ sql: String) throws {
-        guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw Failure.database }
+        let rc = sqlite3_exec(db, sql, nil, nil, nil)
+        guard rc == SQLITE_OK else { throw Failure(db, fallbackCode: rc) }
     }
 
     private static func prune(_ db: OpaquePointer, _ now: Date) throws {
@@ -79,7 +97,8 @@ public actor HistoryStore {
     public func record(_ readings: Samples, at date: Date = Date()) throws {
         var statement: OpaquePointer?
         let sql = "INSERT OR REPLACE INTO history VALUES (?,?,?,?,?),(?,?,?,?,?),(?,?,?,?,?)"
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { throw Failure.database }
+        let prepCode = sqlite3_prepare_v2(db, sql, -1, &statement, nil)
+        guard prepCode == SQLITE_OK else { throw Failure(db, fallbackCode: prepCode) }
         defer { sqlite3_finalize(statement) }
         for layer in Layer.allCases {
             let index = Int32(layer.rawValue * 5 + 1)
@@ -91,7 +110,8 @@ public actor HistoryStore {
             if let jitter = m.jitterMs { sqlite3_bind_double(statement, index + 3, jitter) }
             sqlite3_bind_double(statement, index + 4, m.loss)
         }
-        guard sqlite3_step(statement) == SQLITE_DONE else { throw Failure.database }
+        let stepCode = sqlite3_step(statement)
+        guard stepCode == SQLITE_DONE else { throw Failure(db, fallbackCode: stepCode) }
     }
 
     public func buckets(layer: Layer, window: HistoryWindow, now: Date = Date()) throws -> [Bucket] {
@@ -102,7 +122,8 @@ public actor HistoryStore {
             GROUP BY 1 ORDER BY 1
             """
         var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { throw Failure.database }
+        let prepCode = sqlite3_prepare_v2(db, sql, -1, &statement, nil)
+        guard prepCode == SQLITE_OK else { throw Failure(db, fallbackCode: prepCode) }
         defer { sqlite3_finalize(statement) }
         let start = now.timeIntervalSince1970 - Double(window.rawValue)
         sqlite3_bind_double(statement, 1, start)
@@ -111,7 +132,8 @@ public actor HistoryStore {
         sqlite3_bind_double(statement, 4, now.timeIntervalSince1970)
         var output: [Bucket] = []
         while true {
-            switch sqlite3_step(statement) {
+            let stepCode = sqlite3_step(statement)
+            switch stepCode {
             case SQLITE_DONE: return output
             case SQLITE_ROW:
                 let time = start + sqlite3_column_double(statement, 0) * Double(window.step)
@@ -121,7 +143,7 @@ public actor HistoryStore {
                                      maximum: count > 0 ? sqlite3_column_double(statement, 2) : nil,
                                      loss: sqlite3_column_double(statement, 3),
                                      samples: Int(sqlite3_column_int(statement, 4)), responses: count))
-            default: throw Failure.database
+            default: throw Failure(db, fallbackCode: stepCode)
             }
         }
     }

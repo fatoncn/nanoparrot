@@ -1,4 +1,5 @@
 import XCTest
+import SQLite3
 @testable import NanoParrotCore
 
 final class CoreTests: XCTestCase {
@@ -154,5 +155,41 @@ final class CoreTests: XCTestCase {
         let kept = try await store.buckets(layer: .direct, window: .week, now: now)
         XCTAssertEqual(kept.count, 1)
         XCTAssertEqual(kept.first?.loss, 100)
+
+        let missingPath = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            .appendingPathComponent("nested/history.sqlite3").path
+        do {
+            _ = try HistoryStore(path: missingPath)
+            XCTFail("Expected SQLite open failure")
+        } catch let failure as HistoryStore.Failure {
+            XCTAssertEqual(failure.code, SQLITE_CANTOPEN)
+            XCTAssertFalse(failure.message.isEmpty)
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer {
+            _ = try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tempDir.path)
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+        let dbFile = tempDir.appendingPathComponent("readonly.sqlite3")
+        do {
+            let initial = try HistoryStore(path: dbFile.path)
+            try await initial.record([.direct: .active("", Measurement(avg: 12, loss: 0))], at: now)
+        }
+        for item in (try? FileManager.default.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil)) ?? [] {
+            try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: item.path)
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: tempDir.path)
+        do {
+            let readonlyStore = try HistoryStore(path: dbFile.path)
+            try await readonlyStore.record([.direct: .active("", Measurement(avg: 15, loss: 0))], at: now)
+            XCTFail("Expected SQLite readonly failure")
+        } catch let failure as HistoryStore.Failure {
+            XCTAssertNotEqual(failure.code, SQLITE_OK)
+            XCTAssertFalse(failure.message.isEmpty)
+        }
     }
 }
