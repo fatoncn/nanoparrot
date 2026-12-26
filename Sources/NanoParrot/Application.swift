@@ -1,0 +1,169 @@
+import AppKit
+import SwiftUI
+import NanoParrotCore
+
+enum ProxyChoice: String, CaseIterable {
+    case systemAuto = "自动", manual = "手动", disabled = "关闭"
+}
+
+@MainActor
+final class Monitor: ObservableObject {
+    @Published var metrics = SystemMetrics()
+    @Published var readings: Samples = [:]
+    @Published var busy = false
+    @Published var historyError = false
+    @Published var buckets: [Bucket] = []
+    @Published var end = Date()
+    @Published var layer = Layer.direct { didSet { loadChart() } }
+    @Published var window = HistoryWindow.quarter { didSet { loadChart() } }
+    var visible = false
+    var onUpdate: (() -> Void)?
+    private let prober = NetworkProber()
+    private var history: HistoryStore?
+    private var chartRequest = 0
+
+    func start() {
+        do { history = try HistoryStore() } catch { historyFailure("open") }
+        refresh()
+        repeatEvery(15) { self.refresh() }
+        repeatEvery(3600) {
+            Task {
+                do { try await self.history?.prune() } catch { self.historyFailure("prune") }
+            }
+        }
+    }
+
+    func repeatEvery(_ interval: Double, action: @escaping @MainActor () -> Void) {
+        let timer = Timer(timeInterval: interval, repeats: true) { _ in
+            Task { @MainActor in action() }
+        }
+        timer.fireDate = Date().addingTimeInterval(interval)
+        timer.tolerance = interval * 0.05
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    func refresh(manual: Bool = false) {
+        guard !busy else { return }
+        busy = true
+        let prefs = UserDefaults.standard
+        let choice = ProxyChoice(rawValue: prefs.string(forKey: "proxyMode") ?? "") ?? .systemAuto
+        let proxy: ProxyMode = switch choice {
+        case .systemAuto: .systemAuto
+        case .disabled: .disabled
+        case .manual: .manual(prefs.string(forKey: "proxyHost") ?? "", prefs.integer(forKey: "proxyPort"))
+        }
+        let direct = prefs.string(forKey: "directHost") ?? NetworkProber.defaultHost
+        let url = prefs.string(forKey: "probeURL") ?? NetworkProber.defaultURL
+        Task {
+            readings = await prober.probe(direct: direct, proxy: proxy, url: url, refresh: manual)
+            onUpdate?()
+            do { try await history?.record(readings) } catch { historyFailure("record") }
+            busy = false
+            if visible { loadChart() }
+        }
+    }
+
+    private func historyFailure(_ operation: String) {
+        NSLog("module=NanoParrot component=history operation=%@ status=failed", operation)
+        historyError = true
+    }
+
+    func loadChart() {
+        chartRequest += 1
+        let request = chartRequest
+        let now = Date()
+        Task {
+            do {
+                let data = try await history?.buckets(layer: layer, window: window, now: now)
+                guard chartRequest == request else { return }
+                buckets = data ?? []
+                end = now
+            } catch { historyFailure("query") }
+        }
+    }
+}
+
+@main
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.setActivationPolicy(.accessory)
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
+    }
+
+    private let monitor = Monitor()
+    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private let popover = NSPopover()
+    private let frames = (0..<6).map { ParrotIconRenderer.image(frame: $0, severity: .healthy) }
+    private let blink = ParrotIconRenderer.image(frame: 0, severity: .healthy, blink: true)
+    private let warning = ParrotIconRenderer.image(frame: 0, severity: .warning)
+    private let critical = ParrotIconRenderer.image(frame: 0, severity: .critical)
+    private var frame = 0
+    private var nextBlink = Date().addingTimeInterval(5)
+    private var animation: Timer?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        item.button?.target = self
+        item.button?.action = #selector(toggle)
+        item.button?.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        popover.behavior = .transient
+        popover.delegate = self
+        let controller = NSHostingController(rootView: PopoverView(model: monitor))
+        controller.sizingOptions = [.preferredContentSize, .intrinsicContentSize]
+        popover.contentViewController = controller
+        popover.contentSize = controller.view.fittingSize
+        monitor.onUpdate = { [weak self] in self?.updateStatus() }
+        monitor.metrics.sample()
+        monitor.repeatEvery(1) {
+            self.monitor.metrics.sample()
+            self.updateTitle()
+        }
+        monitor.start()
+        updateStatus()
+    }
+
+    private func updateTitle() {
+        let mode = DisplayMode(rawValue: UserDefaults.standard.string(forKey: "display") ?? "") ?? .iconOnlyAlertOnIssue
+        let title = mode.title(monitor.readings, download: monitor.metrics.download)
+        item.button?.title = title
+        item.button?.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
+    }
+
+    private func updateStatus() {
+        animation?.invalidate()
+        updateTitle()
+        let verdict = NetworkVerdict(monitor.readings)
+        item.button?.toolTip = verdict.alert.isEmpty ? "NanoParrot" : verdict.alert
+        switch verdict.severity {
+        case .critical: item.button?.image = critical
+        case .warning: item.button?.image = warning
+        case .healthy: animate()
+        }
+    }
+
+    @objc private func animate() {
+        let blinking = Date() >= nextBlink
+        item.button?.image = blinking ? blink : frames[frame]
+        if blinking { nextBlink = Date().addingTimeInterval(.random(in: 5...10)) }
+        else { frame = (frame + 1) % frames.count }
+        let delay = blinking ? 0.11 : 1 / SystemMetrics.fps(cpu: monitor.metrics.cpu)
+        let timer = Timer(timeInterval: delay, target: self, selector: #selector(animate), userInfo: nil, repeats: false)
+        timer.fireDate = Date().addingTimeInterval(delay)
+        animation = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    @objc private func toggle() {
+        guard let button = item.button else { return }
+        if popover.isShown { popover.performClose(nil); return }
+        monitor.visible = true
+        monitor.loadChart()
+        NSApp.activate()
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+    }
+
+    func popoverDidClose(_ notification: Notification) { monitor.visible = false }
+}

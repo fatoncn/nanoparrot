@@ -119,12 +119,14 @@ public actor NetworkProber {
                 do {
                     try task.run()
                     if ended.wait(timeout: .now() + 6) == .timedOut, task.isRunning {
+                        NSLog("module=NanoParrot component=probe operation=%@ status=timeout", path)
                         kill(task.processIdentifier, SIGKILL)
                     }
                     task.waitUntilExit()
                     let data = pipe.fileHandleForReading.readDataToEndOfFile()
                     continuation.resume(returning: String(decoding: data, as: UTF8.self))
                 } catch {
+                    NSLog("module=NanoParrot component=probe operation=%@ status=launch_failed", path)
                     continuation.resume(returning: "")
                 }
             }

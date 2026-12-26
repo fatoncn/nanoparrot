@@ -6,6 +6,7 @@ let package = Package(
     platforms: [.macOS(.v14)],
     targets: [
         .target(name: "NanoParrotCore"),
+        .executableTarget(name: "NanoParrot", dependencies: ["NanoParrotCore"]),
         .testTarget(name: "NanoParrotTests", dependencies: ["NanoParrotCore"])
     ]
 )
