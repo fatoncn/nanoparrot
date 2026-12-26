@@ -144,9 +144,9 @@ public enum DisplayMode: String, CaseIterable {
 
     public var name: String {
         switch self {
-        case .iconOnlyAlertOnIssue: "仅异常时提示"
+        case .iconOnlyAlertOnIssue: "仅异常"
         case .iconAndLatency: "延迟"
-        case .iconLatencyAndSpeed: "延迟与网速"
+        case .iconLatencyAndSpeed: "延迟+网速"
         }
     }
 

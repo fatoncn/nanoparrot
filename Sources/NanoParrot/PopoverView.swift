@@ -96,15 +96,29 @@ private struct Trends: View {
 
     var body: some View {
         VStack(spacing: 9) {
-            HStack {
-                Picker("层", selection: $model.layer) {
-                    ForEach(Layer.allCases, id: \.self) { Text($0.name).tag($0) }
-                }.frame(width: 94)
-                Picker("时段", selection: $model.window) {
-                    ForEach(HistoryWindow.allCases, id: \.self) { Text($0.name).tag($0) }
-                }.pickerStyle(.segmented)
+            HStack(spacing: 6) {
+                ForEach(Layer.allCases, id: \.self) { item in
+                    Button {
+                        model.layer = item
+                    } label: {
+                        Text(item.label)
+                            .fontWeight(model.layer == item ? .semibold : .regular)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                            .background(
+                                model.layer == item ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.1),
+                                in: Capsule()
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
             }
-            .labelsHidden().controlSize(.small)
+            Picker("时段", selection: $model.window) {
+                ForEach(HistoryWindow.allCases, id: \.self) { Text($0.name).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
             if model.historyError {
                 Text("本地历史读写失败").frame(height: 110)
             } else if model.buckets.isEmpty {
@@ -190,7 +204,9 @@ private struct SettingsStrip: View {
         VStack(spacing: 8) {
             Picker("菜单栏", selection: $display) {
                 ForEach(DisplayMode.allCases, id: \.self) { Text($0.name).tag($0) }
-            }.onChange(of: display) { model.onUpdate?() }
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: display) { model.onUpdate?() }
             HStack {
                 Text("直连目标")
                 TextField("主机或 IPv4 地址", text: $direct)

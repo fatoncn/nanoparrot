@@ -264,17 +264,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         monitor.metrics.notify()
         monitor.loadChart()
         NSRunningApplication.current.activate(options: [.activateAllWindows])
-        NSApp.activate()
+        NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { [weak self] _ in
-            Task { @MainActor in self?.closePopover() }
+            Task { @MainActor in
+                guard let self, self.popover.isShown else { return }
+                let mouse = NSEvent.mouseLocation
+                if !NSApp.windows.contains(where: { $0.isVisible && $0.frame.contains(mouse) }) {
+                    self.closePopover()
+                }
+            }
         }
         resignActiveObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification, object: NSApp, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.closePopover() }
+            Task { @MainActor in
+                guard let self, self.popover.isShown, !NSApp.isActive else { return }
+                self.closePopover()
+            }
         }
     }
 
