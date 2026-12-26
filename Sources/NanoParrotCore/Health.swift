@@ -4,9 +4,9 @@ public enum Layer: Int, CaseIterable, Sendable {
     case gateway, direct, proxy
 
     public var name: String { ["内网网关", "直连宽带", "代理出口"][rawValue] }
+    public var label: String { ["内网", "宽带", "代理"][rawValue] }
     public var chartMinScale: Double { [40, 90, 450][rawValue] }
     public var warningLimit: Double { limit }
-    var label: String { ["Wi-Fi", "宽带", "代理"][rawValue] }
     var limit: Double { [80, 180, 900][rawValue] }
 }
 
@@ -46,29 +46,96 @@ public typealias Samples = [Layer: Reading]
 
 public enum Severity: Sendable { case healthy, warning, critical }
 
-public struct NetworkVerdict {
+public enum SystemAlert: Sendable, Equatable {
+    case memoryCritical
+    case cpuSustained(Double)
+}
+
+public struct SystemAlertTracker: Sendable, Equatable {
+    private var criticalMemoryStreak = 0
+    private var cpuSamples: [Double] = []
+    private var cpuAlertActive = false
+
+    public init() {}
+
+    @discardableResult
+    public mutating func update(cpu: Double, memoryPressure: Int) -> SystemAlert? {
+        if memoryPressure >= 4 {
+            criticalMemoryStreak += 1
+        } else {
+            criticalMemoryStreak = 0
+        }
+
+        cpuSamples.append(min(100, max(0, cpu)))
+        if cpuSamples.count > 30 {
+            cpuSamples.removeFirst(cpuSamples.count - 30)
+        }
+        let avg30 = cpuSamples.reduce(0, +) / Double(cpuSamples.count)
+        if !cpuAlertActive {
+            if cpuSamples.count == 30 && avg30 >= 92 {
+                cpuAlertActive = true
+            }
+        } else {
+            let recent5 = cpuSamples.suffix(5)
+            let avg5 = recent5.reduce(0, +) / Double(recent5.count)
+            if avg30 < 85 || (recent5.count == 5 && avg5 < 75) {
+                cpuAlertActive = false
+            }
+        }
+
+        if criticalMemoryStreak >= 5 {
+            return .memoryCritical
+        }
+        if cpuAlertActive {
+            return .cpuSustained(avg30)
+        }
+        return nil
+    }
+}
+
+public struct NetworkVerdict: Sendable, Equatable {
     public let severity: Severity
     public let alert: String
+    public let detail: String
 
-    public init(_ samples: Samples) {
+    public init(_ samples: Samples, system: SystemAlert? = nil) {
+        for layer in Layer.allCases {
+            guard let m = samples[layer]?.measurement, m.disconnected else { continue }
+            severity = .critical
+            alert = "\(layer.label)断"
+            detail = "\(layer.label)断开"
+            return
+        }
+        if case .memoryCritical = system {
+            severity = .critical
+            alert = "内存"
+            detail = "内存压力严重"
+            return
+        }
+        if case .cpuSustained(let avg) = system {
+            severity = .warning
+            alert = "CPU"
+            detail = "CPU 持续满载 \(Int(avg.rounded()))%"
+            return
+        }
         for layer in Layer.allCases {
             guard let m = samples[layer]?.measurement else { continue }
-            let reason: String
-            if m.disconnected {
-                reason = layer == .gateway ? " 断" : "断"
-            } else if m.loss >= 20 {
-                reason = " \(Int(m.loss.rounded()))%"
-            } else if let ms = m.avgLatencyMs, ms >= layer.limit {
-                reason = " \(Int(ms.rounded()))ms"
-            } else {
-                continue
+            if m.loss >= 20 {
+                severity = .warning
+                alert = layer.label
+                detail = "\(layer.label)丢包 \(Int(m.loss.rounded()))%"
+                return
             }
-            severity = m.disconnected ? .critical : .warning
-            alert = layer.label + reason
-            return
+            if let ms = m.avgLatencyMs, ms >= layer.limit {
+                severity = .warning
+                alert = layer.label
+                detail = "\(layer.label)延迟 \(Int(ms.rounded()))ms"
+                return
+            }
         }
         severity = .healthy
         alert = ""
+        detail = ""
     }
 }
 
@@ -83,8 +150,8 @@ public enum DisplayMode: String, CaseIterable {
         }
     }
 
-    public func title(_ samples: Samples, download: Double) -> String {
-        let verdict = NetworkVerdict(samples)
+    public func title(_ samples: Samples, download: Double, system: SystemAlert? = nil) -> String {
+        let verdict = NetworkVerdict(samples, system: system)
         guard verdict.severity == .healthy, self != .iconOnlyAlertOnIssue else { return verdict.alert }
         let times = [Layer.direct, .proxy].compactMap { samples[$0]?.measurement?.avgLatencyMs }
         guard !times.isEmpty else { return "" }

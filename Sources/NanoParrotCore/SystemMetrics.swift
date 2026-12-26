@@ -5,9 +5,12 @@ public struct SystemMetrics {
     public private(set) var cpu = 0.0
     public private(set) var download = 0.0
     public private(set) var upload = 0.0
+    public private(set) var memoryPressure = 1
+    public private(set) var systemAlert: SystemAlert?
     private var previousTicks: [UInt32] = []
     private var counters: [String: (UInt32, UInt32)] = [:]
     private var timestamp = ProcessInfo.processInfo.systemUptime
+    private var alertTracker = SystemAlertTracker()
 
     public init() {}
 
@@ -16,10 +19,11 @@ public struct SystemMetrics {
         return 4.5 + 31.5 * pow(clamped / 100, 0.7)
     }
 
-    public mutating func sample() {
+    public mutating func sample(recordAlert: Bool = true) {
         var count: mach_msg_type_number_t = 0
         var processors: natural_t = 0
         var buffer: processor_info_array_t?
+        var hasCPUDiff = false
         let host = mach_host_self()
         defer { mach_port_deallocate(mach_task_self_, host) }
         if host_processor_info(host, PROCESSOR_CPU_LOAD_INFO, &processors, &buffer, &count) == KERN_SUCCESS,
@@ -37,8 +41,13 @@ public struct SystemMetrics {
                     if i % Int(CPU_STATE_MAX) != Int(CPU_STATE_IDLE) { busy += delta }
                 }
                 if total > 0 { cpu = busy / total * 100 }
+                hasCPUDiff = true
             }
             previousTicks = ticks
+        }
+        memoryPressure = Self.readMemoryPressure()
+        if recordAlert && hasCPUDiff {
+            systemAlert = alertTracker.update(cpu: cpu, memoryPressure: memoryPressure)
         }
 
         var list: UnsafeMutablePointer<ifaddrs>?
@@ -71,5 +80,14 @@ public struct SystemMetrics {
     static func delta(_ new: UInt32, _ old: UInt32) -> Double {
         guard new >= old || (old > 0xE0000000 && new < 0x20000000) else { return 0 }
         return Double(new &- old)
+    }
+
+    private static func readMemoryPressure() -> Int {
+        var level: Int32 = 1
+        var size = MemoryLayout<Int32>.size
+        if sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0) == 0, level > 0 {
+            return Int(level)
+        }
+        return 1
     }
 }

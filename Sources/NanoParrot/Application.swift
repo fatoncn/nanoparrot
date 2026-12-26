@@ -13,10 +13,11 @@ final class LiveMetrics: ObservableObject {
     var cpu: Double { current.cpu }
     var download: Double { current.download }
     var upload: Double { current.upload }
+    var systemAlert: SystemAlert? { current.systemAlert }
 
-    func sample(publish: Bool) {
+    func sample(publish: Bool, recordAlert: Bool = true) {
         if publish { objectWillChange.send() }
-        current.sample()
+        current.sample(recordAlert: recordAlert)
     }
 
     func notify() {
@@ -163,6 +164,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var frame = 0
     private var nextBlink = Date().addingTimeInterval(5)
     private var animation: Timer?
+    private var lastSeverity: Severity?
     private var wakeObserver: NSObjectProtocol?
     private var globalClickMonitor: Any?
     private var resignActiveObserver: NSObjectProtocol?
@@ -177,29 +179,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         controller.sizingOptions = [.preferredContentSize, .intrinsicContentSize]
         popover.contentViewController = controller
         popover.contentSize = controller.view.fittingSize
-        monitor.onUpdate = { [weak self] in self?.updateStatus() }
+        monitor.onUpdate = { [weak self] in self?.syncStatus() }
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor in self?.monitor.refresh(manual: true) }
         }
-        monitor.metrics.sample(publish: false)
+        monitor.metrics.sample(publish: false, recordAlert: false)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
             guard let self else { return }
-            self.monitor.metrics.sample(publish: self.monitor.visible)
+            self.monitor.metrics.sample(publish: self.monitor.visible, recordAlert: false)
             self.preemptAnimationIfNeeded()
         }
         monitor.repeatEvery(1) {
-            self.monitor.metrics.sample(publish: self.monitor.visible)
+            self.monitor.metrics.sample(publish: self.monitor.visible, recordAlert: true)
+            self.syncStatus()
             self.preemptAnimationIfNeeded()
-            self.updateTitle()
         }
         monitor.start()
-        updateStatus()
+        syncStatus()
     }
 
     private func preemptAnimationIfNeeded() {
-        guard NetworkVerdict(monitor.readings).severity == .healthy,
+        guard NetworkVerdict(monitor.readings, system: monitor.metrics.systemAlert).severity == .healthy,
               let timer = animation, timer.isValid else { return }
         let targetDelay = 1 / SystemMetrics.fps(cpu: monitor.metrics.cpu)
         if timer.fireDate.timeIntervalSinceNow > targetDelay * 1.25 {
@@ -208,20 +210,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    private func updateTitle() {
+    private func updateTitle(system: SystemAlert?) {
         guard let button = item.button else { return }
         let mode = DisplayMode(rawValue: UserDefaults.standard.string(forKey: "display") ?? "") ?? .iconOnlyAlertOnIssue
-        let title = mode.title(monitor.readings, download: monitor.metrics.download)
+        let title = mode.title(monitor.readings, download: monitor.metrics.download, system: system)
         let position: NSControl.ImagePosition = title.isEmpty ? .imageOnly : .imageLeading
         if button.title != title { button.title = title }
         if button.imagePosition != position { button.imagePosition = position }
     }
 
-    private func updateStatus() {
+    private func syncStatus() {
+        let system = monitor.metrics.systemAlert
+        let verdict = NetworkVerdict(monitor.readings, system: system)
+        updateTitle(system: system)
+        let tip = verdict.detail.isEmpty ? "NanoParrot" : verdict.detail
+        if item.button?.toolTip != tip { item.button?.toolTip = tip }
+        guard verdict.severity != lastSeverity else { return }
+        lastSeverity = verdict.severity
         animation?.invalidate()
-        updateTitle()
-        let verdict = NetworkVerdict(monitor.readings)
-        item.button?.toolTip = verdict.alert.isEmpty ? "NanoParrot" : verdict.alert
+        animation = nil
         switch verdict.severity {
         case .critical: item.button?.image = critical
         case .warning: item.button?.image = warning

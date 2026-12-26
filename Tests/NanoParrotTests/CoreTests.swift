@@ -84,37 +84,108 @@ final class CoreTests: XCTestCase {
         }
         let down = Reading.active("", Measurement())
         var samples: Samples = [.gateway: down, .direct: down, .proxy: down]
-        func check(_ title: String, _ severity: Severity) {
-            XCTAssertEqual(DisplayMode.iconOnlyAlertOnIssue.title(samples, download: 0), title)
-            XCTAssertEqual(NetworkVerdict(samples).severity, severity)
+        func check(_ title: String, _ detail: String, _ severity: Severity, system: SystemAlert? = nil) {
+            XCTAssertEqual(DisplayMode.iconOnlyAlertOnIssue.title(samples, download: 0, system: system), title)
+            let verdict = NetworkVerdict(samples, system: system)
+            XCTAssertEqual(verdict.alert, title)
+            XCTAssertEqual(verdict.detail, detail)
+            XCTAssertEqual(verdict.severity, severity)
         }
-        check("Wi-Fi 断", .critical)
+        // 1. Disconnected network outranks memoryCritical & cpuSustained
+        check("内网断", "内网断开", .critical, system: .memoryCritical)
         samples[.gateway] = active(80)
-        check("Wi-Fi 80ms", .warning)
-        samples[.gateway] = active(1, 20)
-        check("Wi-Fi 20%", .warning)
-        samples[.gateway] = active(1)
-        check("宽带断", .critical)
-        samples[.direct] = active(180)
-        check("宽带 180ms", .warning)
-        samples[.direct] = active(14, 30)
-        check("宽带 30%", .warning)
+        check("宽带断", "宽带断开", .critical, system: .memoryCritical)
         samples[.direct] = active(14)
-        check("代理断", .critical)
+        check("代理断", "代理断开", .critical, system: .memoryCritical)
+
+        // 2. memoryCritical & cpuSustained outrank degraded network (warning)
         samples[.proxy] = active(900)
-        check("代理 900ms", .warning)
+        check("内存", "内存压力严重", .critical, system: .memoryCritical)
+        check("CPU", "CPU 持续满载 96%", .warning, system: .cpuSustained(95.6))
+        XCTAssertEqual(DisplayMode.iconAndLatency.title(samples, download: 0, system: .cpuSustained(95.6)), "CPU")
+
+        // 3. Degraded network (loss >= 20% or avg >= limit): gateway -> direct -> proxy
+        check("内网", "内网延迟 80ms", .warning)
+        samples[.gateway] = active(1, 20)
+        check("内网", "内网丢包 20%", .warning)
+        samples[.gateway] = active(1)
+        samples[.direct] = active(180)
+        check("宽带", "宽带延迟 180ms", .warning)
+        samples[.direct] = active(14, 30)
+        check("宽带", "宽带丢包 30%", .warning)
+        samples[.direct] = active(14)
+        check("代理", "代理延迟 900ms", .warning)
         samples[.proxy] = active(210, 40)
-        check("代理 40%", .warning)
+        check("代理", "代理丢包 40%", .warning)
+
+        // 4. All healthy
         samples[.proxy] = active(210)
-        check("", .healthy)
+        check("", "", .healthy)
         XCTAssertEqual(DisplayMode.iconAndLatency.title(samples, download: 0), "14/210ms")
         samples[.proxy] = .notConfigured
-        check("", .healthy)
+        check("", "", .healthy)
         XCTAssertEqual(DisplayMode.iconLatencyAndSpeed.title(samples, download: 1_200_000), "14ms ↓1.2M")
         samples[.proxy] = .disabled
-        check("", .healthy)
+        check("", "", .healthy)
+        XCTAssertEqual(Layer.allCases.map(\.label), ["内网", "宽带", "代理"])
         XCTAssertEqual(Layer.allCases.map(\.chartMinScale), [40, 90, 450])
         XCTAssertEqual(Layer.allCases.map(\.warningLimit), [80, 180, 900])
+    }
+
+    func testSystemAlertTracker() {
+        // Memory pressure: level 2 for 10s never alerts; level 4 triggers only on 5th consecutive second and clears immediately on < 4
+        var memTracker = SystemAlertTracker()
+        for _ in 0..<10 {
+            XCTAssertNil(memTracker.update(cpu: 20, memoryPressure: 2))
+        }
+        for _ in 0..<4 {
+            XCTAssertNil(memTracker.update(cpu: 20, memoryPressure: 4))
+        }
+        let memAlert = memTracker.update(cpu: 20, memoryPressure: 4)
+        XCTAssertEqual(memAlert, .memoryCritical)
+        let memVerdict = NetworkVerdict([:], system: memAlert)
+        XCTAssertEqual(memVerdict.alert, "内存")
+        XCTAssertEqual(memVerdict.detail, "内存压力严重")
+        XCTAssertEqual(memVerdict.severity, .critical)
+        XCTAssertNil(memTracker.update(cpu: 20, memoryPressure: 2))
+
+        // CPU sustained full load: 98% for 29s never alerts; 30th second triggers; 88% holds hysteresis; < 85% 30s average clears
+        var cpuTracker = SystemAlertTracker()
+        for _ in 0..<29 {
+            XCTAssertNil(cpuTracker.update(cpu: 98, memoryPressure: 1))
+        }
+        let triggered = cpuTracker.update(cpu: 98, memoryPressure: 1)
+        XCTAssertEqual(triggered, .cpuSustained(98))
+        let cpuVerdict = NetworkVerdict([:], system: triggered)
+        XCTAssertEqual(cpuVerdict.alert, "CPU")
+        XCTAssertEqual(cpuVerdict.detail, "CPU 持续满载 98%")
+        XCTAssertEqual(cpuVerdict.severity, .warning)
+
+        // Hysteresis holds at 88% (30s rolling avg stays >= 88% >= 85%, 5s avg is 88% >= 75%)
+        for _ in 0..<30 {
+            let held = cpuTracker.update(cpu: 88, memoryPressure: 1)
+            XCTAssertNotNil(held)
+        }
+        // Dropping to 80% brings 30s rolling average below 85% (still >= 75% on 5s avg), clearing the alert
+        var clearedBy30s = false
+        for _ in 0..<30 {
+            if cpuTracker.update(cpu: 80, memoryPressure: 1) == nil {
+                clearedBy30s = true
+                break
+            }
+        }
+        XCTAssertTrue(clearedBy30s)
+
+        // Fast recovery path: 5 consecutive samples < 75% clears even while 30s average is still >= 85%
+        var fastTracker = SystemAlertTracker()
+        for _ in 0..<30 { _ = fastTracker.update(cpu: 98, memoryPressure: 1) }
+        XCTAssertNotNil(fastTracker.update(cpu: 98, memoryPressure: 1))
+        for _ in 0..<4 {
+            // 4th sample gives recent-5 [98, 70, 70, 70, 70] -> avg 75.6% >= 75%
+            XCTAssertNotNil(fastTracker.update(cpu: 70, memoryPressure: 1))
+        }
+        // 5th sample gives recent-5 [70, 70, 70, 70, 70] -> avg 70% < 75% while 30s avg is 93.3% >= 85% -> clears!
+        XCTAssertNil(fastTracker.update(cpu: 70, memoryPressure: 1))
     }
 
     func testProxyDiscoveryAndWindow() {
