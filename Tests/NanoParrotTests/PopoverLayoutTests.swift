@@ -1,0 +1,109 @@
+import AppKit
+import SwiftUI
+import XCTest
+@testable import NanoParrot
+
+/// 全程离屏：不创建窗口、不启动探测与历史库，偏好只放进进程内的易失参数域。
+@MainActor
+final class PopoverLayoutTests: XCTestCase {
+    private var savedArguments: [String: Any] = [:]
+
+    override func setUp() async throws {
+        savedArguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+    }
+
+    override func tearDown() async throws {
+        UserDefaults.standard.setVolatileDomain(savedArguments, forName: UserDefaults.argumentDomain)
+    }
+
+    private func host(expanded: Bool, proxy: ProxyChoice = .systemAuto) -> NSView {
+        var arguments = savedArguments
+        arguments.merge([
+            "display": "iconOnlyAlertOnIssue", "expandedMetrics": "", "directHost": "223.5.5.5",
+            "proxyMode": proxy.rawValue, "proxyHost": "proxy.example.org", "proxyPort": "8080"
+        ]) { $1 }
+        UserDefaults.standard.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
+        let view = NSHostingView(rootView: PopoverView(model: Monitor(), expanded: expanded))
+        view.appearance = NSAppearance(named: .darkAqua)
+        view.frame = NSRect(origin: .zero, size: view.fittingSize)
+        view.layoutSubtreeIfNeeded()
+        return view
+    }
+
+    private func fieldFrames(in root: NSView) -> [String: NSRect] {
+        var frames: [String: NSRect] = [:]
+        func visit(_ view: NSView) {
+            if let field = view as? NSTextField, field.isEditable {
+                frames[field.stringValue] = field.convert(field.bounds, to: root)
+            }
+            view.subviews.forEach(visit)
+        }
+        visit(root)
+        return frames
+    }
+
+    func testPopoverSizeAcrossSettingsStates() {
+        let collapsed = host(expanded: false).fittingSize
+        let auto = host(expanded: true).fittingSize
+        let manual = host(expanded: true, proxy: .manual).fittingSize
+        for size in [collapsed, auto, manual] {
+            XCTAssertEqual(size.width, 358, accuracy: 0.5)
+        }
+        XCTAssertGreaterThan(collapsed.height, 200)
+        XCTAssertGreaterThan(auto.height, collapsed.height + 100)
+        // 手动模式恰好多一行：22pt 控件 + 8pt 行距。
+        XCTAssertEqual(manual.height - auto.height, 30, accuracy: 1)
+        XCTAssertLessThan(manual.height, 600)
+    }
+
+    func testProxyFieldsShareColumnEdgesWithDirectField() throws {
+        let frames = fieldFrames(in: host(expanded: true, proxy: .manual))
+        let direct = try XCTUnwrap(frames["223.5.5.5"])
+        let proxyHost = try XCTUnwrap(frames["proxy.example.org"])
+        let proxyPort = try XCTUnwrap(frames["8080"])
+        XCTAssertEqual(direct.minX, proxyHost.minX, accuracy: 0.5)
+        XCTAssertEqual(direct.maxX, proxyPort.maxX, accuracy: 0.5)
+    }
+
+    /// 在 2x 离屏位图上取一行中线，返回 80pt 右侧首末个异于卡片底色的位置（pt），即右列控件的可见边缘。
+    private func controlEdges(in view: NSView, rowMidY: CGFloat) throws -> (left: CGFloat, right: CGFloat) {
+        let rep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width * 2), pixelsHigh: Int(view.bounds.height * 2),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        rep.size = view.bounds.size
+        view.cacheDisplay(in: view.bounds, to: rep)
+        let row = Int(rowMidY * 2)
+        func pixel(_ x: Int) -> [Int] {
+            var value = [Int](repeating: 0, count: 4)
+            rep.getPixel(&value, atX: x, y: row)
+            return value
+        }
+        let card = pixel(36)
+        let hits = (160..<680).filter { x in zip(pixel(x), card).contains { abs($0 - $1) > 5 } }
+        return (CGFloat(try XCTUnwrap(hits.first)) / 2, CGFloat(try XCTUnwrap(hits.last) + 1) / 2)
+    }
+
+    func testAllSettingsRowsShareColumnEdges() throws {
+        let view = host(expanded: true, proxy: .manual)
+        XCTAssertTrue(view.isFlipped)
+        let direct = try XCTUnwrap(fieldFrames(in: view)["223.5.5.5"])
+        // 行距 30pt：22pt 控件 + 8pt 间距。
+        for (name, offset) in [("菜单栏", -30.0), ("直连目标", 0), ("系统代理", 30), ("代理地址", 60)] {
+            let edges = try controlEdges(in: view, rowMidY: direct.midY + offset)
+            XCTAssertEqual(edges.left, 84, accuracy: 0.5, "\(name) 左缘")
+            XCTAssertEqual(edges.right, 334, accuracy: 0.5, "\(name) 右缘")
+        }
+        var buttonEdges: [CGFloat] = []
+        func visit(_ node: NSView) {
+            if let button = node as? NSButton {
+                buttonEdges.append(button.convert(button.alignmentRect(forFrame: button.bounds), to: view).minX)
+            }
+            node.subviews.forEach(visit)
+        }
+        visit(view)
+        // 最靠左的原生按钮是「登录时启动」复选框，即左列基准。
+        XCTAssertEqual(try XCTUnwrap(buttonEdges.min()), 24, accuracy: 0.5)
+    }
+}

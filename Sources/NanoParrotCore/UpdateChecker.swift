@@ -35,7 +35,7 @@ public enum UpdateChecker {
         for key in ["NanoParrotDisplayVersion", "CFBundleShortVersionString"] {
             if let raw = bundle.object(forInfoDictionaryKey: key) as? String, let ver = SemVer(raw) { return ver }
         }
-        return SemVer(major: 0, minor: 1, patch: 0)
+        return SemVer(major: 0, minor: 1, patch: 1)
     }
 
     public static func shouldCheck(now: Date = Date(), defaults: UserDefaults = .standard) -> Bool {
