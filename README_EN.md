@@ -34,7 +34,7 @@
 
 ## Why NanoParrot
 
-1. **Calm by Default, Loud Only on Faults**: Most menu bar monitors permanently clutter your notch area with constantly ticking numbers. NanoParrot stays silent when healthy — showing only a crisp vector cockatiel nodding at `4–20 FPS` with CPU load — and switches to a spiky-crest alert icon with a short 2–3 character tag (`代理断`, `内存`, `CPU`, `宽带`) only when a real outage or bottleneck occurs.
+1. **Calm by Default, Loud Only on Faults**: Most menu bar monitors permanently clutter your notch area with constantly ticking numbers. NanoParrot stays silent when healthy — showing only a crisp vector cockatiel nodding at `1–30 FPS` with CPU load — and switches to a spiky-crest alert icon with a short 2–3 character tag (`代理断`, `内存`, `CPU`, `宽带`) only when a real outage or bottleneck occurs.
 2. **At-a-Glance 3-Layer Network Blame Assignment**: Raw throughput numbers cannot tell you whether a stalled page is caused by Wi-Fi router jitter, an ISP drop, or a dead local proxy node. NanoParrot probes **LAN Gateway · Direct ISP · System Proxy** independently, auto-focuses the failing tab whenever the top-priority alert belongs to a network layer, and retains 30 days of local history with multi-window trend charts up to 7 days (`15m / 1h / 24h / 7d`).
 3. **100% Native Swift, Zero Background Bloat**: Built exclusively with macOS system frameworks (`AppKit/SwiftUI + Swift Charts + SQLite3 + Darwin/libproc`) with zero third-party packages and no Electron/WebView. Expensive per-process rankings run strictly on demand while the popover and corresponding rows are open.
 
@@ -82,7 +82,7 @@ swift test
 ## Key Features
 
 - **Dynamic Cockatiel Icon & Minimalist Alerts**
-  - Custom vector cockatiel head whose animation cadence scales smoothly from `4 FPS` to `20 FPS` with CPU load, complete with natural blinks every `5–10s`.
+  - Custom vector cockatiel head whose animation cadence scales smoothly from `1 FPS` (`0%` CPU, 1 step/s) to `30 FPS` (`100%` CPU, 5 nod cycles/s) with instant preemption on load spikes, complete with natural blinks every `5–10s`.
   - Defaults to **Alert Only** mode in the menu bar, with one-click segmented options for **Latency** or **Latency + Speed**.
 - **Collapsible CPU · Memory · Disk Breakdowns**
   - Clean 3-bar summary by default; click any row independently to reveal deeper metrics:
@@ -95,6 +95,7 @@ swift test
   - **Auto-Focus on Faults & Wake Isolation**: Opening the popover automatically switches to the failing network tab whenever the current highest-priority alert is attributed to a network layer; sleep/wake transitions, long sampling gaps, or wall-clock rollbacks automatically reset the corresponding probe windows and alert baselines.
 - **Inline Dropdown-Free Settings & Login Item**
   - Configure menu bar display mode, direct ISP probe host, proxy discovery mode (Auto / Manual HTTP / Off), and `SMAppService` Launch at Login inline; clicking outside or switching apps cleanly dismisses the popover.
+  - Lightweight built-in update reminder checks GitHub Releases in the background and prompts at most once every `30 days` when a newer official release is available (failing silently when offline or rate-limited).
 
 ## Probing Mechanics & Alert Thresholds
 
