@@ -3,14 +3,15 @@ import Foundation
 public struct SemVer: Comparable, Equatable, Sendable, CustomStringConvertible {
     public let major: Int, minor: Int, patch: Int
     public var description: String { "\(major).\(minor).\(patch)" }
-
     public init(major: Int, minor: Int, patch: Int) { (self.major, self.minor, self.patch) = (major, minor, patch) }
 
     public init?(_ raw: String) {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let body = (s.first == "v" || s.first == "V") ? s.dropFirst() : Substring(s)
         let parts = body.split(separator: ".", omittingEmptySubsequences: false)
-        let nums = parts.compactMap { (!$0.isEmpty && $0.allSatisfy { $0 >= "0" && $0 <= "9" }) ? Int($0) : nil }
+        let nums = parts.compactMap {
+            (!$0.isEmpty && ($0 == "0" || $0.first != "0") && $0.allSatisfy { $0 >= "0" && $0 <= "9" }) ? Int($0) : nil
+        }
         guard parts.count == 3, nums.count == 3 else { return nil }
         self.init(major: nums[0], minor: nums[1], patch: nums[2])
     }
@@ -26,11 +27,9 @@ public enum UpdateChecker {
     public static let lastPromptAtKey = "NanoParrotLastUpdatePromptAt"
     public static let promptCooldown: TimeInterval = 30 * 24 * 3600
     public static let latestReleaseAPI = URL(string: "https://api.github.com/repos/fatoncn/nanoparrot/releases/latest")!
-    public static let allowedURLPrefix = "https://github.com/fatoncn/nanoparrot/"
+    public static let allowedURLPrefix = "https://github.com/fatoncn/nanoparrot/releases/tag/"
 
-    private struct ReleasePayload: Decodable {
-        let tag_name: String, html_url: String, draft: Bool?, prerelease: Bool?
-    }
+    private struct ReleasePayload: Decodable { let tag_name, html_url: String; let draft, prerelease: Bool }
 
     public static func currentVersion(bundle: Bundle = .main) -> SemVer {
         for key in ["NanoParrotDisplayVersion", "CFBundleShortVersionString"] {
@@ -57,19 +56,18 @@ public enum UpdateChecker {
     public static func recordPrompt(at now: Date = Date(), defaults: UserDefaults = .standard) {
         defaults.set(now.timeIntervalSince1970, forKey: lastPromptAtKey)
     }
-
     public static func validatedReleaseURL(_ raw: String) -> URL? {
         let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard clean.hasPrefix(allowedURLPrefix), clean.count > allowedURLPrefix.count,
+        let tagPath = "/fatoncn/nanoparrot/releases/tag/"
+        guard clean.hasPrefix(allowedURLPrefix),
               let c = URLComponents(string: clean), c.scheme?.lowercased() == "https",
               c.host?.lowercased() == "github.com", c.user == nil, c.password == nil, c.port == nil,
-              c.path.hasPrefix("/fatoncn/nanoparrot/"), !c.path.contains(".."), let url = c.url else { return nil }
-        return url
+              c.path.hasPrefix(tagPath), !c.path.contains("..") else { return nil }
+        let tag = c.path.dropFirst(tagPath.count)
+        return (!tag.isEmpty && !tag.contains("/")) ? c.url : nil
     }
-
     public static func parseAvailableUpdate(data: Data, current: SemVer) -> AvailableUpdate? {
-        guard let p = try? JSONDecoder().decode(ReleasePayload.self, from: data),
-              p.draft != true, p.prerelease != true,
+        guard let p = try? JSONDecoder().decode(ReleasePayload.self, from: data), !p.draft, !p.prerelease,
               let remote = SemVer(p.tag_name), remote > current,
               let url = validatedReleaseURL(p.html_url) else { return nil }
         return AvailableUpdate(version: remote, url: url)
@@ -83,14 +81,12 @@ public enum UpdateChecker {
     }
 
     public static func fetchAvailableUpdate(
-        current: SemVer,
-        transport: ((URLRequest) async throws -> (Data, URLResponse))? = nil
+        current: SemVer, transport: ((URLRequest) async throws -> (Data, URLResponse))? = nil
     ) async -> AvailableUpdate? {
         let req = makeRequest(current: current)
         let pair: (Data, URLResponse)?
-        if let transport {
-            pair = try? await transport(req)
-        } else {
+        if let transport { pair = try? await transport(req) }
+        else {
             let cfg = URLSessionConfiguration.ephemeral
             cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
             cfg.urlCache = nil

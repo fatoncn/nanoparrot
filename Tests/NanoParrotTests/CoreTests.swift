@@ -494,7 +494,10 @@ final class CoreTests: XCTestCase {
             SystemMetrics.preemptedDelay(elapsed: 0.1, remaining: 0.9, targetInterval: interval10)
         )
         XCTAssertEqual(rescheduled ?? -1, interval10 - 0.1, accuracy: 0.0001)
-        // Unchanged or slower target interval does not preempt an already running timer
+        // Unchanged or slower target interval does not preempt an already running timer; due frame with 3ms remaining does preempt
+        XCTAssertEqual(SystemMetrics.preemptedDelay(elapsed: 0.1, remaining: 0.003, targetInterval: interval50), 0)
+        XCTAssertNil(SystemMetrics.preemptedDelay(elapsed: 0.1, remaining: 0.0002, targetInterval: interval50))
+        XCTAssertNil(SystemMetrics.preemptedDelay(elapsed: 0.3, remaining: 0.701, targetInterval: 1.0))
         XCTAssertNil(SystemMetrics.preemptedDelay(elapsed: 0.3, remaining: 0.7, targetInterval: 1.0))
         XCTAssertNil(SystemMetrics.preemptedDelay(elapsed: 0.02, remaining: 0.045, targetInterval: 1.0))
         XCTAssertEqual(SystemMetrics.delta(20, .max - 4), 25)
@@ -717,7 +720,10 @@ final class CoreTests: XCTestCase {
         XCTAssertGreaterThan(try XCTUnwrap(SemVer("1.0.0")), try XCTUnwrap(SemVer("0.9.9"))) // major upgrade
         XCTAssertLessThan(try XCTUnwrap(SemVer("0.0.9")), base) // downgrade
 
-        for invalid in ["", "v", "0.2", "0.2.0.1", "vv0.2.0", "v0.2.0-beta.1", "0.2.0-rc1", "0.2.0+20261227", "+0.2.0"] {
+        for invalid in [
+            "", "v", "0.2", "0.2.0.1", "vv0.2.0", "v0.2.0-beta.1", "0.2.0-rc1",
+            "0.2.0+20261227", "+0.2.0", "v0.02.0", "v01.2.0", "0.1.00"
+        ] {
             XCTAssertNil(SemVer(invalid), "Expected nil for non-official SemVer: \(invalid)")
         }
 
@@ -743,6 +749,10 @@ final class CoreTests: XCTestCase {
         XCTAssertNil(UpdateChecker.parseAvailableUpdate(data: releaseJSON(tag: "v0.2.0", draft: true), current: base))
         XCTAssertNil(UpdateChecker.parseAvailableUpdate(data: releaseJSON(tag: "v0.2.0", prerelease: true), current: base))
         XCTAssertNil(UpdateChecker.parseAvailableUpdate(data: releaseJSON(tag: "v0.2.0-beta.1"), current: base))
+        XCTAssertNil(UpdateChecker.parseAvailableUpdate(
+            data: Data(#"{"tag_name":"v0.2.0","html_url":"https://github.com/fatoncn/nanoparrot/releases/tag/v0.2.0"}"#.utf8),
+            current: base
+        ))
         XCTAssertNil(UpdateChecker.parseAvailableUpdate(data: Data("not json".utf8), current: base))
 
         for badURL in [
@@ -753,7 +763,12 @@ final class CoreTests: XCTestCase {
             "https://github.com/fatoncn/nanoparrot/../../other/releases",
             "https://user@github.com/fatoncn/nanoparrot/releases/tag/v0.2.0",
             "https://github.com:8443/fatoncn/nanoparrot/releases/tag/v0.2.0",
-            "https://github.com/fatoncn/nanoparrot/"
+            "https://github.com/fatoncn/nanoparrot/",
+            "https://github.com/fatoncn/nanoparrot/issues/3",
+            "https://github.com/fatoncn/nanoparrot/releases",
+            "https://github.com/fatoncn/nanoparrot/releases/tag/",
+            "https://github.com/fatoncn/nanoparrot/releases/tag///",
+            "https://github.com/fatoncn/nanoparrot/releases/tag/v0.2.0/extra"
         ] {
             XCTAssertNil(
                 UpdateChecker.parseAvailableUpdate(data: releaseJSON(tag: "v0.2.0", url: badURL), current: base),
