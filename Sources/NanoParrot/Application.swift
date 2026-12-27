@@ -374,22 +374,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard !checkingUpdate, UpdateChecker.shouldCheck() else { return }
         checkingUpdate = true
         let current = UpdateChecker.currentVersion()
-        Task { @MainActor in
-            defer { checkingUpdate = false }
-            guard let update = await UpdateChecker.fetchAvailableUpdate(current: current) else { return }
-            let now = Date()
-            guard UpdateChecker.shouldCheck(now: now),
-                  update.url.absoluteString.hasPrefix(UpdateChecker.allowedURLPrefix) else { return }
-            UpdateChecker.recordPrompt(at: now)
-            if popover.isShown { closePopover() }
-            NSApp.activate(ignoringOtherApps: true)
-            let alert = NSAlert()
-            alert.alertStyle = .informational
-            alert.messageText = "发现 NanoParrot 新版本 v\(update.version)"
-            alert.informativeText = "当前版本 v\(current)，可前往 GitHub Release 下载最新安装包。（每 30 天最多提醒一次）"
-            alert.addButton(withTitle: "前往下载")
-            alert.addButton(withTitle: "稍后")
-            if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(update.url) }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let update = await UpdateChecker.fetchAvailableUpdate(current: current) else {
+                self.checkingUpdate = false
+                return
+            }
+            RunLoop.main.perform(inModes: [.default]) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    defer { self.checkingUpdate = false }
+                    let now = Date()
+                    guard UpdateChecker.shouldCheck(now: now),
+                          let url = UpdateChecker.validatedReleaseURL(update.url.absoluteString) else { return }
+                    UpdateChecker.recordPrompt(at: now)
+                    if self.popover.isShown { self.closePopover() }
+                    NSApp.activate(ignoringOtherApps: true)
+                    let alert = NSAlert()
+                    alert.alertStyle = .informational
+                    alert.messageText = "发现 NanoParrot 新版本 v\(update.version)"
+                    alert.informativeText = "当前版本 v\(current)，可前往 GitHub Release 下载最新安装包。（每 30 天最多提醒一次）"
+                    alert.addButton(withTitle: "前往下载")
+                    alert.addButton(withTitle: "稍后")
+                    if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(url) }
+                }
+            }
         }
     }
 
@@ -402,12 +411,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             remaining: timer.fireDate.timeIntervalSince(now),
             targetInterval: 1 / SystemMetrics.fps(cpu: monitor.metrics.cpu)
         ) else { return }
-        if delay <= 0 {
-            timer.invalidate()
-            animate()
-        } else {
-            scheduleAnimation(after: delay, from: now)
-        }
+        if delay <= 0 { timer.invalidate(); animate() }
+        else { scheduleAnimation(after: delay, from: now) }
     }
 
     private func updateTitle(system: SystemAlert?) {
