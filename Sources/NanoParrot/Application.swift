@@ -322,14 +322,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let monitor = Monitor()
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let popover = NSPopover()
-    private let frames = (0..<6).map { ParrotIconRenderer.image(frame: $0, severity: .healthy) }
+    private let frames = (0..<SystemMetrics.nodFrameCount).map { ParrotIconRenderer.image(frame: $0, severity: .healthy) }
     private let blink = ParrotIconRenderer.image(frame: 0, severity: .healthy, blink: true)
     private let warning = ParrotIconRenderer.image(frame: 0, severity: .warning)
     private let critical = ParrotIconRenderer.image(frame: 0, severity: .critical)
     private var frame = 0
     private var nextBlink = Date().addingTimeInterval(5)
+    private var lastFrameAt = Date.distantPast
+    private var showingBlink = false
     private var animation: Timer?
     private var lastSeverity: Severity?
+    private var checkingUpdate = false
     private var wakeObserver: NSObjectProtocol?
     private var globalClickMonitor: Any?
     private var resignActiveObserver: NSObjectProtocol?
@@ -363,16 +366,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         monitor.start()
         syncStatus()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in self?.checkForUpdatesIfNeeded() }
+        monitor.repeatEvery(86_400) { self.checkForUpdatesIfNeeded() }
+    }
+
+    private func checkForUpdatesIfNeeded() {
+        guard !checkingUpdate, UpdateChecker.shouldCheck() else { return }
+        checkingUpdate = true
+        let current = UpdateChecker.currentVersion()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let update = await UpdateChecker.fetchAvailableUpdate(current: current) else {
+                self.checkingUpdate = false
+                return
+            }
+            RunLoop.main.perform(inModes: [.default]) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    defer { self.checkingUpdate = false }
+                    let now = Date()
+                    guard UpdateChecker.shouldCheck(now: now),
+                          let url = UpdateChecker.validatedReleaseURL(update.url.absoluteString) else { return }
+                    UpdateChecker.recordPrompt(at: now)
+                    if self.popover.isShown { self.closePopover() }
+                    NSApp.activate(ignoringOtherApps: true)
+                    let alert = NSAlert()
+                    alert.alertStyle = .informational
+                    alert.messageText = "发现 NanoParrot 新版本 v\(update.version)"
+                    alert.informativeText = "当前版本 v\(current)，可前往 GitHub Release 下载最新安装包。（每 30 天最多提醒一次）"
+                    alert.addButton(withTitle: "前往下载")
+                    alert.addButton(withTitle: "稍后")
+                    if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(url) }
+                }
+            }
+        }
     }
 
     private func preemptAnimationIfNeeded() {
         guard NetworkVerdict(monitor.readings, system: monitor.metrics.systemAlert).severity == .healthy,
-              let timer = animation, timer.isValid else { return }
-        let targetDelay = 1 / SystemMetrics.fps(cpu: monitor.metrics.cpu)
-        if timer.fireDate.timeIntervalSinceNow > targetDelay * 1.25 {
-            timer.invalidate()
-            animate()
-        }
+              !showingBlink, let timer = animation, timer.isValid else { return }
+        let now = Date()
+        guard let delay = SystemMetrics.preemptedDelay(
+            elapsed: now.timeIntervalSince(lastFrameAt),
+            remaining: timer.fireDate.timeIntervalSince(now),
+            targetInterval: 1 / SystemMetrics.fps(cpu: monitor.metrics.cpu)
+        ) else { return }
+        if delay <= 0 { timer.invalidate(); animate() }
+        else { scheduleAnimation(after: delay, from: now) }
     }
 
     private func updateTitle(system: SystemAlert?) {
@@ -394,6 +434,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         lastSeverity = verdict.severity
         animation?.invalidate()
         animation = nil
+        showingBlink = false
         switch verdict.severity {
         case .critical: item.button?.image = critical
         case .warning: item.button?.image = warning
@@ -402,14 +443,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     @objc private func animate() {
-        let blinking = Date() >= nextBlink
+        let now = Date()
+        let blinking = now >= nextBlink
+        showingBlink = blinking
+        lastFrameAt = now
         item.button?.image = blinking ? blink : frames[frame]
-        if blinking { nextBlink = Date().addingTimeInterval(.random(in: 5...10)) }
+        if blinking { nextBlink = now.addingTimeInterval(.random(in: 5...10)) }
         else { frame = (frame + 1) % frames.count }
         let delay = blinking ? 0.11 : 1 / SystemMetrics.fps(cpu: monitor.metrics.cpu)
+        scheduleAnimation(after: delay, from: now)
+    }
+
+    private func scheduleAnimation(after delay: Double, from now: Date) {
+        animation?.invalidate()
         let timer = Timer(timeInterval: delay, target: self, selector: #selector(animate), userInfo: nil, repeats: false)
-        timer.fireDate = Date().addingTimeInterval(delay)
-        timer.tolerance = delay * 0.1
+        timer.fireDate = now.addingTimeInterval(delay)
+        timer.tolerance = min(0.05, delay * 0.1)
         animation = timer
         RunLoop.main.add(timer, forMode: .common)
     }

@@ -120,9 +120,17 @@ public struct SystemMetrics {
         topMemoryProcesses = []
     }
 
+    public static let nodFrameCount = 6
+
     public static func fps(cpu: Double) -> Double {
-        let clamped = min(100, max(0, cpu))
-        return 4.0 + 16.0 * pow(clamped / 100, 0.65)
+        let maxFPS = 5.0 * Double(nodFrameCount)
+        guard cpu.isFinite else { return cpu > 0 ? maxFPS : 1.0 }
+        return 1.0 + (maxFPS - 1.0) * (min(100, max(0, cpu)) / 100)
+    }
+
+    public static func preemptedDelay(elapsed: Double, remaining: Double, targetInterval: Double) -> Double? {
+        let desired = max(0, targetInterval - max(0, elapsed))
+        return remaining > (desired == 0 ? 0.0005 : desired + 0.002) ? desired : nil
     }
 
     public static func formatMemoryPressure(percent: Int, level: Int) -> String {
