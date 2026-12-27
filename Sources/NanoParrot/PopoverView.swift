@@ -16,7 +16,7 @@ struct PopoverView: View {
                 return raw
             }
         }
-        return "0.1.0"
+        return "0.1.1"
     }()
 
     @ObservedObject var model: Monitor
@@ -590,11 +590,15 @@ private struct BoxedField: View {
             .padding(.horizontal, 7)
             .frame(maxWidth: .infinity)
             .frame(height: settingsControlHeight)
-            .background(Color(nsColor: .textBackgroundColor).opacity(0.6), in: shape)
+            .background {
+                // 手势只挂在背景上：点内边距可聚焦，文本区的光标定位与选词仍归 NSTextField。
+                shape.fill(Color(nsColor: .textBackgroundColor).opacity(0.6))
+                    .contentShape(Rectangle())
+                    .onTapGesture { focused = true }
+            }
             .overlay {
                 shape.strokeBorder(focused ? Color.accentColor : Color.secondary.opacity(0.35), lineWidth: 1)
+                    .allowsHitTesting(false)
             }
-            .contentShape(Rectangle())
-            .onTapGesture { focused = true }
     }
 }
