@@ -3,6 +3,16 @@ import SQLite3
 @testable import NanoParrotCore
 
 final class CoreTests: XCTestCase {
+    private var tempDefaultsSuites: [String] = []
+
+    override func tearDown() {
+        for suite in tempDefaultsSuites {
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+        }
+        tempDefaultsSuites.removeAll()
+        super.tearDown()
+    }
+
     func testPingAndRoute() {
         let stats = "5 packets transmitted, 5 packets received, 0.0% packet loss\nround-trip min/avg/max/stddev = 1.1/3.2/6.7/2.0 ms"
         XCTAssertEqual(NetworkProber.parsePing(stats), Measurement(avg: 3.2, jitter: 2, loss: 0))
@@ -690,5 +700,117 @@ final class CoreTests: XCTestCase {
             XCTAssertNotEqual(failure.code, SQLITE_OK)
             XCTAssertFalse(failure.message.isEmpty)
         }
+    }
+
+    func testUpdateChecker() async throws {
+        // 1. SemVer parsing, normalization, and comparison
+        let base = try XCTUnwrap(SemVer("0.1.0"))
+        XCTAssertEqual(base.description, "0.1.0")
+        XCTAssertEqual(SemVer("v0.1.0"), base)
+        XCTAssertEqual(SemVer("V0.1.0"), base)
+        XCTAssertEqual(SemVer("  v0.1.0 \n"), base)
+        XCTAssertFalse(base < base)
+        XCTAssertFalse(base > base)
+        XCTAssertGreaterThan(try XCTUnwrap(SemVer("0.1.1")), base) // patch upgrade
+        XCTAssertGreaterThan(try XCTUnwrap(SemVer("0.2.0")), try XCTUnwrap(SemVer("0.1.9"))) // minor upgrade
+        XCTAssertGreaterThan(try XCTUnwrap(SemVer("0.10.0")), try XCTUnwrap(SemVer("0.2.0"))) // numeric vs lexical
+        XCTAssertGreaterThan(try XCTUnwrap(SemVer("1.0.0")), try XCTUnwrap(SemVer("0.9.9"))) // major upgrade
+        XCTAssertLessThan(try XCTUnwrap(SemVer("0.0.9")), base) // downgrade
+
+        for invalid in ["", "v", "0.2", "0.2.0.1", "vv0.2.0", "v0.2.0-beta.1", "0.2.0-rc1", "0.2.0+20261227", "+0.2.0"] {
+            XCTAssertNil(SemVer(invalid), "Expected nil for non-official SemVer: \(invalid)")
+        }
+
+        // 2. GitHub Release JSON parsing, draft/prerelease filtering, and strict repo URL validation
+        func releaseJSON(
+            tag: String,
+            url: String = "https://github.com/fatoncn/nanoparrot/releases/tag/v0.2.0",
+            draft: Bool = false,
+            prerelease: Bool = false
+        ) -> Data {
+            Data("""
+            {"tag_name":"\(tag)","html_url":"\(url)","draft":\(draft),"prerelease":\(prerelease)}
+            """.utf8)
+        }
+
+        let validUpdate = try XCTUnwrap(UpdateChecker.parseAvailableUpdate(data: releaseJSON(tag: "v0.2.0"), current: base))
+        XCTAssertEqual(validUpdate.version, SemVer(major: 0, minor: 2, patch: 0))
+        XCTAssertEqual(validUpdate.url.absoluteString, "https://github.com/fatoncn/nanoparrot/releases/tag/v0.2.0")
+
+        // Equal, downgrade, draft, prerelease, prerelease tag suffix, or malformed JSON -> nil
+        XCTAssertNil(UpdateChecker.parseAvailableUpdate(data: releaseJSON(tag: "v0.1.0"), current: base))
+        XCTAssertNil(UpdateChecker.parseAvailableUpdate(data: releaseJSON(tag: "v0.0.9"), current: base))
+        XCTAssertNil(UpdateChecker.parseAvailableUpdate(data: releaseJSON(tag: "v0.2.0", draft: true), current: base))
+        XCTAssertNil(UpdateChecker.parseAvailableUpdate(data: releaseJSON(tag: "v0.2.0", prerelease: true), current: base))
+        XCTAssertNil(UpdateChecker.parseAvailableUpdate(data: releaseJSON(tag: "v0.2.0-beta.1"), current: base))
+        XCTAssertNil(UpdateChecker.parseAvailableUpdate(data: Data("not json".utf8), current: base))
+
+        for badURL in [
+            "https://evil.example.com/fatoncn/nanoparrot/releases/tag/v0.2.0",
+            "http://github.com/fatoncn/nanoparrot/releases/tag/v0.2.0",
+            "https://github.com/fatoncn/nanoparrot-fork/releases/tag/v0.2.0",
+            "https://github.com/someone/other/releases/tag/v0.2.0",
+            "https://github.com/fatoncn/nanoparrot/../../other/releases",
+            "https://user@github.com/fatoncn/nanoparrot/releases/tag/v0.2.0",
+            "https://github.com:8443/fatoncn/nanoparrot/releases/tag/v0.2.0",
+            "https://github.com/fatoncn/nanoparrot/"
+        ] {
+            XCTAssertNil(
+                UpdateChecker.parseAvailableUpdate(data: releaseJSON(tag: "v0.2.0", url: badURL), current: base),
+                "Expected URL rejection for \(badURL)"
+            )
+        }
+
+        // 3. 30-day throttle gate using isolated UserDefaults suite (cleaned up in tearDown)
+        let suiteName = "com.fatoncn.nanoparrot.tests.\(UUID().uuidString)"
+        tempDefaultsSuites.append(suiteName)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+
+        let t0 = Date(timeIntervalSince1970: 1_750_000_000)
+        XCTAssertTrue(UpdateChecker.shouldCheck(now: t0, defaults: defaults)) // first run with no record
+
+        UpdateChecker.recordPrompt(at: t0, defaults: defaults)
+        XCTAssertFalse(UpdateChecker.shouldCheck(now: t0, defaults: defaults))
+        XCTAssertFalse(UpdateChecker.shouldCheck(now: t0.addingTimeInterval(29.9 * 86_400), defaults: defaults))
+        XCTAssertTrue(UpdateChecker.shouldCheck(now: t0.addingTimeInterval(30.0 * 86_400), defaults: defaults))
+
+        // Clock anomaly protection: wall-clock rollback (now < lastPromptAt) or corrupted values never permanently lock out checks
+        XCTAssertTrue(UpdateChecker.shouldCheck(now: t0.addingTimeInterval(-3600), defaults: defaults))
+        XCTAssertTrue(UpdateChecker.shouldCheck(now: 1_750_000_000, lastPromptAt: 0))
+        XCTAssertTrue(UpdateChecker.shouldCheck(now: 1_750_000_000, lastPromptAt: -100))
+        XCTAssertTrue(UpdateChecker.shouldCheck(now: 1_750_000_000, lastPromptAt: .nan))
+        XCTAssertTrue(UpdateChecker.shouldCheck(now: 1_750_000_000, lastPromptAt: .infinity))
+        defaults.set("corrupted", forKey: UpdateChecker.lastPromptAtKey)
+        XCTAssertTrue(UpdateChecker.shouldCheck(now: t0, defaults: defaults))
+
+        // 4. Request configuration & 100% silent failure on non-200 / network errors
+        let req = UpdateChecker.makeRequest(current: base)
+        XCTAssertEqual(req.url, UpdateChecker.latestReleaseAPI)
+        XCTAssertEqual(req.cachePolicy, .reloadIgnoringLocalCacheData)
+        XCTAssertEqual(req.timeoutInterval, 10, accuracy: 0.001)
+        XCTAssertEqual(req.value(forHTTPHeaderField: "User-Agent"), "NanoParrot/0.1.0")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Accept"), "application/vnd.github+json")
+
+        let okResponse = try XCTUnwrap(HTTPURLResponse(
+            url: UpdateChecker.latestReleaseAPI, statusCode: 200, httpVersion: nil, headerFields: nil
+        ))
+        let rateLimited = try XCTUnwrap(HTTPURLResponse(
+            url: UpdateChecker.latestReleaseAPI, statusCode: 403, httpVersion: nil, headerFields: nil
+        ))
+
+        let fetched = await UpdateChecker.fetchAvailableUpdate(current: base) { _ in
+            (releaseJSON(tag: "v0.3.0"), okResponse)
+        }
+        XCTAssertEqual(fetched?.version, SemVer(major: 0, minor: 3, patch: 0))
+
+        let limitedResult = await UpdateChecker.fetchAvailableUpdate(current: base) { _ in
+            (releaseJSON(tag: "v0.3.0"), rateLimited)
+        }
+        XCTAssertNil(limitedResult)
+
+        let offlineResult = await UpdateChecker.fetchAvailableUpdate(current: base) { _ in
+            throw URLError(.notConnectedToInternet)
+        }
+        XCTAssertNil(offlineResult)
     }
 }

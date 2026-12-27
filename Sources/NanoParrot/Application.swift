@@ -332,6 +332,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var showingBlink = false
     private var animation: Timer?
     private var lastSeverity: Severity?
+    private var checkingUpdate = false
     private var wakeObserver: NSObjectProtocol?
     private var globalClickMonitor: Any?
     private var resignActiveObserver: NSObjectProtocol?
@@ -365,6 +366,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         monitor.start()
         syncStatus()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in self?.checkForUpdatesIfNeeded() }
+        monitor.repeatEvery(86_400) { self.checkForUpdatesIfNeeded() }
+    }
+
+    private func checkForUpdatesIfNeeded() {
+        let defaults = UserDefaults.standard
+        guard !checkingUpdate, UpdateChecker.shouldCheck(defaults: defaults) else { return }
+        checkingUpdate = true
+        let current = UpdateChecker.currentVersion()
+        Task { @MainActor in
+            defer { checkingUpdate = false }
+            guard let update = await UpdateChecker.fetchAvailableUpdate(current: current) else { return }
+            let now = Date()
+            guard UpdateChecker.shouldCheck(now: now, defaults: defaults),
+                  update.url.absoluteString.hasPrefix(UpdateChecker.allowedURLPrefix) else { return }
+            UpdateChecker.recordPrompt(at: now, defaults: defaults)
+            if popover.isShown { closePopover() }
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = "发现 NanoParrot 新版本 v\(update.version)"
+            alert.informativeText = "当前版本 v\(current)，可前往 GitHub Release 下载最新安装包。（每 30 天最多提醒一次）"
+            alert.addButton(withTitle: "前往下载")
+            alert.addButton(withTitle: "稍后")
+            if alert.runModal() == .alertFirstButtonReturn {
+                NSWorkspace.shared.open(update.url)
+            }
+        }
     }
 
     private func preemptAnimationIfNeeded() {
