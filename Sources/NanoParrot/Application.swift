@@ -322,12 +322,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let monitor = Monitor()
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let popover = NSPopover()
-    private let frames = (0..<6).map { ParrotIconRenderer.image(frame: $0, severity: .healthy) }
+    private let frames = (0..<SystemMetrics.nodFrameCount).map { ParrotIconRenderer.image(frame: $0, severity: .healthy) }
     private let blink = ParrotIconRenderer.image(frame: 0, severity: .healthy, blink: true)
     private let warning = ParrotIconRenderer.image(frame: 0, severity: .warning)
     private let critical = ParrotIconRenderer.image(frame: 0, severity: .critical)
     private var frame = 0
     private var nextBlink = Date().addingTimeInterval(5)
+    private var lastFrameAt = Date.distantPast
+    private var showingBlink = false
     private var animation: Timer?
     private var lastSeverity: Severity?
     private var wakeObserver: NSObjectProtocol?
@@ -367,11 +369,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func preemptAnimationIfNeeded() {
         guard NetworkVerdict(monitor.readings, system: monitor.metrics.systemAlert).severity == .healthy,
+              !showingBlink,
               let timer = animation, timer.isValid else { return }
-        let targetDelay = 1 / SystemMetrics.fps(cpu: monitor.metrics.cpu)
-        if timer.fireDate.timeIntervalSinceNow > targetDelay * 1.25 {
+        let now = Date()
+        let targetInterval = 1 / SystemMetrics.fps(cpu: monitor.metrics.cpu)
+        guard let delay = SystemMetrics.preemptedDelay(
+            elapsed: now.timeIntervalSince(lastFrameAt),
+            remaining: timer.fireDate.timeIntervalSince(now),
+            targetInterval: targetInterval
+        ) else { return }
+        if delay <= 0 {
             timer.invalidate()
             animate()
+        } else {
+            scheduleAnimation(after: delay, from: now)
         }
     }
 
@@ -394,6 +405,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         lastSeverity = verdict.severity
         animation?.invalidate()
         animation = nil
+        showingBlink = false
         switch verdict.severity {
         case .critical: item.button?.image = critical
         case .warning: item.button?.image = warning
@@ -402,14 +414,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     @objc private func animate() {
-        let blinking = Date() >= nextBlink
+        let now = Date()
+        let blinking = now >= nextBlink
+        showingBlink = blinking
+        lastFrameAt = now
         item.button?.image = blinking ? blink : frames[frame]
-        if blinking { nextBlink = Date().addingTimeInterval(.random(in: 5...10)) }
+        if blinking { nextBlink = now.addingTimeInterval(.random(in: 5...10)) }
         else { frame = (frame + 1) % frames.count }
         let delay = blinking ? 0.11 : 1 / SystemMetrics.fps(cpu: monitor.metrics.cpu)
+        scheduleAnimation(after: delay, from: now)
+    }
+
+    private func scheduleAnimation(after delay: Double, from now: Date) {
+        animation?.invalidate()
         let timer = Timer(timeInterval: delay, target: self, selector: #selector(animate), userInfo: nil, repeats: false)
-        timer.fireDate = Date().addingTimeInterval(delay)
-        timer.tolerance = delay * 0.1
+        timer.fireDate = now.addingTimeInterval(delay)
+        timer.tolerance = min(0.05, delay * 0.1)
         animation = timer
         RunLoop.main.add(timer, forMode: .common)
     }

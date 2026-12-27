@@ -448,11 +448,45 @@ final class CoreTests: XCTestCase {
     }
 
     func testCPUAndCounters() {
-        XCTAssertEqual(SystemMetrics.fps(cpu: 0), 4.0, accuracy: 0.001)
-        XCTAssertEqual(SystemMetrics.fps(cpu: 100), 20.0, accuracy: 0.001)
+        XCTAssertEqual(SystemMetrics.nodFrameCount, 6)
+        let maxFPS = 5.0 * Double(SystemMetrics.nodFrameCount)
+        XCTAssertEqual(maxFPS, 30.0, accuracy: 0.0001)
+        XCTAssertEqual(SystemMetrics.fps(cpu: 0), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(1.0 / SystemMetrics.fps(cpu: 0), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(SystemMetrics.fps(cpu: 100), maxFPS, accuracy: 0.0001)
+        XCTAssertEqual(1.0 / SystemMetrics.fps(cpu: 100), 1.0 / 30.0, accuracy: 0.0001)
+        XCTAssertEqual(SystemMetrics.fps(cpu: -25), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(SystemMetrics.fps(cpu: 180), maxFPS, accuracy: 0.0001)
+        XCTAssertEqual(SystemMetrics.fps(cpu: .nan), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(SystemMetrics.fps(cpu: .infinity), maxFPS, accuracy: 0.0001)
+
+        let checkpoints: [Double] = [0, 15, 40, 80, 100]
+        let mapped = checkpoints.map(SystemMetrics.fps(cpu:))
+        for idx in 1..<mapped.count {
+            XCTAssertGreaterThan(mapped[idx], mapped[idx - 1])
+        }
+        // Everyday low/medium loads (15% and 40%) must be clearly distinguishable from 0% idle (1 FPS)
+        XCTAssertGreaterThanOrEqual(SystemMetrics.fps(cpu: 15), 5.0)
+        XCTAssertGreaterThanOrEqual(SystemMetrics.fps(cpu: 40) - SystemMetrics.fps(cpu: 15), 6.0)
         for i in 1...100 {
             XCTAssertGreaterThan(SystemMetrics.fps(cpu: Double(i)), SystemMetrics.fps(cpu: Double(i - 1)))
         }
+
+        // Instant preemption math: 0% (1.0s) scheduled, 0.1s later CPU jumps to 50% (~0.0645s) -> fires immediately (0)
+        let interval50 = 1.0 / SystemMetrics.fps(cpu: 50)
+        XCTAssertEqual(
+            SystemMetrics.preemptedDelay(elapsed: 0.1, remaining: 0.9, targetInterval: interval50),
+            0
+        )
+        // 0% (1.0s) scheduled, 0.1s later CPU rises to 10% (~0.2564s) -> reschedules for remaining ~0.1564s
+        let interval10 = 1.0 / SystemMetrics.fps(cpu: 10)
+        let rescheduled = try? XCTUnwrap(
+            SystemMetrics.preemptedDelay(elapsed: 0.1, remaining: 0.9, targetInterval: interval10)
+        )
+        XCTAssertEqual(rescheduled ?? -1, interval10 - 0.1, accuracy: 0.0001)
+        // Unchanged or slower target interval does not preempt an already running timer
+        XCTAssertNil(SystemMetrics.preemptedDelay(elapsed: 0.3, remaining: 0.7, targetInterval: 1.0))
+        XCTAssertNil(SystemMetrics.preemptedDelay(elapsed: 0.02, remaining: 0.045, targetInterval: 1.0))
         XCTAssertEqual(SystemMetrics.delta(20, .max - 4), 25)
         XCTAssertEqual(SystemMetrics.delta(0, 10000), 0)
         var wall = Date(timeIntervalSince1970: 1_700_000_000)
