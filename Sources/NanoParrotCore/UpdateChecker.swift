@@ -4,9 +4,7 @@ public struct SemVer: Comparable, Equatable, Sendable, CustomStringConvertible {
     public let major: Int, minor: Int, patch: Int
     public var description: String { "\(major).\(minor).\(patch)" }
 
-    public init(major: Int, minor: Int, patch: Int) {
-        (self.major, self.minor, self.patch) = (major, minor, patch)
-    }
+    public init(major: Int, minor: Int, patch: Int) { (self.major, self.minor, self.patch) = (major, minor, patch) }
 
     public init?(_ raw: String) {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -22,9 +20,7 @@ public struct SemVer: Comparable, Equatable, Sendable, CustomStringConvertible {
     }
 }
 
-public struct AvailableUpdate: Equatable, Sendable {
-    public let version: SemVer, url: URL
-}
+public struct AvailableUpdate: Equatable, Sendable { public let version: SemVer, url: URL }
 
 public enum UpdateChecker {
     public static let lastPromptAtKey = "NanoParrotLastUpdatePromptAt"
@@ -43,7 +39,7 @@ public enum UpdateChecker {
         return SemVer(major: 0, minor: 1, patch: 0)
     }
 
-    public static func shouldCheck(now: Date = Date(), defaults: UserDefaults) -> Bool {
+    public static func shouldCheck(now: Date = Date(), defaults: UserDefaults = .standard) -> Bool {
         shouldCheck(now: now.timeIntervalSince1970,
                     lastPromptAt: (defaults.object(forKey: lastPromptAtKey) as? NSNumber)?.doubleValue)
     }
@@ -53,7 +49,7 @@ public enum UpdateChecker {
         return now < last || (now - last) >= promptCooldown
     }
 
-    public static func recordPrompt(at now: Date = Date(), defaults: UserDefaults) {
+    public static func recordPrompt(at now: Date = Date(), defaults: UserDefaults = .standard) {
         defaults.set(now.timeIntervalSince1970, forKey: lastPromptAtKey)
     }
 

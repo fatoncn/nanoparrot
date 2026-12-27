@@ -371,17 +371,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func checkForUpdatesIfNeeded() {
-        let defaults = UserDefaults.standard
-        guard !checkingUpdate, UpdateChecker.shouldCheck(defaults: defaults) else { return }
+        guard !checkingUpdate, UpdateChecker.shouldCheck() else { return }
         checkingUpdate = true
         let current = UpdateChecker.currentVersion()
         Task { @MainActor in
             defer { checkingUpdate = false }
             guard let update = await UpdateChecker.fetchAvailableUpdate(current: current) else { return }
             let now = Date()
-            guard UpdateChecker.shouldCheck(now: now, defaults: defaults),
+            guard UpdateChecker.shouldCheck(now: now),
                   update.url.absoluteString.hasPrefix(UpdateChecker.allowedURLPrefix) else { return }
-            UpdateChecker.recordPrompt(at: now, defaults: defaults)
+            UpdateChecker.recordPrompt(at: now)
             if popover.isShown { closePopover() }
             NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
@@ -390,22 +389,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             alert.informativeText = "当前版本 v\(current)，可前往 GitHub Release 下载最新安装包。（每 30 天最多提醒一次）"
             alert.addButton(withTitle: "前往下载")
             alert.addButton(withTitle: "稍后")
-            if alert.runModal() == .alertFirstButtonReturn {
-                NSWorkspace.shared.open(update.url)
-            }
+            if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(update.url) }
         }
     }
 
     private func preemptAnimationIfNeeded() {
         guard NetworkVerdict(monitor.readings, system: monitor.metrics.systemAlert).severity == .healthy,
-              !showingBlink,
-              let timer = animation, timer.isValid else { return }
+              !showingBlink, let timer = animation, timer.isValid else { return }
         let now = Date()
-        let targetInterval = 1 / SystemMetrics.fps(cpu: monitor.metrics.cpu)
         guard let delay = SystemMetrics.preemptedDelay(
             elapsed: now.timeIntervalSince(lastFrameAt),
             remaining: timer.fireDate.timeIntervalSince(now),
-            targetInterval: targetInterval
+            targetInterval: 1 / SystemMetrics.fps(cpu: monitor.metrics.cpu)
         ) else { return }
         if delay <= 0 {
             timer.invalidate()
