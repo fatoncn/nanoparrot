@@ -4,6 +4,12 @@
 
 日志格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
 
+## [0.1.1] - 2026-12-27
+
+### 修复
+
+- **设置面板双列对齐与卡片布局**：修复展开设置后「菜单栏」「直连目标」「系统代理」三行标签与控件左右参差错位的问题。标签统一为固定宽度左列，分段选项与输入框统一撑满右列且左右边缘齐平；手动代理模式补上「代理地址」标签；设置区改用与顶部系统卡片一致的圆角背景和内边距。
+
 ## [0.1.0] - 2026-12-26
 
 ### 新增
@@ -22,4 +28,5 @@
 - **故障层自动定位与顺滑交互**：当当前最高优先级告警归因于某网络层时，点开弹窗自动切换至该故障层；点击弹窗外部区域或切换前台应用自动收起弹窗；内联无下拉框设置条支持修改直连目标、代理模式与 `SMAppService` 登录时自启，底栏展示当前版本号。
 - **通用二进制发行包与自动发版流程**：新增正式圆角应用图标 `AppIcon.icns`、`VERSION` 单一版本真源、`./scripts/build-app.sh --universal`（同时包含 `arm64` 与 `x86_64` 的 macOS Universal `.zip` 与 `.sha256` 校验文件）以及基于 Git Tag 的 GitHub Release 自动打包发布工作流。
 
+[0.1.1]: https://github.com/fatoncn/nanoparrot/releases/tag/v0.1.1
 [0.1.0]: https://github.com/fatoncn/nanoparrot/releases/tag/v0.1.0

@@ -7,6 +7,6 @@ let package = Package(
     targets: [
         .target(name: "NanoParrotCore"),
         .executableTarget(name: "NanoParrot", dependencies: ["NanoParrotCore"]),
-        .testTarget(name: "NanoParrotTests", dependencies: ["NanoParrotCore"])
+        .testTarget(name: "NanoParrotTests", dependencies: ["NanoParrot", "NanoParrotCore"])
     ]
 )

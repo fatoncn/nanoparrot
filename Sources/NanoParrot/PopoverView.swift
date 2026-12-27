@@ -20,7 +20,12 @@ struct PopoverView: View {
     }()
 
     @ObservedObject var model: Monitor
-    @State private var expanded = false
+    @State private var expanded: Bool
+
+    init(model: Monitor, expanded: Bool = false) {
+        self.model = model
+        _expanded = State(initialValue: expanded)
+    }
 
     var body: some View {
         VStack(spacing: 12) {
@@ -466,23 +471,21 @@ private struct SettingsStrip: View {
     }
 
     var body: some View {
-        VStack(spacing: 8) {
-            Picker("菜单栏", selection: $display) {
-                ForEach(DisplayMode.allCases, id: \.self) { Text($0.name).tag($0) }
+        VStack(alignment: .leading, spacing: 8) {
+            row("菜单栏") {
+                SegmentedChoice(label: "菜单栏", options: DisplayMode.allCases, title: \.name, selection: $display)
             }
-            .pickerStyle(.segmented)
             .onChange(of: display) { model.onUpdate?() }
-            HStack {
-                Text("直连目标")
-                TextField("主机或 IPv4 地址", text: $direct)
+            row("直连目标") {
+                BoxedField(prompt: "主机或 IPv4 地址", text: $direct)
             }
-            Picker("系统代理", selection: $mode) {
-                ForEach(ProxyChoice.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }.pickerStyle(.segmented)
+            row("系统代理") {
+                SegmentedChoice(label: "系统代理", options: ProxyChoice.allCases, title: \.rawValue, selection: $mode)
+            }
             if mode == .manual {
-                HStack {
-                    TextField("HTTP 代理主机", text: $host)
-                    TextField("端口", text: $port).frame(width: 70)
+                row("代理地址") {
+                    BoxedField(prompt: "HTTP 代理主机", text: $host)
+                    BoxedField(prompt: "端口", text: $port).frame(width: 70)
                 }
             }
             HStack {
@@ -509,6 +512,19 @@ private struct SettingsStrip: View {
             if !message.isEmpty { Text(message).foregroundStyle(.secondary) }
         }
         .controlSize(.small)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func row<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 6) {
+            Text(label)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .frame(width: 54, alignment: .leading)
+            content()
+        }
     }
 
     private func setLogin(_ enabled: Bool) {
@@ -521,5 +537,64 @@ private struct SettingsStrip: View {
             message = "无法更改登录项，请检查系统设置"
         }
         login = service.status == .enabled
+    }
+}
+
+private let settingsControlHeight: CGFloat = 22
+
+/// 等宽分段选择：原生 `.segmented` Picker 按内容宽度收缩并居中，无法与输入框左右对齐。
+private struct SegmentedChoice<Option: Hashable>: View {
+    let label: String
+    let options: [Option]
+    let title: (Option) -> String
+    @Binding var selection: Option
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ForEach(options, id: \.self) { option in
+                let selected = selection == option
+                Button { selection = option } label: {
+                    Text(title(option))
+                        .fontWeight(selected ? .semibold : .regular)
+                        .foregroundStyle(selected ? Color.white : Color.primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: settingsControlHeight)
+                        .background(
+                            selected ? Color.accentColor : Color.secondary.opacity(0.16),
+                            in: RoundedRectangle(cornerRadius: 6)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(label)
+    }
+}
+
+/// 自绘描边输入框：`.roundedBorder` 的可见边界相对布局框有内缩，会与分段控件错开。
+private struct BoxedField: View {
+    let prompt: String
+    @Binding var text: String
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 6)
+        TextField(prompt, text: $text)
+            .textFieldStyle(.plain)
+            .focused($focused)
+            .padding(.horizontal, 7)
+            .frame(maxWidth: .infinity)
+            .frame(height: settingsControlHeight)
+            .background(Color(nsColor: .textBackgroundColor).opacity(0.6), in: shape)
+            .overlay {
+                shape.strokeBorder(focused ? Color.accentColor : Color.secondary.opacity(0.35), lineWidth: 1)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture { focused = true }
     }
 }
