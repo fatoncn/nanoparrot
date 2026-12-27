@@ -774,8 +774,22 @@ final class CoreTests: XCTestCase {
         XCTAssertFalse(UpdateChecker.shouldCheck(now: t0.addingTimeInterval(29.9 * 86_400), defaults: defaults))
         XCTAssertTrue(UpdateChecker.shouldCheck(now: t0.addingTimeInterval(30.0 * 86_400), defaults: defaults))
 
-        // Clock anomaly protection: wall-clock rollback (now < lastPromptAt) or corrupted values never permanently lock out checks
-        XCTAssertTrue(UpdateChecker.shouldCheck(now: t0.addingTimeInterval(-3600), defaults: defaults))
+        // Clock rollback re-anchoring: rollback returns false (no repeat prompt) and re-anchors persisted timestamp
+        XCTAssertFalse(UpdateChecker.shouldCheck(now: 1_750_000_000 - 3600, lastPromptAt: 1_750_000_000))
+        let back1h = t0.addingTimeInterval(-3600)
+        XCTAssertFalse(UpdateChecker.shouldCheck(now: back1h, defaults: defaults))
+        XCTAssertEqual(defaults.double(forKey: UpdateChecker.lastPromptAtKey), back1h.timeIntervalSince1970, accuracy: 0.001)
+        XCTAssertFalse(UpdateChecker.shouldCheck(now: back1h.addingTimeInterval(29.9 * 86_400), defaults: defaults))
+        XCTAssertTrue(UpdateChecker.shouldCheck(now: back1h.addingTimeInterval(30.0 * 86_400), defaults: defaults))
+
+        // Far-future year rollback also re-anchors to current time and recovers normally after 30 days
+        UpdateChecker.recordPrompt(at: t0.addingTimeInterval(5 * 365 * 86_400), defaults: defaults)
+        XCTAssertFalse(UpdateChecker.shouldCheck(now: t0, defaults: defaults))
+        XCTAssertEqual(defaults.double(forKey: UpdateChecker.lastPromptAtKey), t0.timeIntervalSince1970, accuracy: 0.001)
+        XCTAssertFalse(UpdateChecker.shouldCheck(now: t0.addingTimeInterval(29.9 * 86_400), defaults: defaults))
+        XCTAssertTrue(UpdateChecker.shouldCheck(now: t0.addingTimeInterval(30.0 * 86_400), defaults: defaults))
+
+        // Invalid/non-positive/non-finite/corrupted values still fall back to allowing check
         XCTAssertTrue(UpdateChecker.shouldCheck(now: 1_750_000_000, lastPromptAt: 0))
         XCTAssertTrue(UpdateChecker.shouldCheck(now: 1_750_000_000, lastPromptAt: -100))
         XCTAssertTrue(UpdateChecker.shouldCheck(now: 1_750_000_000, lastPromptAt: .nan))

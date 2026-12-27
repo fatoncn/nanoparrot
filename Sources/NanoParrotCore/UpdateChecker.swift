@@ -40,13 +40,18 @@ public enum UpdateChecker {
     }
 
     public static func shouldCheck(now: Date = Date(), defaults: UserDefaults = .standard) -> Bool {
-        shouldCheck(now: now.timeIntervalSince1970,
-                    lastPromptAt: (defaults.object(forKey: lastPromptAtKey) as? NSNumber)?.doubleValue)
+        let nowTs = now.timeIntervalSince1970
+        let last = (defaults.object(forKey: lastPromptAtKey) as? NSNumber)?.doubleValue
+        if let last, last.isFinite, last > 0, nowTs < last {
+            defaults.set(nowTs, forKey: lastPromptAtKey)
+            return false
+        }
+        return shouldCheck(now: nowTs, lastPromptAt: last)
     }
 
     public static func shouldCheck(now: TimeInterval, lastPromptAt: TimeInterval?) -> Bool {
         guard let last = lastPromptAt, last.isFinite, last > 0 else { return true }
-        return now < last || (now - last) >= promptCooldown
+        return now >= last && (now - last) >= promptCooldown
     }
 
     public static func recordPrompt(at now: Date = Date(), defaults: UserDefaults = .standard) {
