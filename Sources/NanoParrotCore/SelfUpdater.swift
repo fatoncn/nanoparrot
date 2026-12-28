@@ -419,7 +419,6 @@ public enum SelfUpdater {
     // MARK: - Detached Replacement Script (Step 9)
 
     public static func replacementScript(
-        openCommand: String = "/usr/bin/open",
         maxWaitTenths: Int = 100
     ) -> String {
         """
@@ -428,6 +427,7 @@ public enum SelfUpdater {
         new_app="$3"
         old_app="$4"
         staging_dir="$5"
+        open_cmd="${6:-/usr/bin/open}"
         i=0
         while /bin/kill -0 "$old_pid" 2>/dev/null; do
           if [ "$i" -ge \(maxWaitTenths) ]; then
@@ -442,14 +442,23 @@ public enum SelfUpdater {
         fi
         if /bin/mv "$target_app" "$old_app" && /bin/mv "$new_app" "$target_app"; then
           /bin/rm -rf "$staging_dir" 2>/dev/null || true
-          \(openCommand) -g "$target_app" 2>/dev/null || true
-          exit 0
+          if "$open_cmd" -g "$target_app" 2>/dev/null; then
+            exit 0
+          fi
+          /bin/sleep 0.5
+          if "$open_cmd" -g "$target_app" 2>/dev/null; then
+            exit 0
+          fi
+          err_msg="NanoParrot updater: relaunch failed after retry for $target_app; backup preserved at $old_app"
+          printf '%s\\n' "$err_msg" >&2
+          /usr/bin/logger -t NanoParrot.updater "$err_msg" 2>/dev/null || true
+          exit 1
         else
           if [ -e "$old_app" ] && [ ! -e "$target_app" ]; then
             /bin/mv "$old_app" "$target_app" 2>/dev/null || true
           fi
           /bin/rm -rf "$new_app" "$staging_dir" 2>/dev/null || true
-          \(openCommand) -g "$target_app" 2>/dev/null || true
+          "$open_cmd" -g "$target_app" 2>/dev/null || { /bin/sleep 0.5; "$open_cmd" -g "$target_app" 2>/dev/null || true; }
           exit 1
         fi
         """
@@ -463,19 +472,21 @@ public enum SelfUpdater {
         oldAppURL: URL,
         stagingDir: URL,
         openCommand: String = "/usr/bin/open",
-        maxWaitTenths: Int = 100
+        maxWaitTenths: Int = 100,
+        standardError: Any? = nil
     ) throws -> Process {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = [
             "-c",
-            replacementScript(openCommand: openCommand, maxWaitTenths: maxWaitTenths),
+            replacementScript(maxWaitTenths: maxWaitTenths),
             "nanoparrot-updater",
             String(oldPID),
             targetAppURL.path,
             newAppURL.path,
             oldAppURL.path,
-            stagingDir.path
+            stagingDir.path,
+            openCommand
         ]
         process.environment = [
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
@@ -483,7 +494,7 @@ public enum SelfUpdater {
         ]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
+        process.standardError = standardError ?? FileHandle.nullDevice
         do {
             try process.run()
         } catch {

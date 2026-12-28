@@ -766,6 +766,114 @@ final class SelfUpdaterTests: XCTestCase {
         }
     }
 
+    func testReplacementScriptRelaunchRetryAndTerminalFailurePreservesOldBackup() throws {
+        let fm = FileManager.default
+
+        func exitedPID() throws -> pid_t {
+            let doneProc = Process()
+            doneProc.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+            try doneProc.run()
+            doneProc.waitUntilExit()
+            return doneProc.processIdentifier
+        }
+
+        // Verify replacementScript uses positional $6 instead of interpolating openCommand
+        let script = SelfUpdater.replacementScript()
+        XCTAssertTrue(script.contains(#"open_cmd="${6:-/usr/bin/open}""#))
+
+        // 1. First open fails, second retry after 0.5s succeeds -> exit 0
+        do {
+            let work = try makeTempDir("open-retry-ok")
+            let target = try createMockAppBundle(in: work, shortVersion: "0.2.0", markerText: "v0.2.0")
+            let newApp = try createMockAppBundle(in: work, appName: ".NanoParrot.app.new.5101", shortVersion: "0.3.0", markerText: "v0.3.0")
+            let oldApp = work.appendingPathComponent(".NanoParrot.app.old.5101", isDirectory: true)
+            let staging = try makeTempDir("open-retry-ok-staging")
+            let counterURL = work.appendingPathComponent("calls.log")
+            let flakyOpen = work.appendingPathComponent("flaky-open.sh")
+            let body = """
+            #!/bin/sh
+            printf 'call:%s\\n' "$*" >> "\(counterURL.path)"
+            count=$(/usr/bin/wc -l < "\(counterURL.path)" | /usr/bin/tr -d ' ')
+            if [ "$count" -eq 1 ]; then
+              exit 1
+            fi
+            exit 0
+            """
+            try Data(body.utf8).write(to: flakyOpen)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: flakyOpen.path)
+
+            let updater = try SelfUpdater.launchReplacementScript(
+                oldPID: try exitedPID(),
+                targetAppURL: target,
+                newAppURL: newApp,
+                oldAppURL: oldApp,
+                stagingDir: staging,
+                openCommand: flakyOpen.path,
+                maxWaitTenths: 10
+            )
+            updater.waitUntilExit()
+
+            XCTAssertEqual(updater.terminationStatus, 0)
+            let calls = try String(contentsOf: counterURL, encoding: .utf8)
+                .split(separator: "\n")
+            XCTAssertEqual(calls.count, 2, "open should be retried once after initial failure")
+            XCTAssertEqual(
+                try String(contentsOf: target.appendingPathComponent("Contents/Resources/marker.txt"), encoding: .utf8),
+                "v0.3.0"
+            )
+            XCTAssertTrue(fm.fileExists(atPath: oldApp.path))
+            XCTAssertFalse(fm.fileExists(atPath: staging.path))
+        }
+
+        // 2. Both open attempts fail -> non-zero exit, .old.<pid> preserved, traceable error on stderr
+        do {
+            let work = try makeTempDir("open-retry-fail")
+            let target = try createMockAppBundle(in: work, shortVersion: "0.2.0", markerText: "v0.2.0")
+            let newApp = try createMockAppBundle(in: work, appName: ".NanoParrot.app.new.5102", shortVersion: "0.3.0", markerText: "v0.3.0")
+            let oldApp = work.appendingPathComponent(".NanoParrot.app.old.5102", isDirectory: true)
+            let staging = try makeTempDir("open-retry-fail-staging")
+            let counterURL = work.appendingPathComponent("calls.log")
+            let failingOpen = work.appendingPathComponent("failing-open.sh")
+            let body = """
+            #!/bin/sh
+            printf 'call:%s\\n' "$*" >> "\(counterURL.path)"
+            exit 1
+            """
+            try Data(body.utf8).write(to: failingOpen)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: failingOpen.path)
+
+            let errPipe = Pipe()
+            let updater = try SelfUpdater.launchReplacementScript(
+                oldPID: try exitedPID(),
+                targetAppURL: target,
+                newAppURL: newApp,
+                oldAppURL: oldApp,
+                stagingDir: staging,
+                openCommand: failingOpen.path,
+                maxWaitTenths: 10,
+                standardError: errPipe
+            )
+            let stderrText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            updater.waitUntilExit()
+
+            XCTAssertNotEqual(updater.terminationStatus, 0, "Terminal relaunch failure must not exit 0")
+            let calls = try String(contentsOf: counterURL, encoding: .utf8)
+                .split(separator: "\n")
+            XCTAssertEqual(calls.count, 2, "open should be attempted twice before failing")
+            XCTAssertEqual(
+                try String(contentsOf: target.appendingPathComponent("Contents/Resources/marker.txt"), encoding: .utf8),
+                "v0.3.0"
+            )
+            XCTAssertEqual(
+                try String(contentsOf: oldApp.appendingPathComponent("Contents/Resources/marker.txt"), encoding: .utf8),
+                "v0.2.0",
+                "Backup .old.<pid> must remain intact on relaunch failure"
+            )
+            XCTAssertTrue(stderrText.contains("relaunch failed after retry"), "Expected traceable error on stderr, got: \(stderrText)")
+            XCTAssertTrue(stderrText.contains(oldApp.path), "Expected backup path in stderr, got: \(stderrText)")
+        }
+    }
+
     // MARK: - 6. Startup Background Cleanup of Leftover .old.* and Stale .new.*
 
     func testStartupCleanupRemovesOldAndStaleNewBundlesPreservesLiveNewAndOtherFiles() throws {
