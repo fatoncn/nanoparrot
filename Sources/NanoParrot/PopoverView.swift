@@ -670,21 +670,32 @@ private struct BoxedField: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 6)
-        TextField(prompt, text: $text, prompt: Text(prompt).foregroundStyle(Palette.secondaryText.color))
-            .textFieldStyle(.plain)
-            .focused($focused)
-            .padding(.horizontal, 7)
-            .frame(maxWidth: .infinity)
-            .frame(height: settingsControlHeight)
-            .background {
-                // 手势只挂在背景上：点内边距可聚焦，文本区的光标定位与选词仍归 NSTextField。
-                shape.fill(Palette.field.color)
-                    .contentShape(Rectangle())
-                    .onTapGesture { focused = true }
-            }
-            .overlay {
-                shape.strokeBorder(focused ? Color.accentColor : Palette.fieldBorder.color, lineWidth: 1)
+        ZStack(alignment: .leading) {
+            // 提示自绘：macOS 15 及更早会把 NSTextField 占位文字再减淡，对比度不足 4.5。
+            if text.isEmpty {
+                Text(prompt)
+                    .foregroundStyle(Palette.secondaryText.color)
+                    .lineLimit(1)
                     .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }
+            TextField("", text: $text)
+                .textFieldStyle(.plain)
+                .focused($focused)
+                .accessibilityLabel(prompt)
+        }
+        .padding(.horizontal, 7)
+        .frame(maxWidth: .infinity)
+        .frame(height: settingsControlHeight)
+        .background {
+            // 手势只挂在背景上：点内边距可聚焦，文本区的光标定位与选词仍归 NSTextField。
+            shape.fill(Palette.field.color)
+                .contentShape(Rectangle())
+                .onTapGesture { focused = true }
+        }
+        .overlay {
+            shape.strokeBorder(focused ? Color.accentColor : Palette.fieldBorder.color, lineWidth: 1)
+                .allowsHitTesting(false)
+        }
     }
 }
