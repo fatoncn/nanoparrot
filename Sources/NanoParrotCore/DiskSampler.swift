@@ -73,39 +73,75 @@ public struct DiskSnapshot: Sendable, Equatable {
     }
 }
 
+/// 磁盘采样日志节流：状态变化立即记一条，同一异常持续时每 20 次汇总一条，恢复时附上累计次数。
+struct DiskLogThrottle {
+    enum Status: String { case succeeded, slow, failed }
+
+    static let summaryInterval = 20
+    private var status = Status.succeeded
+    private var consecutive = 0
+
+    /// 返回需要写入的日志字段；`nil` 表示本次只计数。
+    mutating func record(_ updated: Status, durationMs: Int) -> String? {
+        let (previous, count) = (status, consecutive)
+        consecutive = updated == previous ? count + 1 : 1
+        status = updated
+        var fields = "status=\(updated.rawValue) consecutive=\(consecutive) duration_ms=\(durationMs)"
+        if updated != previous {
+            if previous != .succeeded { fields += " previous=\(previous.rawValue) previous_count=\(count)" }
+            return fields
+        }
+        return updated != .succeeded && consecutive % Self.summaryInterval == 0 ? fields : nil
+    }
+}
+
 /// 在后台串行队列读取磁盘容量，主线程交付结果；上一次未完成时不再排新任务。
 @MainActor
 public final class DiskSampler {
     private let queue = DispatchQueue(
         label: "com.fatoncn.nanoparrot.disk", qos: .utility, autoreleaseFrequency: .workItem
     )
+    private let clock: @Sendable () -> TimeInterval
     private let read: @Sendable () -> DiskSnapshot
     private var inFlight = false
-    private var lastStartedAt = -TimeInterval.infinity
+    private var lastFinishedAt = -TimeInterval.infinity
+    private var logThrottle = DiskLogThrottle()
 
-    public init(read: @escaping @Sendable () -> DiskSnapshot = { DiskSnapshot.read() }) {
+    public init(
+        clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        read: @escaping @Sendable () -> DiskSnapshot = { DiskSnapshot.read() }
+    ) {
+        self.clock = clock
         self.read = read
     }
 
-    /// 距上次开始采样不足 `age` 秒，或上次尚未完成时不采样并返回 `false`。
+    /// 距上次采样完成不足 `age` 秒，或上次尚未完成时不采样并返回 `false`。
     @discardableResult
-    public func refresh(ifOlderThan age: TimeInterval, completion: @escaping @MainActor (DiskSnapshot) -> Void) -> Bool {
-        let startedAt = ProcessInfo.processInfo.systemUptime
-        guard !inFlight, startedAt - lastStartedAt >= age else { return false }
+    public func refresh(
+        ifOlderThan age: TimeInterval,
+        completion: @escaping @MainActor @Sendable (DiskSnapshot) -> Void
+    ) -> Bool {
+        let startedAt = clock()
+        guard !inFlight, startedAt - lastFinishedAt >= age else { return false }
         inFlight = true
-        lastStartedAt = startedAt
-        queue.async { [read] in
+        queue.async { [clock, read] in
             let snapshot = read()
-            let duration = ProcessInfo.processInfo.systemUptime - startedAt
-            if snapshot.total == 0 || snapshot.externalVolumes == nil || duration >= 1 {
-                NSLog("module=NanoParrot component=disk operation=sample status=%@ duration_ms=%d",
-                      snapshot.total == 0 || snapshot.externalVolumes == nil ? "failed" : "slow", Int(duration * 1000))
-            }
+            let duration = clock() - startedAt
             Task { @MainActor in
-                self.inFlight = false
+                self.finish(snapshot, duration: duration)
                 completion(snapshot)
             }
         }
         return true
+    }
+
+    private func finish(_ snapshot: DiskSnapshot, duration: TimeInterval) {
+        inFlight = false
+        lastFinishedAt = clock()
+        let failed = snapshot.total == 0 || snapshot.externalVolumes == nil
+        let status: DiskLogThrottle.Status = failed ? .failed : (duration >= 1 ? .slow : .succeeded)
+        if let fields = logThrottle.record(status, durationMs: Int(duration * 1000)) {
+            NSLog("module=NanoParrot component=disk operation=sample %@", fields)
+        }
     }
 }

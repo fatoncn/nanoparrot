@@ -18,7 +18,7 @@ final class IconTests: XCTestCase {
             XCTAssertEqual(rep.size, icon.size, label)
             let side = rep.pixelsWide
             // 健康态 1x 第 0 帧底边有轻微抗锯齿；其余位图四边必须完全透明。
-            let limit = severity == .healthy && side == 18 ? 32 : 0
+            let limit = severity == .healthy && frame == 0 && side == 18 ? 32 : 0
             var opaque = 0
             retina.removeAll()
             for y in 0..<side {
