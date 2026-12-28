@@ -746,6 +746,10 @@ final class CoreTests: XCTestCase {
 
         // Equal, downgrade, draft, prerelease, prerelease tag suffix, or malformed JSON -> nil
         XCTAssertNil(UpdateChecker.parseAvailableUpdate(data: releaseJSON(tag: "v0.1.0"), current: base))
+        // 非正式构建用兜底版本手动检查，遇到同版 Release 不应提示更新。
+        XCTAssertNil(UpdateChecker.parseAvailableUpdate(
+            data: releaseJSON(tag: "v0.2.1"), current: UpdateChecker.fallbackVersion
+        ))
         XCTAssertNil(UpdateChecker.parseAvailableUpdate(data: releaseJSON(tag: "v0.0.9"), current: base))
         XCTAssertNil(UpdateChecker.parseAvailableUpdate(data: releaseJSON(tag: "v0.2.0", draft: true), current: base))
         XCTAssertNil(UpdateChecker.parseAvailableUpdate(data: releaseJSON(tag: "v0.2.0", prerelease: true), current: base))
