@@ -27,11 +27,9 @@ struct PopoverView: View {
     @ObservedObject var model: Monitor
     @State private var expanded: Bool
 
-    private let version: String
 
-    init(model: Monitor, expanded: Bool = false, version: String = PopoverView.appVersion) {
+    init(model: Monitor, expanded: Bool = false) {
         self.model = model
-        self.version = version
         _expanded = State(initialValue: expanded)
     }
 
@@ -50,7 +48,7 @@ struct PopoverView: View {
             .buttonStyle(.plain)
             .foregroundStyle(Palette.secondaryText.color)
             .overlay {
-                Text("v\(version)")
+                Text("v\(Self.appVersion)")
                     .font(.caption2)
                     .foregroundStyle(Palette.secondaryText.color)
                     .lineLimit(1)

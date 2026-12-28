@@ -321,7 +321,7 @@ final class PopoverContrastTests: XCTestCase {
         guard let directory = ProcessInfo.processInfo.environment["NANOPARROT_PREVIEW_DIR"] else { return }
         let suffix = "v021"
         for scheme in Self.schemes {
-            let bitmap = try render(PopoverView(model: sampleModel(), version: "0.2.1"), scheme.appearance)
+            let bitmap = try render(PopoverView(model: sampleModel()), scheme.appearance)
             let png = try XCTUnwrap(bitmap.rep.representation(using: .png, properties: [:]))
             try png.write(to: URL(fileURLWithPath: directory).appendingPathComponent("preview-\(scheme.name)-\(suffix).png"))
         }
