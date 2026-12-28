@@ -558,6 +558,7 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(SystemMetrics.formatMemoryPressure(percent: 90, level: 4), "压力 90% · 严重")
         XCTAssertEqual(SystemMetrics.formatMemoryPressure(percent: -5, level: 1), "压力 0% · 正常")
         XCTAssertEqual(SystemMetrics.formatMemoryPressure(percent: 120, level: 4), "压力 100% · 严重")
+        metrics.applyDisk(DiskSnapshot.read())
         XCTAssertGreaterThan(metrics.diskTotal, 0)
         XCTAssertEqual(metrics.diskUsed + metrics.diskAvailable, metrics.diskTotal)
         XCTAssertEqual(metrics.diskStrictAvailable + metrics.diskPurgeable, metrics.diskAvailable)

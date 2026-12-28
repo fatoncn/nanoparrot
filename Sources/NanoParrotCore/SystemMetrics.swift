@@ -51,7 +51,6 @@ public struct SystemMetrics {
     private var previousTicks: [UInt32] = []
     private var counters: [String: (UInt32, UInt32)] = [:]
     private var timestamp = ProcessInfo.processInfo.systemUptime
-    private var lastDiskSample = -Double.infinity
     private var alertTracker = SystemAlertTracker()
     private var processCPUTicks: [Int32: UInt64] = [:]
     private var lastProcessMachTicks: UInt64 = 0
@@ -76,10 +75,6 @@ public struct SystemMetrics {
 
     public var diskPurgeable: UInt64 {
         diskAvailable > diskStrictAvailable ? diskAvailable - diskStrictAvailable : 0
-    }
-
-    public var secondsSinceLastDiskSample: Double {
-        ProcessInfo.processInfo.systemUptime - lastDiskSample
     }
 
     public init() {
@@ -291,11 +286,6 @@ public struct SystemMetrics {
             systemAlert = alertTracker.update(cpu: hasCPUDiff ? cpu : nil, memoryPressure: memoryPressure)
         }
 
-        let now = ProcessInfo.processInfo.systemUptime
-        if now - lastDiskSample >= 15 {
-            refreshDiskNow()
-        }
-
         var list: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&list) == 0, let first = list else { return }
         defer { freeifaddrs(first) }
@@ -323,65 +313,15 @@ public struct SystemMetrics {
         timestamp = netNow
     }
 
-    public mutating func refreshDiskNow() {
-        lastDiskSample = ProcessInfo.processInfo.systemUptime
-        var root = URL(fileURLWithPath: "/")
-        root.removeAllCachedResourceValues()
-        if let values = try? root.resourceValues(forKeys: [
-            .volumeTotalCapacityKey,
-            .volumeAvailableCapacityForImportantUsageKey,
-            .volumeAvailableCapacityKey
-        ]) {
-            let total = UInt64(max(0, values.volumeTotalCapacity ?? 0))
-            let strictRaw = UInt64(max(0, values.volumeAvailableCapacity ?? 0))
-            let availRaw = values.volumeAvailableCapacityForImportantUsage ?? Int64(values.volumeAvailableCapacity ?? 0)
-            let available = min(total, UInt64(max(0, availRaw)))
-            let strict = min(available, strictRaw)
-            let used = total > available ? total - available : 0
-            if total > 0 {
-                diskTotal = total
-                diskAvailable = available
-                diskStrictAvailable = strict
-                diskUsed = used
-            }
+    /// 读取失败的部分保留上一次的值。
+    public mutating func applyDisk(_ snapshot: DiskSnapshot) {
+        if snapshot.total > 0 {
+            diskTotal = snapshot.total
+            diskAvailable = snapshot.available
+            diskStrictAvailable = snapshot.strictAvailable
+            diskUsed = snapshot.used
         }
-
-        let idKeys: [URLResourceKey] = [
-            .volumeNameKey, .volumeIsLocalKey, .volumeIsRootFileSystemKey,
-            .volumeIsInternalKey, .volumeIsBrowsableKey
-        ]
-        let capKeys: Set<URLResourceKey> = [
-            .volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey
-        ]
-        guard let urls = FileManager.default.mountedVolumeURLs(
-            includingResourceValuesForKeys: idKeys,
-            options: [.skipHiddenVolumes]
-        ) else { return }
-        var vols: [VolumeUsage] = []
-        let idKeySet = Set(idKeys)
-        for url in urls {
-            guard let id = try? url.resourceValues(forKeys: idKeySet),
-                  id.volumeIsLocal == true,
-                  id.volumeIsRootFileSystem != true,
-                  id.volumeIsInternal == false,
-                  id.volumeIsBrowsable != false,
-                  let cap = try? url.resourceValues(forKeys: capKeys) else { continue }
-            let total = UInt64(max(0, cap.volumeTotalCapacity ?? 0))
-            guard total > 0 else { continue }
-            let availRaw = cap.volumeAvailableCapacityForImportantUsage ?? Int64(cap.volumeAvailableCapacity ?? 0)
-            let avail = min(total, UInt64(max(0, availRaw)))
-            let used = total > avail ? total - avail : 0
-            let name = (id.volumeName?.isEmpty == false) ? id.volumeName! : url.lastPathComponent
-            vols.append(VolumeUsage(
-                path: url.path,
-                name: name,
-                used: used,
-                available: avail,
-                total: total,
-                usage: min(1, max(0, Double(used) / Double(total)))
-            ))
-        }
-        externalVolumes = vols.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        if let volumes = snapshot.externalVolumes { externalVolumes = volumes }
     }
 
     public mutating func sampleProcesses(includeCPU: Bool, includeMemory: Bool, appNames: [Int32: String]) {

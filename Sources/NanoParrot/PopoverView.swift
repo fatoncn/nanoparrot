@@ -16,7 +16,7 @@ struct PopoverView: View {
                 return raw
             }
         }
-        return "0.1.1"
+        return "0.1.2"
     }()
 
     @ObservedObject var model: Monitor
