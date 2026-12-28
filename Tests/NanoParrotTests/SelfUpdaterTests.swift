@@ -874,6 +874,140 @@ final class SelfUpdaterTests: XCTestCase {
         }
     }
 
+    func testPkgPostinstallSkipsOpenWhenOldProcessStillAliveAndOpensWhenExited() throws {
+        let fm = FileManager.default
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let buildScript = try String(
+            contentsOf: repoRoot.appendingPathComponent("scripts/build-app.sh"),
+            encoding: .utf8
+        )
+        let startMarker = "cat > \"$pkg_work/scripts/postinstall\" <<'POSTINSTALL'\n"
+        let endMarker = "\nPOSTINSTALL"
+        guard let startRange = buildScript.range(of: startMarker),
+              let endRange = buildScript.range(of: endMarker, range: startRange.upperBound..<buildScript.endIndex) else {
+            return XCTFail("Could not locate postinstall heredoc in scripts/build-app.sh")
+        }
+        let rawPostinstall = String(buildScript[startRange.upperBound..<endRange.lowerBound])
+
+        func runPostinstallScenario(
+            label: String,
+            pgrepOutput: String,
+            psCommForApp: (URL) -> String
+        ) throws -> (exitCode: Int32, stdout: String, events: [String]) {
+            let work = try makeTempDir("postinstall-\(label)")
+            let stubs = work.appendingPathComponent("stubs", isDirectory: true)
+            let fakeHome = work.appendingPathComponent("home", isDirectory: true)
+            let fakeApp = work.appendingPathComponent("NanoParrot.app", isDirectory: true)
+            let fakeConsole = work.appendingPathComponent("console")
+            let logFile = work.appendingPathComponent("events.log")
+            try fm.createDirectory(at: stubs, withIntermediateDirectories: true)
+            try fm.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+            try fm.createDirectory(at: fakeApp, withIntermediateDirectories: true)
+            try Data().write(to: fakeConsole)
+
+            func writeStub(_ name: String, body: String) throws -> String {
+                let url = stubs.appendingPathComponent(name)
+                try Data("#!/bin/sh\n\(body)\n".utf8).write(to: url)
+                try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+                return url.path
+            }
+
+            let statStub = try writeStub("stat", body: """
+            if [ "$2" = "%Su" ]; then echo "desktopuser"; exit 0; fi
+            if [ "$2" = "%u" ]; then echo "501"; exit 0; fi
+            exit 1
+            """)
+            let idStub = try writeStub("id", body: "echo 501")
+            let dsclStub = try writeStub("dscl", body: "echo plist")
+            let plutilStub = try writeStub("plutil", body: "echo '\(fakeHome.path)'")
+            let chownStub = try writeStub("chown", body: "printf 'chown:%s\\n' \"$*\" >> '\(logFile.path)'")
+            let pgrepStub = try writeStub("pgrep", body: pgrepOutput.isEmpty ? "exit 1" : "printf '%s\\n' '\(pgrepOutput)'")
+            let psStub = try writeStub("ps", body: "printf '%s\\n' '\(psCommForApp(fakeApp))'")
+            let openStub = try writeStub("open", body: "printf 'open:%s\\n' \"$*\" >> '\(logFile.path)'")
+            let sudoStub = try writeStub("sudo", body: """
+            shift 3
+            exec "$@"
+            """)
+            let launchctlStub = try writeStub("launchctl", body: """
+            printf 'launchctl:%s\\n' "$*" >> '\(logFile.path)'
+            shift 2
+            exec "$@"
+            """)
+
+            var patched = rawPostinstall
+            let replacements: [(String, String)] = [
+                ("/Applications/NanoParrot.app", fakeApp.path),
+                ("/dev/console", fakeConsole.path),
+                ("/usr/bin/stat", statStub),
+                ("/usr/bin/id", idStub),
+                ("/usr/bin/dscl", dsclStub),
+                ("/usr/bin/plutil", plutilStub),
+                ("/usr/sbin/chown", chownStub),
+                ("/usr/bin/pgrep", pgrepStub),
+                ("/bin/ps", psStub),
+                ("/bin/launchctl", launchctlStub),
+                ("/usr/bin/sudo", sudoStub),
+                ("/usr/bin/open", openStub)
+            ]
+            for (from, to) in replacements {
+                patched = patched.replacingOccurrences(of: from, with: to)
+            }
+
+            let scriptURL = work.appendingPathComponent("postinstall")
+            try Data(patched.utf8).write(to: scriptURL)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+
+            let proc = Process()
+            proc.executableURL = scriptURL
+            proc.arguments = ["pkg", "dest", "/"]
+            let outPipe = Pipe()
+            proc.standardOutput = outPipe
+            proc.standardError = outPipe
+            try proc.run()
+            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+
+            let stdout = String(data: outData, encoding: .utf8) ?? ""
+            let events = ((try? String(contentsOf: logFile, encoding: .utf8)) ?? "")
+                .split(separator: "\n").map(String.init)
+            return (proc.terminationStatus, stdout, events)
+        }
+
+        // 1. Old process exited -> chown and background open -g both execute
+        let exitedResult = try runPostinstallScenario(label: "exited", pgrepOutput: "") { _ in "" }
+        XCTAssertEqual(exitedResult.exitCode, 0)
+        XCTAssertTrue(exitedResult.events.contains { $0.hasPrefix("chown:-R 501 ") })
+        XCTAssertTrue(exitedResult.events.contains { $0.hasPrefix("open:-g ") }, "Expected open -g when old process exited")
+
+        // 2. Old process still alive at target APP_EXEC -> chown runs, open -g skipped, exit 0
+        let aliveResult = try runPostinstallScenario(label: "alive", pgrepOutput: "4242") { app in
+            app.appendingPathComponent("Contents/MacOS/NanoParrot").path
+        }
+        XCTAssertEqual(aliveResult.exitCode, 0)
+        XCTAssertTrue(aliveResult.events.contains { $0.hasPrefix("chown:-R 501 ") })
+        XCTAssertFalse(
+            aliveResult.events.contains { $0.hasPrefix("launchctl:") || $0.hasPrefix("open:") },
+            "postinstall must skip background reopen when old instance is still alive"
+        )
+        XCTAssertTrue(
+            aliveResult.stdout.contains("still running, skipping background reopen"),
+            "Expected skip log, got: \(aliveResult.stdout)"
+        )
+
+        // 3. Same-name process running from another path does NOT suppress open -g
+        let otherPathResult = try runPostinstallScenario(label: "other-path", pgrepOutput: "4243") { _ in
+            "/tmp/other-build/NanoParrot.app/Contents/MacOS/NanoParrot"
+        }
+        XCTAssertEqual(otherPathResult.exitCode, 0)
+        XCTAssertTrue(
+            otherPathResult.events.contains { $0.hasPrefix("open:-g ") },
+            "Unrelated NanoParrot process at a different path must not block open -g"
+        )
+    }
+
     // MARK: - 6. Startup Background Cleanup of Leftover .old.* and Stale .new.*
 
     func testStartupCleanupRemovesOldAndStaleNewBundlesPreservesLiveNewAndOtherFiles() throws {

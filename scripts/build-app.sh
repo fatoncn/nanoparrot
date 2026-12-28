@@ -179,6 +179,7 @@ PREINSTALL
 #!/bin/sh
 set -u
 APP="/Applications/NanoParrot.app"
+APP_EXEC="/Applications/NanoParrot.app/Contents/MacOS/NanoParrot"
 log() { echo "NanoParrot postinstall: $*"; }
 [ "${3:-/}" = "/" ] || { log "not the running system, skip"; exit 0; }
 user=$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null) || user=
@@ -191,6 +192,12 @@ home=$(/usr/bin/dscl -plist /Search -read "/Users/$user" NFSHomeDirectory 2>/dev
 case "$home" in /*) ;; *) log "no home"; exit 0 ;; esac
 [ -d "$home" ] && [ "$(/usr/bin/stat -f '%u' "$home" 2>/dev/null)" = "$uid" ] || { log "home missing or not owned by user"; exit 0; }
 /usr/sbin/chown -R "$uid" "$APP" || log "chown failed"
+for p in $(/usr/bin/pgrep -x -u "$uid" NanoParrot 2>/dev/null); do
+  if [ "$(/bin/ps -ww -o comm= -p "$p" 2>/dev/null)" = "$APP_EXEC" ]; then
+    log "previous instance (pid $p) still running, skipping background reopen"
+    exit 0
+  fi
+done
 /bin/launchctl asuser "$uid" /usr/bin/sudo -u "$user" -H /usr/bin/open -g "$APP" || log "open failed"
 exit 0
 POSTINSTALL
