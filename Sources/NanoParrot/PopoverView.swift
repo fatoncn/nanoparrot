@@ -672,7 +672,8 @@ private struct BoxedField: View {
         let shape = RoundedRectangle(cornerRadius: 6)
         ZStack(alignment: .leading) {
             // 提示自绘：macOS 15 及更早会把 NSTextField 占位文字再减淡，对比度不足 4.5。
-            if text.isEmpty {
+            // 聚焦即隐藏：输入法组词未上屏时 text 仍为空，否则提示会与组词文字重叠。
+            if text.isEmpty && !focused {
                 Text(prompt)
                     .foregroundStyle(Palette.secondaryText.color)
                     .lineLimit(1)
