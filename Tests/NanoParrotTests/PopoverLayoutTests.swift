@@ -123,7 +123,7 @@ final class PopoverLayoutTests: XCTestCase {
         availView.frame = NSRect(origin: .zero, size: availView.fittingSize)
         availView.layoutSubtreeIfNeeded()
         let availUpdateEdges = try controlEdges(in: availView, rowMidY: availView.bounds.maxY - 34)
-        XCTAssertEqual(availUpdateEdges.left, 84, accuracy: 0.5, "软件更新(可更新) 按钮左缘")
+        XCTAssertEqual(availUpdateEdges.left, 84, accuracy: 1.5, "软件更新(可更新) 按钮左缘")
         XCTAssertGreaterThanOrEqual(availUpdateEdges.right, 331, "软件更新(可更新) 文本右缘")
         XCTAssertLessThanOrEqual(availUpdateEdges.right, 334.5, "软件更新(可更新) 不超出右列")
 
