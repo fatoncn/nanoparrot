@@ -17,12 +17,14 @@ enum UpdateUIState: Equatable {
 
 @MainActor
 final class LiveMetrics: ObservableObject {
-    private(set) var current = SystemMetrics()
+    private(set) var current: SystemMetrics
     private let diskSampler = DiskSampler()
     private(set) var expandedMetrics: Set<String> = []
     private(set) var isPopoverVisible = false
     private var lastProcessSampleAt = -Double.infinity
     private var cpuWarmupTask: Task<Void, Never>?
+
+    init(current: SystemMetrics = SystemMetrics()) { self.current = current }
 
     var cpu: Double { current.cpu }
     var cpuUser: Double { current.cpuUser }
@@ -141,7 +143,9 @@ final class LiveMetrics: ObservableObject {
         var appNames: [Int32: String] = [:]
         for app in NSWorkspace.shared.runningApplications {
             if app.processIdentifier > 0, let name = app.localizedName, !name.isEmpty {
-                appNames[app.processIdentifier] = name
+                appNames[app.processIdentifier] = SystemMetrics.processDisplayName(
+                    bundleIdentifier: app.bundleIdentifier, localizedName: name
+                )
             }
         }
         current.sampleProcesses(
@@ -164,7 +168,7 @@ final class LiveMetrics: ObservableObject {
 
 @MainActor
 final class Monitor: ObservableObject {
-    let metrics = LiveMetrics()
+    let metrics: LiveMetrics
     @Published var readings: Samples = [:]
     @Published var busy = false
     @Published var historyError = false
@@ -186,6 +190,8 @@ final class Monitor: ObservableObject {
     private var pendingWakeRefresh = false
     private var hasRecordedInitial = false
     private var lastRecordAt = Date.distantPast
+
+    init(metrics: LiveMetrics? = nil) { self.metrics = metrics ?? LiveMetrics() }
 
     func start() {
         do { _ = try ensureHistory() } catch { historyFailure("open", error) }
