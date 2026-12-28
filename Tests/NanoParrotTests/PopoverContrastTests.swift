@@ -98,11 +98,15 @@ final class PopoverContrastTests: XCTestCase {
     // MARK: - 渲染与测量
 
     private func render<Content: View>(_ content: Content, _ appearance: NSAppearance.Name) throws -> Bitmap {
+        try snapshot(host(content, appearance))
+    }
+
+    private func host<Content: View>(_ content: Content, _ appearance: NSAppearance.Name) -> NSView {
         let view = NSHostingView(rootView: content)
         view.appearance = NSAppearance(named: appearance)
         view.frame = NSRect(origin: .zero, size: view.fittingSize)
         view.layoutSubtreeIfNeeded()
-        return try snapshot(view)
+        return view
     }
 
     private func snapshot(_ view: NSView) throws -> Bitmap {
@@ -138,6 +142,29 @@ final class PopoverContrastTests: XCTestCase {
         var seen = Set<[Int]>()
         for row in y { for column in x { seen.insert(bitmap.rgba(column, row)) } }
         return seen.map { contrast(rgb($0), base) }.max() ?? 0
+    }
+
+    /// 单个文字区域的对比度：底色取区域内出现最多的颜色。区域须避开描边与相邻文字。
+    private func textContrast(_ bitmap: Bitmap, x: Range<Int>, y: Range<Int>) throws -> Double {
+        var counts: [[Int]: Int] = [:]
+        for row in y { for column in x { counts[bitmap.rgba(column, row), default: 0] += 1 } }
+        let base = rgb(try XCTUnwrap(counts.max { $0.value < $1.value }).key)
+        return try XCTUnwrap(counts.keys.map { contrast(rgb($0), base) }.max())
+    }
+
+    /// 分段内最右一簇文字（状态数字）的列范围；名称与数字之间的空隙远宽于字符间隙。
+    private func trailingTextColumns(_ bitmap: Bitmap, x: Range<Int>, y: Range<Int>) throws -> Range<Int> {
+        let fill = bitmap.rgba(x.lowerBound, y.lowerBound)
+        let inked = x.filter { column in
+            y.contains { row in zip(bitmap.rgba(column, row), fill).contains { abs($0 - $1) > 24 } }
+        }
+        let last = try XCTUnwrap(inked.last)
+        var first = last
+        for column in inked.reversed() {
+            if first - column > 8 { break }
+            first = column
+        }
+        return first..<(last + 1)
     }
 
     // MARK: - 用例
@@ -285,6 +312,93 @@ final class PopoverContrastTests: XCTestCase {
                 )
                 XCTAssertGreaterThanOrEqual(ratio, 4.5, "\(scheme.name) \(band)")
             }
+        }
+    }
+
+    /// 状态数字逐个单测，避免同一分段内更醒目的名称掩盖它。
+    func testRenderedLayerStatusContrast() throws {
+        // 三个分段等宽：内容区 28…688px，间距 12px。
+        let tabs = [28..<240, 252..<464, 476..<688]
+        func latency(_ value: Double) -> Reading { .active("223.5.5.5", Measurement(avg: value, jitter: 2, loss: 0)) }
+        let disconnected = Reading.active("223.5.5.5", Measurement())
+        let cases: [(name: String, direct: Reading, proxy: Reading, tones: [Tone])] = [
+            ("正常", latency(14), latency(182), [Palette.secondaryText, Palette.selectedText, Palette.secondaryText]),
+            ("选中告警", latency(350), disconnected, [Palette.secondaryText, Palette.orangeText, Palette.redText]),
+            ("选中断开", disconnected, latency(950), [Palette.secondaryText, Palette.redText, Palette.orangeText])
+        ]
+        for scheme in Self.schemes {
+            for item in cases {
+                let model = sampleModel()
+                model.readings[.direct] = item.direct
+                model.readings[.proxy] = item.proxy
+                let bitmap = try render(PopoverView(model: model), scheme.appearance)
+                let fill = over(value(Palette.selectedFill, scheme.isDark), [0, 0, 0])
+                // 「宽带」左内边距内没有文字，首段连续的选中底色即分段行。
+                let rows = (0..<bitmap.height).drop { row in
+                    !zip(rgb(bitmap.rgba(260, row)), fill).allSatisfy { abs($0 - $1) < 0.05 }
+                }
+                let top = try XCTUnwrap(rows.first)
+                let y = (top + 8)..<(top + 40)
+                for (index, tab) in tabs.enumerated() {
+                    let label = "\(scheme.name) \(item.name) 分段\(index)"
+                    let x = try trailingTextColumns(bitmap, x: (tab.lowerBound + 14)..<(tab.upperBound - 14), y: y)
+                    XCTAssertTrue((14...80).contains(x.count), "\(label) 数字区宽 \(x.count)px")
+                    XCTAssertGreaterThanOrEqual(try textContrast(bitmap, x: x, y: y), 4.5, label)
+                    let wanted = over(value(item.tones[index], scheme.isDark), [0, 0, 0])
+                    let usesTone = y.contains { row in
+                        x.contains { column in
+                            zip(rgb(bitmap.rgba(column, row)), wanted).allSatisfy { abs($0 - $1) < 0.2 }
+                        }
+                    }
+                    XCTAssertTrue(usesTone, "\(label) 未使用指定前景色")
+                }
+            }
+        }
+    }
+
+    /// 只覆盖自绘标签、分段与输入框；`.borderedProminent`、复选框和禁用态等系统原生控件外观由系统决定，不在此断言。
+    func testRenderedSettingsContrast() throws {
+        func useManualProxy(host: String) {
+            var arguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+            arguments.merge([
+                "proxyMode": ProxyChoice.manual.rawValue, "proxyHost": host, "proxyPort": "8080"
+            ]) { $1 }
+            UserDefaults.standard.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
+        }
+        for scheme in Self.schemes {
+            useManualProxy(host: "")
+            let view = host(PopoverView(model: sampleModel(), expanded: true), scheme.appearance)
+            let bitmap = try snapshot(view)
+            var directMidY: CGFloat?
+            func visit(_ node: NSView) {
+                if let field = node as? NSTextField, field.stringValue == "223.5.5.5", field.isEditable {
+                    directMidY = field.convert(field.bounds, to: view).midY
+                }
+                node.subviews.forEach(visit)
+            }
+            visit(view)
+            let direct = try XCTUnwrap(directMidY)
+            // 行距 30pt；左列 24…78pt，右列 84…334pt，三等分分段宽 79.3pt、间距 6pt。
+            let regions: [(name: String, left: CGFloat, right: CGFloat, row: CGFloat)] = [
+                ("菜单栏标签", 24, 78, -30), ("直连目标标签", 24, 78, 0),
+                ("选中分段", 90, 157, -30), ("未选分段", 176, 242, -30),
+                ("输入框文字", 90, 250, 0), ("输入框提示", 90, 240, 60)
+            ]
+            for region in regions {
+                let mid = Int((direct + region.row) * 2)
+                let ratio = try textContrast(
+                    bitmap, x: Int(region.left * 2)..<Int(region.right * 2), y: (mid - 14)..<(mid + 14)
+                )
+                XCTAssertGreaterThanOrEqual(ratio, 4.5, "\(scheme.name) \(region.name)")
+            }
+
+            // 代理设置有效时，更新行位于设置卡最底行（距底 34pt）。
+            useManualProxy(host: "proxy.example.org")
+            let valid = try render(PopoverView(model: sampleModel(), expanded: true), scheme.appearance)
+            let mid = valid.height - 68
+            XCTAssertGreaterThanOrEqual(
+                try textContrast(valid, x: 168..<310, y: (mid - 14)..<(mid + 14)), 4.5, "\(scheme.name) 当前版本"
+            )
         }
     }
 

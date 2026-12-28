@@ -27,7 +27,6 @@ struct PopoverView: View {
     @ObservedObject var model: Monitor
     @State private var expanded: Bool
 
-
     init(model: Monitor, expanded: Bool = false) {
         self.model = model
         _expanded = State(initialValue: expanded)
