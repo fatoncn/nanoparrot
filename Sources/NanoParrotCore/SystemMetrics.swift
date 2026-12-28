@@ -19,32 +19,32 @@ public struct VolumeUsage: Identifiable, Sendable, Equatable {
 }
 
 public struct SystemMetrics {
-    public private(set) var cpu = 0.0
-    public private(set) var cpuUser = 0.0
-    public private(set) var cpuSystem = 0.0
-    public private(set) var cpuIdle = 100.0
-    public private(set) var loadAverage: (Double, Double, Double) = (0, 0, 0)
-    public private(set) var topCPUProcesses: [ProcessUsage] = []
-    public private(set) var cpuProcessesReady = false
-    public private(set) var download = 0.0
-    public private(set) var upload = 0.0
-    public private(set) var memoryUsed: UInt64 = 0
-    public private(set) var memoryTotal: UInt64 = ProcessInfo.processInfo.physicalMemory
-    public private(set) var memoryApp: UInt64 = 0
-    public private(set) var memoryWired: UInt64 = 0
-    public private(set) var memoryCompressed: UInt64 = 0
-    public private(set) var memoryCache: UInt64 = 0
-    public private(set) var swapUsed: UInt64 = 0
+    public internal(set) var cpu = 0.0
+    public internal(set) var cpuUser = 0.0
+    public internal(set) var cpuSystem = 0.0
+    public internal(set) var cpuIdle = 100.0
+    public internal(set) var loadAverage: (Double, Double, Double) = (0, 0, 0)
+    public internal(set) var topCPUProcesses: [ProcessUsage] = []
+    public internal(set) var cpuProcessesReady = false
+    public internal(set) var download = 0.0
+    public internal(set) var upload = 0.0
+    public internal(set) var memoryUsed: UInt64 = 0
+    public internal(set) var memoryTotal: UInt64 = ProcessInfo.processInfo.physicalMemory
+    public internal(set) var memoryApp: UInt64 = 0
+    public internal(set) var memoryWired: UInt64 = 0
+    public internal(set) var memoryCompressed: UInt64 = 0
+    public internal(set) var memoryCache: UInt64 = 0
+    public internal(set) var swapUsed: UInt64 = 0
     public private(set) var swapTotal: UInt64 = 0
     public private(set) var memoryPressure = 1
-    public private(set) var memoryPressurePercent: Int = 0
-    public private(set) var topMemoryProcesses: [ProcessUsage] = []
+    public internal(set) var memoryPressurePercent: Int = 0
+    public internal(set) var topMemoryProcesses: [ProcessUsage] = []
     public private(set) var diskUsed: UInt64 = 0
     public private(set) var diskAvailable: UInt64 = 0
     public private(set) var diskStrictAvailable: UInt64 = 0
     public private(set) var diskTotal: UInt64 = 0
     public private(set) var externalVolumes: [VolumeUsage] = []
-    public private(set) var systemAlert: SystemAlert?
+    public internal(set) var systemAlert: SystemAlert?
     private let wallClock: () -> Date
     private let pressureReader: () -> Int
     private var lastWallDate: Date?
@@ -403,6 +403,15 @@ public struct SystemMetrics {
                 ProcessUsage(pid: pid, name: Self.processName(pid: pid, appNames: appNames), value: Self.formatBytesCompact(bytes))
             }
         }
+    }
+
+    /// 系统把虚拟机服务的显示名本地化成「宿主名 + 的」，补全为「宿主名 虚拟机」；其他应用原样返回。
+    public static func processDisplayName(bundleIdentifier: String?, localizedName: String) -> String {
+        guard bundleIdentifier == "com.apple.Virtualization.VirtualMachine", localizedName.hasSuffix("的") else {
+            return localizedName
+        }
+        let prefix = localizedName.dropLast().trimmingCharacters(in: .whitespacesAndNewlines)
+        return prefix.isEmpty ? "虚拟机" : "\(prefix) 虚拟机"
     }
 
     private static func processName(pid: Int32, appNames: [Int32: String]) -> String {

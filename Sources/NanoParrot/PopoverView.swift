@@ -27,8 +27,11 @@ struct PopoverView: View {
     @ObservedObject var model: Monitor
     @State private var expanded: Bool
 
-    init(model: Monitor, expanded: Bool = false) {
+    private let version: String
+
+    init(model: Monitor, expanded: Bool = false, version: String = PopoverView.appVersion) {
         self.model = model
+        self.version = version
         _expanded = State(initialValue: expanded)
     }
 
@@ -45,11 +48,11 @@ struct PopoverView: View {
                 Button("退出 NanoParrot") { NSApp.terminate(nil) }
             }
             .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(Palette.secondaryText.color)
             .overlay {
-                Text("v\(Self.appVersion)")
+                Text("v\(version)")
                     .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(Palette.secondaryText.color)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(maxWidth: 130)
@@ -62,6 +65,7 @@ struct PopoverView: View {
         .padding(14)
         .frame(width: 358)
         .fixedSize(horizontal: false, vertical: true)
+        .background { PopoverBackdrop() }
     }
 }
 
@@ -111,7 +115,7 @@ private struct SystemCard: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 9)
-        .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 12))
+        .cardSurface()
         .onAppear { metrics.setExpandedMetrics(expandedSet) }
         .onChange(of: expandedRaw) { metrics.setExpandedMetrics(expandedSet) }
     }
@@ -123,13 +127,12 @@ private struct SystemCard: View {
             HStack(spacing: 6) {
                 Image(systemName: isOpen ? "chevron.down" : "chevron.right")
                     .font(.system(size: 8, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Palette.secondaryText.color)
                     .frame(width: 9)
                 Text(title).fontWeight(.medium).frame(width: 28, alignment: .leading)
                 progressBar(ratio: ratio, tint: tint, height: 6)
                 Text(value)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
                     .frame(width: 108, alignment: .trailing)
                     .lineLimit(1)
             }
@@ -141,7 +144,7 @@ private struct SystemCard: View {
     private func progressBar(ratio: Double, tint: Color, height: CGFloat) -> some View {
         GeometryReader { geo in
             ZStack(alignment: .leading) {
-                Capsule().fill(.quaternary)
+                Capsule().fill(Palette.track.color)
                 Capsule().fill(tint).frame(width: max(0, min(1, ratio)) * geo.size.width)
             }
         }
@@ -156,14 +159,14 @@ private struct SystemCard: View {
                 Spacer(minLength: 4)
                 Text(String(format: "负载 %.1f/%.1f/%.1f", load.0, load.1, load.2))
             }
-            .foregroundStyle(.secondary)
+            .foregroundStyle(Palette.secondaryText.color)
             .lineLimit(1)
             .minimumScaleFactor(0.85)
 
             if !metrics.cpuProcessesReady {
-                Text("进程采样中…").foregroundStyle(.tertiary)
+                Text("进程采样中…").foregroundStyle(Palette.secondaryText.color)
             } else if metrics.topCPUProcesses.isEmpty {
-                Text("无高占用进程").foregroundStyle(.tertiary)
+                Text("无高占用进程").foregroundStyle(Palette.secondaryText.color)
             } else {
                 processRows(metrics.topCPUProcesses)
             }
@@ -174,18 +177,18 @@ private struct SystemCard: View {
     }
 
     private var memoryDetail: some View {
-        let pressureColor: Color = metrics.memoryPressure >= 4 ? .red :
-            (metrics.memoryPressure >= 2 ? .orange : .secondary)
+        let pressureTone = metrics.memoryPressure >= 4 ? Palette.redText :
+            (metrics.memoryPressure >= 2 ? Palette.orangeText : Palette.secondaryText)
         return VStack(alignment: .leading, spacing: 4) {
             Text("应用 \(SystemMetrics.formatBytesCompact(metrics.memoryApp)) · 联动 \(SystemMetrics.formatBytesCompact(metrics.memoryWired)) · 压缩 \(SystemMetrics.formatBytesCompact(metrics.memoryCompressed))")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Palette.secondaryText.color)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
             HStack(spacing: 4) {
                 Text("缓存 \(SystemMetrics.formatBytesCompact(metrics.memoryCache)) · 交换 \(SystemMetrics.formatBytesCompact(metrics.swapUsed))")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Palette.secondaryText.color)
                 Spacer(minLength: 4)
-                Text(metrics.memoryPressureSummary).foregroundStyle(pressureColor)
+                Text(metrics.memoryPressureSummary).foregroundStyle(pressureTone.color)
             }
             .lineLimit(1)
             .minimumScaleFactor(0.85)
@@ -201,12 +204,12 @@ private struct SystemCard: View {
     private var diskDetail: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text("空闲 \(SystemMetrics.formatDiskCompact(metrics.diskStrictAvailable)) · 可清除 \(SystemMetrics.formatDiskCompact(metrics.diskPurgeable)) · 可用 \(SystemMetrics.formatDiskCompact(metrics.diskAvailable))")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Palette.secondaryText.color)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
             ForEach(metrics.externalVolumes) { vol in
                 HStack(spacing: 6) {
-                    Image(systemName: "externaldrive").foregroundStyle(.secondary)
+                    Image(systemName: "externaldrive").foregroundStyle(Palette.secondaryText.color)
                     Text(vol.name)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -217,7 +220,6 @@ private struct SystemCard: View {
                         height: 5
                     )
                     Text(SystemMetrics.formatDisk(used: vol.used, total: vol.total))
-                        .foregroundStyle(.secondary)
                         .frame(width: 98, alignment: .trailing)
                         .lineLimit(1)
                 }
@@ -234,7 +236,7 @@ private struct SystemCard: View {
             HStack(spacing: 6) {
                 Text(proc.name).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 4)
-                Text(proc.value).foregroundStyle(.secondary)
+                Text(proc.value)
             }
         }
     }
@@ -273,13 +275,10 @@ private struct NetworkSection: View {
                         Text(win.name)
                             .font(.caption)
                             .fontWeight(selected ? .semibold : .regular)
-                            .foregroundStyle(selected ? .primary : .secondary)
+                            .foregroundStyle((selected ? Palette.selectedText : Palette.secondaryText).color)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 4)
-                            .background(
-                                selected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.1),
-                                in: RoundedRectangle(cornerRadius: 7)
-                            )
+                            .segmentSurface(selected: selected, cornerRadius: 7)
                     }
                     .buttonStyle(.plain)
                 }
@@ -292,28 +291,27 @@ private struct NetworkSection: View {
     private func layerTab(_ item: Layer) -> some View {
         let selected = model.layer == item
         let (statusText, issueSeverity) = tabStatus(for: item)
-        let issueColor: Color? = switch issueSeverity {
-        case .critical: .red
-        case .warning: .orange
+        let issue: Tone? = switch issueSeverity {
+        case .critical: Palette.redText
+        case .warning: Palette.orangeText
         case .healthy: nil
         }
         return Button { model.layer = item } label: {
             HStack(spacing: 4) {
-                if let issueColor { Circle().fill(issueColor).frame(width: 6, height: 6) }
-                Text(item.label).fontWeight(selected ? .semibold : .medium)
+                if let issue { Circle().fill(issue.color).frame(width: 6, height: 6) }
+                Text(item.label)
+                    .fontWeight(selected ? .semibold : .medium)
+                    .foregroundStyle(selected ? Palette.selectedText.color : .primary)
                 Text(statusText)
                     .font(.caption)
-                    .foregroundStyle(issueColor ?? (selected ? .primary : .secondary))
+                    .foregroundStyle((issue ?? (selected ? Palette.selectedText : Palette.secondaryText)).color)
             }
             .lineLimit(1)
             .minimumScaleFactor(0.8)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 5)
             .padding(.horizontal, 6)
-            .background(
-                selected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.1),
-                in: RoundedRectangle(cornerRadius: 8)
-            )
+            .segmentSurface(selected: selected, cornerRadius: 8)
         }
         .buttonStyle(.plain)
     }
@@ -335,36 +333,45 @@ private struct NetworkSection: View {
         let reading = model.readings[model.layer]
         return HStack(spacing: 6) {
             Text(reading?.target ?? "探测中")
-                .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .help(reading?.target ?? "")
             Spacer(minLength: 0)
             if let m = reading?.measurement {
-                Text("±\(ms(m.jitterMs))").foregroundStyle(.secondary).help("抖动（标准差）")
+                Text("±\(ms(m.jitterMs))").foregroundStyle(Palette.secondaryText.color).help("抖动（标准差）")
                 Text(String(format: "近1分丢包 %.0f%%", m.loss))
-                    .foregroundStyle(m.loss >= 20 ? Color.red : (m.loss > 0 ? Color.orange : .secondary))
+                    .foregroundStyle((m.loss >= 20 ? Palette.redText : (m.loss > 0 ? Palette.orangeText : Palette.secondaryText)).color)
             }
         }
         .font(.caption)
     }
 }
 
-private struct VerdictBadge: View {
+struct VerdictBadge: View {
     let readings: Samples
     @ObservedObject var metrics: LiveMetrics
 
     var body: some View {
         let verdict = NetworkVerdict(readings, system: metrics.systemAlert)
         let pending = readings.isEmpty && metrics.systemAlert == nil
-        let color: Color = pending ? .secondary :
-            (verdict.severity == .healthy ? .green : (verdict.severity == .critical ? .red : .orange))
+        let style: BadgeStyle = if pending { .pending } else {
+            switch verdict.severity {
+            case .healthy: .healthy
+            case .warning: .warning
+            case .critical: .critical
+            }
+        }
         let label = pending ? "探测中" : (verdict.detail.isEmpty ? "网络正常" : verdict.detail)
         Text(label)
             .fontWeight(.semibold)
             .padding(.vertical, 5)
             .padding(.horizontal, 8)
-            .background(color.opacity(0.18), in: Capsule())
+            .foregroundStyle(style.text.color)
+            .background {
+                // 两层实心胶囊叠出 1pt 边框：给 Capsule 描边会在两端画出多余的竖线。
+                Capsule().fill(style.border.color)
+                Capsule().inset(by: 1).fill(style.fill.color)
+            }
     }
 }
 
@@ -373,19 +380,19 @@ private struct ThroughputLabel: View {
 
     var body: some View {
         Text("↓\(DisplayMode.speed(metrics.download)) ↑\(DisplayMode.speed(metrics.upload))")
-            .foregroundStyle(.secondary)
+            .foregroundStyle(Palette.secondaryText.color)
             .help("下载与上传速率（字节/秒）")
     }
 }
 
-private struct TrendsChart: View {
+struct TrendsChart: View {
     @ObservedObject var model: Monitor
 
     var body: some View {
         if model.historyError {
             Text("本地历史读写失败").frame(height: 110)
         } else if model.buckets.isEmpty {
-            Text("此时段暂无采样").foregroundStyle(.secondary).frame(height: 110)
+            Text("此时段暂无采样").foregroundStyle(Palette.secondaryText.color).frame(height: 110)
         } else {
             plot
             summary
@@ -423,23 +430,25 @@ private struct TrendsChart: View {
         .chartYScale(domain: 0...scale)
         .chartXAxis {
             AxisMarks(values: xTicks) { _ in
-                AxisGridLine()
-                AxisTick()
+                AxisGridLine().foregroundStyle(Palette.gridLine.color)
+                AxisTick().foregroundStyle(Palette.axisTick.color)
                 if model.window == .week {
                     AxisValueLabel(format: .dateTime.month(.defaultDigits).day(), anchor: .top)
+                        .foregroundStyle(Palette.secondaryText.color)
                 } else {
                     AxisValueLabel(format: .dateTime.hour().minute(), anchor: .top)
+                        .foregroundStyle(Palette.secondaryText.color)
                 }
             }
         }
         .chartYAxis {
             AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) {
-                AxisGridLine()
-                AxisValueLabel(anchor: .trailing).foregroundStyle(.blue)
+                AxisGridLine().foregroundStyle(Palette.gridLine.color)
+                AxisValueLabel(anchor: .trailing).foregroundStyle(Palette.blueText.color)
             }
             AxisMarks(position: .trailing, values: [0.0, scale]) { value in
                 let top = (value.as(Double.self) ?? 0) > 0
-                AxisValueLabel(top ? "100%" : "0%", anchor: .leading).foregroundStyle(.red)
+                AxisValueLabel(top ? "100%" : "0%", anchor: .leading).foregroundStyle(Palette.redText.color)
             }
         }
         .frame(height: 96)
@@ -452,11 +461,11 @@ private struct TrendsChart: View {
         let loss = data.reduce(0.0) { $0 + $1.loss * Double($1.samples) }
         let count = data.reduce(0) { $0 + $1.samples }
         return HStack {
-            Text("区间均值 " + ms(responses > 0 ? total / Double(responses) : nil)).foregroundStyle(.blue)
+            Text("区间均值 " + ms(responses > 0 ? total / Double(responses) : nil)).foregroundStyle(Palette.blueText.color)
             Spacer()
             Text("最高 " + ms(data.compactMap(\.maximum).max()))
             Spacer()
-            Text(String(format: "区间丢包 %.1f%%", loss / Double(max(1, count)))).foregroundStyle(.red)
+            Text(String(format: "区间丢包 %.1f%%", loss / Double(max(1, count)))).foregroundStyle(Palette.redText.color)
         }.font(.caption)
     }
 }
@@ -516,13 +525,13 @@ private struct SettingsStrip: View {
             row("软件更新") {
                 updateControl
             }
-            if !valid { Text("请检查主机和端口").foregroundStyle(.orange) }
-            if !message.isEmpty { Text(message).foregroundStyle(.secondary) }
+            if !valid { Text("请检查主机和端口").foregroundStyle(Palette.orangeText.color) }
+            if !message.isEmpty { Text(message).foregroundStyle(Palette.secondaryText.color) }
         }
         .controlSize(.small)
         .padding(.horizontal, 10)
         .padding(.vertical, 9)
-        .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 12))
+        .cardSurface()
     }
 
     @ViewBuilder
@@ -531,7 +540,7 @@ private struct SettingsStrip: View {
         case .idle:
             HStack(spacing: 6) {
                 Text("当前 v\(PopoverView.appVersion)")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Palette.secondaryText.color)
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 Button("检查更新") { model.onCheckForUpdates?() }
@@ -541,7 +550,7 @@ private struct SettingsStrip: View {
             HStack(spacing: 6) {
                 ProgressView().controlSize(.mini)
                 Text("正在检查…")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Palette.secondaryText.color)
                     .lineLimit(1)
                 Spacer(minLength: 0)
             }
@@ -549,7 +558,7 @@ private struct SettingsStrip: View {
         case .upToDate:
             HStack(spacing: 6) {
                 Text("已是最新版本")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Palette.secondaryText.color)
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 Button("检查更新") { model.onCheckForUpdates?() }
@@ -563,7 +572,7 @@ private struct SettingsStrip: View {
                     Spacer(minLength: 4)
                     Button("下载页") { model.onOpenUpdateURL?(update.url) }
                         .buttonStyle(.plain)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Palette.secondaryText.color)
                 } else {
                     Text("发现 v\(update.version.description)")
                         .lineLimit(1)
@@ -576,7 +585,7 @@ private struct SettingsStrip: View {
             HStack(spacing: 6) {
                 ProgressView().controlSize(.mini)
                 Text(status)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Palette.secondaryText.color)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer(minLength: 0)
@@ -585,7 +594,7 @@ private struct SettingsStrip: View {
         case .failed(let text, let fallbackURL):
             HStack(spacing: 6) {
                 Text(text)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(Palette.orangeText.color)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .help(text)
@@ -603,7 +612,7 @@ private struct SettingsStrip: View {
     private func row<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
         HStack(spacing: 6) {
             Text(label)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Palette.secondaryText.color)
                 .lineLimit(1)
                 .frame(width: 54, alignment: .leading)
             content()
@@ -639,15 +648,12 @@ private struct SegmentedChoice<Option: Hashable>: View {
                 Button { selection = option } label: {
                     Text(title(option))
                         .fontWeight(selected ? .semibold : .regular)
-                        .foregroundStyle(selected ? Color.white : Color.primary)
+                        .foregroundStyle(selected ? Palette.selectedText.color : .primary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
                         .frame(maxWidth: .infinity)
                         .frame(height: settingsControlHeight)
-                        .background(
-                            selected ? Color.accentColor : Color.secondary.opacity(0.16),
-                            in: RoundedRectangle(cornerRadius: 6)
-                        )
+                        .segmentSurface(selected: selected, cornerRadius: 6)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -667,7 +673,7 @@ private struct BoxedField: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 6)
-        TextField(prompt, text: $text)
+        TextField(prompt, text: $text, prompt: Text(prompt).foregroundStyle(Palette.secondaryText.color))
             .textFieldStyle(.plain)
             .focused($focused)
             .padding(.horizontal, 7)
@@ -675,12 +681,12 @@ private struct BoxedField: View {
             .frame(height: settingsControlHeight)
             .background {
                 // 手势只挂在背景上：点内边距可聚焦，文本区的光标定位与选词仍归 NSTextField。
-                shape.fill(Color(nsColor: .textBackgroundColor).opacity(0.6))
+                shape.fill(Palette.field.color)
                     .contentShape(Rectangle())
                     .onTapGesture { focused = true }
             }
             .overlay {
-                shape.strokeBorder(focused ? Color.accentColor : Color.secondary.opacity(0.35), lineWidth: 1)
+                shape.strokeBorder(focused ? Color.accentColor : Palette.fieldBorder.color, lineWidth: 1)
                     .allowsHitTesting(false)
             }
     }

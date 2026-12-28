@@ -4,6 +4,17 @@
 
 日志格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
 
+## [0.2.1] - 2026-12-28
+
+### 修复
+
+- **弹窗在浅色窗口上看不清**：macOS 26 的弹窗材质会透出窗后内容，深色弹窗压在白色网页上时文字与背景几乎同色。弹窗内容区现在铺一层跟随深浅色的不透明底板，窗后内容不再影响读数；macOS 14 / 15 / 26 使用同一套实现。
+- **虚拟机进程名不完整**：进程列表里由系统返回的「某某的」补全为「某某 虚拟机」，仅作用于 Apple 虚拟机服务，其他应用名称保持原样。
+
+### 优化
+
+- **文字与状态色对比度**：状态胶囊、选中分段、图表坐标轴与次要文字改用深浅色成对的配色，小字与底色对比度不低于 `4.5:1`；卡片、进度条底槽、输入框与图表网格同步调整，边界更清楚。
+
 ## [0.2.0] - 2026-12-28
 
 ### 新增
@@ -62,6 +73,7 @@
 - **故障层自动定位与顺滑交互**：当当前最高优先级告警归因于某网络层时，点开弹窗自动切换至该故障层；点击弹窗外部区域或切换前台应用自动收起弹窗；内联无下拉框设置条支持修改直连目标、代理模式与 `SMAppService` 登录时自启，底栏展示当前版本号。
 - **通用二进制发行包与自动发版流程**：新增正式圆角应用图标 `AppIcon.icns`、`VERSION` 单一版本真源、`./scripts/build-app.sh --universal`（同时包含 `arm64` 与 `x86_64` 的 macOS Universal `.zip` 与 `.sha256` 校验文件）以及基于 Git Tag 的 GitHub Release 自动打包发布工作流。
 
+[0.2.1]: https://github.com/fatoncn/nanoparrot/releases/tag/v0.2.1
 [0.2.0]: https://github.com/fatoncn/nanoparrot/releases/tag/v0.2.0
 [0.1.2]: https://github.com/fatoncn/nanoparrot/releases/tag/v0.1.2
 [0.1.1]: https://github.com/fatoncn/nanoparrot/releases/tag/v0.1.1
