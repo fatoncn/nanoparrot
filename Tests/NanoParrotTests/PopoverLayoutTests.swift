@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import XCTest
 @testable import NanoParrot
+@testable import NanoParrotCore
 
 /// 全程离屏：不创建窗口、不启动探测与历史库，偏好只放进进程内的易失参数域。
 @MainActor
@@ -105,5 +106,40 @@ final class PopoverLayoutTests: XCTestCase {
         visit(view)
         // 最靠左的原生按钮是「登录时启动」复选框，即左列基准。
         XCTAssertEqual(try XCTUnwrap(buttonEdges.min()), 24, accuracy: 0.5)
+    }
+
+    func testPopoverLayoutAcrossUpdateStates() throws {
+        let releaseURL = try XCTUnwrap(URL(string: "https://github.com/fatoncn/nanoparrot/releases/tag/v0.3.0"))
+        let zipURL = try XCTUnwrap(URL(string: "https://github.com/fatoncn/nanoparrot/releases/download/v0.3.0/NanoParrot-v0.3.0-macos-universal.zip"))
+        let sigURL = try XCTUnwrap(URL(string: "https://github.com/fatoncn/nanoparrot/releases/download/v0.3.0/NanoParrot-v0.3.0-macos-universal.zip.sig"))
+        let signedUpdate = AvailableUpdate(version: SemVer(major: 0, minor: 3, patch: 0), url: releaseURL, archiveURL: zipURL, signatureURL: sigURL)
+        let states: [UpdateUIState] = [
+            .idle,
+            .checking,
+            .upToDate,
+            .available(signedUpdate, canSelfUpdate: true),
+            .available(signedUpdate, canSelfUpdate: false),
+            .updating("正在下载并验签…"),
+            .failed("无权写入当前应用所在目录", fallbackURL: releaseURL),
+            .failed("检查更新失败，请稍后重试", fallbackURL: nil)
+        ]
+
+        var arguments = savedArguments
+        arguments.merge([
+            "display": "iconOnlyAlertOnIssue", "expandedMetrics": "", "directHost": "223.5.5.5",
+            "proxyMode": ProxyChoice.manual.rawValue, "proxyHost": "proxy.example.org", "proxyPort": "8080"
+        ]) { $1 }
+        UserDefaults.standard.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
+
+        for state in states {
+            let model = Monitor()
+            model.updateState = state
+            let view = NSHostingView(rootView: PopoverView(model: model, expanded: true))
+            view.appearance = NSAppearance(named: .darkAqua)
+            view.frame = NSRect(origin: .zero, size: view.fittingSize)
+            view.layoutSubtreeIfNeeded()
+            XCTAssertEqual(view.fittingSize.width, 358, accuracy: 0.5, "width for \(state)")
+            XCTAssertLessThan(view.fittingSize.height, 600, "height for \(state)")
+        }
     }
 }

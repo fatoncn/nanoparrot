@@ -44,19 +44,23 @@ jobs:
       - name: Run unit tests
         run: swift test
 
-      - name: Build universal release archive
+      - name: Build universal release archive and installer
         run: ./scripts/build-app.sh --universal
 
-      - name: Verify universal binary, minos 14.0, and archive checksums
+      - name: Verify universal binary, hardened runtime, installer package, and signing script
         run: |
           set -euo pipefail
           ZIP="NanoParrot-${TAG}-macos-universal.zip"
+          PKG="NanoParrot-${TAG}-macos-universal.pkg"
           test -f "dist/${ZIP}"
           test -f "dist/${ZIP}.sha256"
+          test -f "dist/${PKG}"
           test -f "dist/NanoParrot.app/Contents/Resources/AppIcon.icns"
+
           ARCHS="$(lipo -archs dist/NanoParrot.app/Contents/MacOS/NanoParrot)"
           echo "Binary architectures: ${ARCHS}"
           [[ "$ARCHS" == *arm64* && "$ARCHS" == *x86_64* ]]
+
           VTOOL_OUT="$(vtool -show-build dist/NanoParrot.app/Contents/MacOS/NanoParrot)"
           echo "$VTOOL_OUT"
           printf '%s\n' "$VTOOL_OUT" | awk '
@@ -70,7 +74,44 @@ jobs:
               }
             }
           '
+
+          codesign --verify --deep --strict --all-architectures dist/NanoParrot.app
+          for arch in arm64 x86_64; do
+            CS_INFO="$(codesign -dv --arch="$arch" dist/NanoParrot.app 2>&1)"
+            echo "$CS_INFO"
+            printf '%s\n' "$CS_INFO" | grep -Eq 'flags=.*runtime'
+            CS_ENT="$(codesign -d --entitlements :- --arch="$arch" dist/NanoParrot.app 2>&1 || true)"
+            if printf '%s\n' "$CS_ENT" | grep -q 'get-task-allow'; then
+              echo "Unexpected get-task-allow on slice ${arch}" >&2
+              exit 1
+            fi
+          done
+
           (cd dist && shasum -a 256 -c "${ZIP}.sha256")
+
+          if pkgutil --payload-files "dist/${PKG}" | grep -q '/\._'; then
+            echo "Found unexpected AppleDouble entries in dist/${PKG}" >&2
+            pkgutil --payload-files "dist/${PKG}" | grep '/\._' >&2
+            exit 1
+          fi
+
+          VERIFY_TMP="$(mktemp -d)"
+          trap 'rm -rf "$VERIFY_TMP"' EXIT
+          pkgutil --expand-full "dist/${PKG}" "$VERIFY_TMP/expanded-pkg"
+          codesign --verify --deep --strict --all-architectures "$VERIFY_TMP/expanded-pkg/component.pkg/Payload/NanoParrot.app"
+
+          cp "dist/${ZIP}" "$VERIFY_TMP/sample.zip"
+          KEY_PAIR="$(swift -e 'import CryptoKit; import Foundation; let k = Curve25519.Signing.PrivateKey(); print(k.rawRepresentation.base64EncodedString()); print(k.publicKey.rawRepresentation.base64EncodedString())')"
+          TEST_PRIV="$(printf '%s\n' "$KEY_PAIR" | sed -n '1p')"
+          TEST_PUB="$(printf '%s\n' "$KEY_PAIR" | sed -n '2p')"
+          printf '%s' "$TEST_PRIV" | swift scripts/sign-release.swift sign "$VERIFY_TMP/sample.zip" "$TEST_PUB"
+          swift scripts/sign-release.swift verify "$VERIFY_TMP/sample.zip" "$VERIFY_TMP/sample.zip.sig" "$TEST_PUB"
+          cp "$VERIFY_TMP/sample.zip" "$VERIFY_TMP/tampered.zip"
+          printf 'x' >> "$VERIFY_TMP/tampered.zip"
+          if swift scripts/sign-release.swift verify "$VERIFY_TMP/tampered.zip" "$VERIFY_TMP/sample.zip.sig" "$TEST_PUB" 2>/dev/null; then
+            echo "Expected verification to fail on tampered archive" >&2
+            exit 1
+          fi
 
       - name: Extract release notes from CHANGELOG
         run: |
@@ -93,16 +134,34 @@ jobs:
         if: github.event_name == 'push' && github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY }}
         run: |
           set -euo pipefail
+          if [[ -z "${RELEASE_SIGNING_PRIVATE_KEY:-}" ]]; then
+            echo "RELEASE_SIGNING_PRIVATE_KEY secret is empty; refusing to publish unsigned release." >&2
+            exit 1
+          fi
+
+          EXPECTED_PUB="gF25Wa6AhaBCfNtUYZQfdGji+FlWeuLOweDAbynUMsc="
           ZIP="dist/NanoParrot-${TAG}-macos-universal.zip"
           SHA="${ZIP}.sha256"
+          SIG="${ZIP}.sig"
+          PKG="dist/NanoParrot-${TAG}-macos-universal.pkg"
+
+          printf '%s' "$RELEASE_SIGNING_PRIVATE_KEY" | swift scripts/sign-release.swift sign "$ZIP" "$EXPECTED_PUB"
+          swift scripts/sign-release.swift verify "$ZIP" "$SIG" "$EXPECTED_PUB"
+
           API_OUT="$(gh api -i "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" 2>&1)" && API_RC=0 || API_RC=$?
           HTTP_STATUS="$(printf '%s\n' "$API_OUT" | awk 'NR==1 { sub(/\r$/, ""); if ($1 ~ /^HTTP\//) print $2 }')"
 
           case "$HTTP_STATUS" in
             200)
-              gh release upload "$TAG" "$ZIP" "$SHA" --clobber || exit $?
+              EXISTING_ASSETS="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq '.assets[].name')"
+              if printf '%s\n' "$EXISTING_ASSETS" | grep -Fxq "NanoParrot-${TAG}-macos-universal.zip.sig"; then
+                echo "Release ${TAG} already contains signed asset NanoParrot-${TAG}-macos-universal.zip.sig; skipping upload to avoid overwriting signed release."
+                exit 0
+              fi
+              gh release upload "$TAG" "$ZIP" "$SHA" "$SIG" "$PKG" --clobber || exit $?
               EDIT_ARGS=("$TAG" --title "NanoParrot $TAG")
               if [[ "$VERSION" == *-* ]]; then
                 EDIT_ARGS+=(--prerelease)
@@ -115,7 +174,7 @@ jobs:
               gh release edit "${EDIT_ARGS[@]}" || exit $?
               ;;
             404)
-              CREATE_ARGS=("$TAG" "$ZIP" "$SHA" --title "NanoParrot $TAG")
+              CREATE_ARGS=("$TAG" "$ZIP" "$SHA" "$SIG" "$PKG" --title "NanoParrot $TAG")
               if [[ "$VERSION" == *-* ]]; then
                 CREATE_ARGS+=(--prerelease --latest=false)
               fi

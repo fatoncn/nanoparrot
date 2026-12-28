@@ -6,6 +6,15 @@ enum ProxyChoice: String, CaseIterable {
     case systemAuto = "自动", manual = "手动", disabled = "关闭"
 }
 
+enum UpdateUIState: Equatable {
+    case idle
+    case checking
+    case upToDate
+    case available(AvailableUpdate, canSelfUpdate: Bool)
+    case updating(String)
+    case failed(String, fallbackURL: URL?)
+}
+
 @MainActor
 final class LiveMetrics: ObservableObject {
     private(set) var current = SystemMetrics()
@@ -163,8 +172,12 @@ final class Monitor: ObservableObject {
     @Published var end = Date()
     @Published var layer = Layer.direct { didSet { loadChart() } }
     @Published var window = HistoryWindow.quarter { didSet { loadChart() } }
+    @Published var updateState: UpdateUIState = .idle
     var visible = false
     var onUpdate: (() -> Void)?
+    var onCheckForUpdates: (() -> Void)?
+    var onInstallUpdate: ((AvailableUpdate) -> Void)?
+    var onOpenUpdateURL: ((URL) -> Void)?
     private let prober = NetworkProber()
     private var history: HistoryStore?
     private var chartRequest = 0
@@ -329,11 +342,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var animator = NodAnimator(now: ProcessInfo.processInfo.systemUptime)
     private var animation: Timer?
     private var checkingUpdate = false
+    private var isUpdating = false
+    private var sigtermSource: DispatchSourceSignal?
     private var wakeObserver: NSObjectProtocol?
     private var globalClickMonitor: Any?
     private var resignActiveObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        installSignalHandlers()
+        SelfUpdater.scheduleStartupCleanup()
         item.button?.target = self
         item.button?.action = #selector(toggle)
         item.button?.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
@@ -344,6 +361,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.contentViewController = controller
         popover.contentSize = controller.view.fittingSize
         monitor.onUpdate = { [weak self] in self?.syncStatus() }
+        monitor.onCheckForUpdates = { [weak self] in self?.checkForUpdatesManually() }
+        monitor.onInstallUpdate = { [weak self] update in self?.startSelfUpdate(update, fromModalAlert: false) }
+        monitor.onOpenUpdateURL = { [weak self] url in self?.openValidatedReleaseURL(url) }
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -366,10 +386,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         monitor.repeatEvery(86_400) { self.checkForUpdatesIfNeeded() }
     }
 
+    private func installSignalHandlers() {
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler {
+            NSApp.terminate(nil)
+        }
+        source.resume()
+        sigtermSource = source
+    }
+
+    private func openValidatedReleaseURL(_ url: URL) {
+        guard let valid = UpdateChecker.validatedReleaseURL(url.absoluteString) else { return }
+        NSWorkspace.shared.open(valid)
+    }
+
     private func checkForUpdatesIfNeeded() {
-        guard !checkingUpdate, UpdateChecker.shouldCheck() else { return }
+        guard !checkingUpdate, !isUpdating, UpdateChecker.shouldCheck() else { return }
+        guard let current = UpdateChecker.bundleVersion() else { return }
         checkingUpdate = true
-        let current = UpdateChecker.currentVersion()
         Task { @MainActor [weak self] in
             guard let self else { return }
             guard let update = await UpdateChecker.fetchAvailableUpdate(current: current) else {
@@ -381,20 +416,127 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     guard let self else { return }
                     defer { self.checkingUpdate = false }
                     let now = Date()
-                    guard UpdateChecker.shouldCheck(now: now),
+                    guard !self.isUpdating,
+                          UpdateChecker.shouldCheck(now: now),
                           let url = UpdateChecker.validatedReleaseURL(update.url.absoluteString) else { return }
                     UpdateChecker.recordPrompt(at: now)
+                    let canInstall = update.canSelfUpdate && SelfUpdater.canSelfUpdate()
+                    self.monitor.updateState = .available(update, canSelfUpdate: canInstall)
                     if self.popover.isShown { self.closePopover() }
                     NSApp.activate(ignoringOtherApps: true)
                     let alert = NSAlert()
                     alert.alertStyle = .informational
                     alert.messageText = "发现 NanoParrot 新版本 v\(update.version)"
-                    alert.informativeText = "当前版本 v\(current)，可前往 GitHub Release 下载最新安装包。（每 30 天最多提醒一次）"
-                    alert.addButton(withTitle: "前往下载")
-                    alert.addButton(withTitle: "稍后")
-                    if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(url) }
+                    if canInstall {
+                        alert.informativeText = "当前版本 v\(current)。点击「立即更新并重启」将下载安装包并校验 Ed25519 签名后自动替换重启。（每 30 天最多提醒一次）"
+                        alert.addButton(withTitle: "立即更新并重启")
+                        alert.addButton(withTitle: "前往下载页")
+                        alert.addButton(withTitle: "稍后")
+                        switch alert.runModal() {
+                        case .alertFirstButtonReturn:
+                            self.startSelfUpdate(update, fromModalAlert: true)
+                        case .alertSecondButtonReturn:
+                            NSWorkspace.shared.open(url)
+                        default:
+                            break
+                        }
+                    } else {
+                        alert.informativeText = "当前版本 v\(current)，可前往 GitHub Release 下载最新安装包。（每 30 天最多提醒一次）"
+                        alert.addButton(withTitle: "前往下载页")
+                        alert.addButton(withTitle: "稍后")
+                        if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(url) }
+                    }
                 }
             }
+        }
+    }
+
+    private func checkForUpdatesManually() {
+        guard !checkingUpdate, !isUpdating, UpdateChecker.shouldCheck(ignoreCooldown: true) else { return }
+        checkingUpdate = true
+        monitor.updateState = .checking
+        let current = UpdateChecker.currentVersion()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let outcome = await UpdateChecker.fetchUpdateOutcome(current: current)
+            self.checkingUpdate = false
+            guard !self.isUpdating else { return }
+            switch outcome {
+            case .upToDate:
+                self.monitor.updateState = .upToDate
+            case .updateAvailable(let update):
+                let canInstall = update.canSelfUpdate && SelfUpdater.canSelfUpdate()
+                self.monitor.updateState = .available(update, canSelfUpdate: canInstall)
+            case .failed:
+                self.monitor.updateState = .failed("检查更新失败，请稍后重试", fallbackURL: nil)
+            }
+        }
+    }
+
+    private func startSelfUpdate(_ update: AvailableUpdate, fromModalAlert: Bool) {
+        guard !isUpdating else { return }
+        guard SelfUpdater.canSelfUpdate(), let current = UpdateChecker.bundleVersion() else {
+            let failure = SelfUpdater.Failure.unreadableCurrentVersion
+            monitor.updateState = .failed(failure.localizedDescription, fallbackURL: update.url)
+            if fromModalAlert {
+                presentUpdateFailureAlert(failure: failure, fallbackURL: update.url)
+            }
+            return
+        }
+
+        isUpdating = true
+        monitor.updateState = .updating(SelfUpdater.Stage.downloading.statusText)
+        let environment = SelfUpdater.ExecutionEnvironment(
+            targetAppURL: Bundle.main.bundleURL,
+            currentVersion: current,
+            terminateApp: { @MainActor in
+                NSApp.terminate(nil)
+            }
+        )
+
+        let monitor = self.monitor
+        Task { [weak self] in
+            do {
+                _ = try await SelfUpdater.performUpdate(update: update, environment: environment) { stage in
+                    Task { @MainActor [weak monitor] in
+                        monitor?.updateState = .updating(stage.statusText)
+                    }
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.isUpdating = false
+                    let failure = error as? SelfUpdater.Failure
+                    let message = failure?.localizedDescription ?? "自动更新失败，请前往下载页"
+                    self.monitor.updateState = .failed(message, fallbackURL: update.url)
+                    NSLog(
+                        "module=NanoParrot component=self_updater operation=update status=failed error=%@",
+                        message
+                    )
+                    if fromModalAlert || failure?.isPermissionDenied == true {
+                        self.presentUpdateFailureAlert(failure: failure, fallbackURL: update.url)
+                    }
+                }
+            }
+        }
+    }
+
+    private func presentUpdateFailureAlert(failure: SelfUpdater.Failure?, fallbackURL: URL) {
+        if popover.isShown { closePopover() }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        if failure?.isPermissionDenied == true {
+            alert.messageText = "无法自动替换 NanoParrot"
+            alert.informativeText = "当前应用所在目录不可写，或被 macOS「App 管理」权限拦截。当前应用会继续运行；可点击「前往下载页」下载 .pkg 安装包更新，或在「系统设置 → 隐私与安全性 → App 管理」中授权 NanoParrot 后重试。"
+        } else {
+            alert.messageText = "自动更新失败"
+            alert.informativeText = "\(failure?.localizedDescription ?? "更新过程中发生错误")。当前应用会继续运行，可点击「前往下载页」手动下载 .pkg 安装包。"
+        }
+        alert.addButton(withTitle: "前往下载页")
+        alert.addButton(withTitle: "关闭")
+        if alert.runModal() == .alertFirstButtonReturn {
+            openValidatedReleaseURL(fallbackURL)
         }
     }
 

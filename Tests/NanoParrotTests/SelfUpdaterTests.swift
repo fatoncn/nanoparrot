@@ -1,0 +1,883 @@
+import CryptoKit
+import Darwin
+import Foundation
+import XCTest
+@testable import NanoParrotCore
+
+final class SelfUpdaterTests: XCTestCase {
+    private var tempDirs: [URL] = []
+
+    override func tearDown() {
+        for dir in tempDirs.reversed() {
+            restorePermissions(under: dir)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        tempDirs.removeAll()
+        StubURLProtocol.reset()
+        super.tearDown()
+    }
+
+    private func makeTempDir(_ label: String = "selfupdate") throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nanoparrot-test-\(label)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        tempDirs.append(dir)
+        return dir
+    }
+
+    private func restorePermissions(under root: URL) {
+        let fm = FileManager.default
+        _ = try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: root.path)
+        if let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: nil) {
+            for case let url as URL in enumerator {
+                _ = try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+            }
+        }
+    }
+
+    @discardableResult
+    private func runTool(_ path: String, _ args: [String]) throws -> Int32 {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        p.waitUntilExit()
+        return p.terminationStatus
+    }
+
+    /// Creates a minimal ad-hoc signed NanoParrot.app inside `parentDir` for isolated filesystem tests.
+    private func createMockAppBundle(
+        in parentDir: URL,
+        appName: String = "NanoParrot.app",
+        bundleID: String = SelfUpdater.expectedBundleIdentifier,
+        shortVersion: String = "0.3.0",
+        displayVersion: String? = nil,
+        markerText: String = "v0.3.0",
+        addSymlink: Bool = false,
+        sign: Bool = true,
+        tamperAfterSigning: Bool = false
+    ) throws -> URL {
+        let fm = FileManager.default
+        let appURL = parentDir.appendingPathComponent(appName, isDirectory: true)
+        let macOSDir = appURL.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        let resDir = appURL.appendingPathComponent("Contents/Resources", isDirectory: true)
+        try fm.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: resDir, withIntermediateDirectories: true)
+
+        let execURL = macOSDir.appendingPathComponent("NanoParrot")
+        try fm.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: execURL)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: execURL.path)
+
+        let markerURL = resDir.appendingPathComponent("marker.txt")
+        try Data(markerText.utf8).write(to: markerURL)
+
+        var plistDict: [String: Any] = [
+            "CFBundleName": "NanoParrot",
+            "CFBundleIdentifier": bundleID,
+            "CFBundleExecutable": "NanoParrot",
+            "CFBundlePackageType": "APPL",
+            "CFBundleShortVersionString": shortVersion,
+            "CFBundleVersion": shortVersion,
+            "LSMinimumSystemVersion": "14.0",
+            "LSUIElement": true
+        ]
+        if let displayVersion {
+            plistDict["NanoParrotDisplayVersion"] = displayVersion
+        }
+        let plistData = try PropertyListSerialization.data(fromPropertyList: plistDict, format: .xml, options: 0)
+        try plistData.write(to: appURL.appendingPathComponent("Contents/Info.plist"))
+
+        if addSymlink {
+            let linkURL = resDir.appendingPathComponent("escape-link")
+            try fm.createSymbolicLink(atPath: linkURL.path, withDestinationPath: "/etc/hosts")
+        }
+
+        if sign {
+            let rc = try runTool("/usr/bin/codesign", ["--force", "--deep", "--options", "runtime", "-s", "-", appURL.path])
+            XCTAssertEqual(rc, 0, "codesign should succeed for mock bundle")
+        }
+
+        if tamperAfterSigning {
+            try Data("tampered".utf8).write(to: markerURL)
+        }
+
+        return appURL
+    }
+
+    private func zipDirectory(_ sourceDir: URL, to zipURL: URL) throws -> Data {
+        let rc = try runTool("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", sourceDir.path, zipURL.path])
+        XCTAssertEqual(rc, 0, "ditto zip should succeed")
+        return try Data(contentsOf: zipURL)
+    }
+
+    private func signArchive(_ data: Data, with privateKey: Curve25519.Signing.PrivateKey) throws -> String {
+        let sig = try privateKey.signature(for: data)
+        return sig.base64EncodedString() + "\n"
+    }
+
+    // MARK: - 1. Built-in Public Key & Ed25519 Verification
+
+    func testBuiltInPublicKeyIsValidAndNonZero() throws {
+        let key = try SelfUpdater.decodePublicKey()
+        XCTAssertEqual(key.rawRepresentation.count, 32)
+        XCTAssertTrue(key.rawRepresentation.contains(where: { $0 != 0 }))
+        XCTAssertEqual(
+            key.rawRepresentation.base64EncodedString(),
+            "gF25Wa6AhaBCfNtUYZQfdGji+FlWeuLOweDAbynUMsc="
+        )
+
+        let zeroB64 = Data(repeating: 0, count: 32).base64EncodedString()
+        XCTAssertThrowsError(try SelfUpdater.decodePublicKey(base64: zeroB64)) { error in
+            XCTAssertEqual(error as? SelfUpdater.Failure, .invalidPublicKey)
+        }
+    }
+
+    func testEd25519SignatureVerificationRejectsTamperingAndWrongKey() throws {
+        let privateKey = Curve25519.Signing.PrivateKey()
+        let pubB64 = privateKey.publicKey.rawRepresentation.base64EncodedString()
+        let otherKey = Curve25519.Signing.PrivateKey()
+        let otherPubB64 = otherKey.publicKey.rawRepresentation.base64EncodedString()
+
+        let payload = Data("NanoParrot archive bytes for ed25519 verification".utf8)
+        let validSigB64 = try signArchive(payload, with: privateKey)
+
+        // Valid signature (including surrounding whitespace/newline)
+        XCTAssertNoThrow(
+            try SelfUpdater.verifySignature(
+                archiveData: payload,
+                signatureBase64: "  \(validSigB64)\r\n",
+                publicKeyBase64: pubB64
+            )
+        )
+
+        // Tampered archive byte
+        var tamperedPayload = payload
+        tamperedPayload[0] ^= 0x01
+        XCTAssertThrowsError(
+            try SelfUpdater.verifySignature(archiveData: tamperedPayload, signatureBase64: validSigB64, publicKeyBase64: pubB64)
+        ) { XCTAssertEqual($0 as? SelfUpdater.Failure, .invalidSignature) }
+
+        // Tampered signature byte
+        var sigBytes = try XCTUnwrap(Data(base64Encoded: validSigB64.trimmingCharacters(in: .whitespacesAndNewlines)))
+        sigBytes[10] ^= 0x80
+        XCTAssertThrowsError(
+            try SelfUpdater.verifySignature(
+                archiveData: payload,
+                signatureBase64: sigBytes.base64EncodedString(),
+                publicKeyBase64: pubB64
+            )
+        ) { XCTAssertEqual($0 as? SelfUpdater.Failure, .invalidSignature) }
+
+        // Wrong public key
+        XCTAssertThrowsError(
+            try SelfUpdater.verifySignature(archiveData: payload, signatureBase64: validSigB64, publicKeyBase64: otherPubB64)
+        ) { XCTAssertEqual($0 as? SelfUpdater.Failure, .invalidSignature) }
+
+        // Truncated / empty signature
+        XCTAssertThrowsError(
+            try SelfUpdater.verifySignature(archiveData: payload, signatureBase64: "", publicKeyBase64: pubB64)
+        ) { XCTAssertEqual($0 as? SelfUpdater.Failure, .invalidSignature) }
+        XCTAssertThrowsError(
+            try SelfUpdater.verifySignature(archiveData: payload, signatureBase64: Data(repeating: 1, count: 63).base64EncodedString(), publicKeyBase64: pubB64)
+        ) { XCTAssertEqual($0 as? SelfUpdater.Failure, .invalidSignature) }
+    }
+
+    // MARK: - 2. UpdateChecker Assets, Cooldown Bypass & Redirect Whitelist
+
+    func testUpdateCheckerAssetParsingAndManualBypass() throws {
+        let current = SemVer(major: 0, minor: 2, patch: 0)
+        let jsonWithBothAssets = Data("""
+        {
+          "tag_name": "v0.3.0",
+          "html_url": "https://github.com/fatoncn/nanoparrot/releases/tag/v0.3.0",
+          "draft": false,
+          "prerelease": false,
+          "assets": [
+            {
+              "name": "NanoParrot-v0.3.0-macos-universal.zip",
+              "browser_download_url": "https://github.com/fatoncn/nanoparrot/releases/download/v0.3.0/NanoParrot-v0.3.0-macos-universal.zip"
+            },
+            {
+              "name": "NanoParrot-v0.3.0-macos-universal.zip.sig",
+              "browser_download_url": "https://release-assets.githubusercontent.com/assets/NanoParrot-v0.3.0-macos-universal.zip.sig"
+            }
+          ]
+        }
+        """.utf8)
+
+        let update = try XCTUnwrap(UpdateChecker.parseAvailableUpdate(data: jsonWithBothAssets, current: current))
+        XCTAssertTrue(update.canSelfUpdate)
+        XCTAssertEqual(update.archiveURL?.host, "github.com")
+        XCTAssertEqual(update.signatureURL?.host, "release-assets.githubusercontent.com")
+
+        // Missing .sig -> update available for browser download, but self-update disabled
+        let jsonWithoutSig = Data("""
+        {
+          "tag_name": "v0.3.0",
+          "html_url": "https://github.com/fatoncn/nanoparrot/releases/tag/v0.3.0",
+          "draft": false,
+          "prerelease": false,
+          "assets": [
+            {
+              "name": "NanoParrot-v0.3.0-macos-universal.zip",
+              "browser_download_url": "https://github.com/fatoncn/nanoparrot/releases/download/v0.3.0/NanoParrot-v0.3.0-macos-universal.zip"
+            }
+          ]
+        }
+        """.utf8)
+        let noSigUpdate = try XCTUnwrap(UpdateChecker.parseAvailableUpdate(data: jsonWithoutSig, current: current))
+        XCTAssertFalse(noSigUpdate.canSelfUpdate)
+
+        // Non-whitelisted asset domain -> self-update disabled
+        let jsonBadHost = Data("""
+        {
+          "tag_name": "v0.3.0",
+          "html_url": "https://github.com/fatoncn/nanoparrot/releases/tag/v0.3.0",
+          "draft": false,
+          "prerelease": false,
+          "assets": [
+            {
+              "name": "NanoParrot-v0.3.0-macos-universal.zip",
+              "browser_download_url": "https://evil.example.com/NanoParrot-v0.3.0-macos-universal.zip"
+            },
+            {
+              "name": "NanoParrot-v0.3.0-macos-universal.zip.sig",
+              "browser_download_url": "https://github.com/fatoncn/nanoparrot/releases/download/v0.3.0/NanoParrot-v0.3.0-macos-universal.zip.sig"
+            }
+          ]
+        }
+        """.utf8)
+        let badHostUpdate = try XCTUnwrap(UpdateChecker.parseAvailableUpdate(data: jsonBadHost, current: current))
+        XCTAssertFalse(badHostUpdate.canSelfUpdate)
+
+        // Manual check bypasses 30-day cooldown
+        let suiteName = "com.fatoncn.nanoparrot.selfupdate.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        UpdateChecker.recordPrompt(at: now, defaults: defaults)
+        XCTAssertFalse(UpdateChecker.shouldCheck(now: now, defaults: defaults))
+        XCTAssertTrue(UpdateChecker.shouldCheck(now: now, defaults: defaults, ignoreCooldown: true))
+
+        // Up-to-date outcome
+        XCTAssertEqual(
+            UpdateChecker.parseUpdateOutcome(data: jsonWithBothAssets, current: SemVer(major: 0, minor: 3, patch: 0)),
+            .upToDate
+        )
+    }
+
+    func testDownloadRejectsDisallowedRedirectHTTPDowngradeAndOversize() async throws {
+        let initialURL = try XCTUnwrap(URL(string: "https://github.com/fatoncn/nanoparrot/releases/download/v0.3.0/test.zip"))
+
+        // 1. Non-whitelisted redirect host -> rejected before contacting target
+        var evilContacted = false
+        StubURLProtocol.setHandler { request in
+            if request.url?.host == "evil.example.com" {
+                evilContacted = true
+            }
+            let redirect = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 302,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Location": "https://evil.example.com/payload.zip"]
+            )!
+            return (redirect, Data())
+        }
+        do {
+            _ = try await SelfUpdater.downloadData(from: initialURL, maxBytes: 1024, protocolClasses: [StubURLProtocol.self])
+            XCTFail("Expected disallowed redirect error")
+        } catch let err as SelfUpdater.Failure {
+            if case .disallowedURL(let bad) = err {
+                XCTAssertTrue(bad.contains("evil.example.com"))
+            } else {
+                XCTFail("Unexpected failure: \(err)")
+            }
+        }
+        XCTAssertFalse(evilContacted, "Disallowed redirect host must never be contacted")
+
+        // 2. HTTP downgrade redirect -> rejected
+        StubURLProtocol.setHandler { request in
+            let redirect = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 302,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Location": "http://objects.githubusercontent.com/payload.zip"]
+            )!
+            return (redirect, Data())
+        }
+        do {
+            _ = try await SelfUpdater.downloadData(from: initialURL, maxBytes: 1024, protocolClasses: [StubURLProtocol.self])
+            XCTFail("Expected HTTP downgrade rejection")
+        } catch let err as SelfUpdater.Failure {
+            if case .disallowedURL(let bad) = err {
+                XCTAssertTrue(bad.hasPrefix("http://"))
+            } else {
+                XCTFail("Unexpected failure: \(err)")
+            }
+        }
+
+        // 3. Allowed HTTPS redirect to release-assets.githubusercontent.com -> succeeds
+        StubURLProtocol.setHandler { request in
+            if request.url?.host == "github.com" {
+                let redirect = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 302,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Location": "https://release-assets.githubusercontent.com/final.zip"]
+                )!
+                return (redirect, Data())
+            }
+            let ok = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Length": "5"]
+            )!
+            return (ok, Data("hello".utf8))
+        }
+        let okData = try await SelfUpdater.downloadData(from: initialURL, maxBytes: 1024, protocolClasses: [StubURLProtocol.self])
+        XCTAssertEqual(okData, Data("hello".utf8))
+
+        // 4. Oversized streaming response -> rejected
+        StubURLProtocol.setHandler { request in
+            let ok = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: nil
+            )!
+            return (ok, Data(repeating: 0x41, count: 2048))
+        }
+        do {
+            _ = try await SelfUpdater.downloadData(from: initialURL, maxBytes: 1024, protocolClasses: [StubURLProtocol.self])
+            XCTFail("Expected oversize rejection")
+        } catch let err as SelfUpdater.Failure {
+            XCTAssertEqual(err, .responseTooLarge(1024))
+        }
+    }
+
+    // MARK: - 3. Pre-Flight Rejection Cases (Steps 4-7)
+
+    func testPreFlightRejectsInvalidBundles() throws {
+        let current = SemVer(major: 0, minor: 2, patch: 0)
+        let expected = SemVer(major: 0, minor: 3, patch: 0)
+
+        func makeArchive(
+            setup: (URL) throws -> Void
+        ) throws -> Data {
+            let src = try makeTempDir("src")
+            try setup(src)
+            let zipURL = try makeTempDir("zip").appendingPathComponent("candidate.zip")
+            return try zipDirectory(src, to: zipURL)
+        }
+
+        // Valid baseline passes
+        let validZip = try makeArchive { src in
+            _ = try createMockAppBundle(in: src, shortVersion: "0.3.0")
+        }
+        let validStaging = try makeTempDir("stage-valid")
+        let validApp = try SelfUpdater.extractAndValidateArchive(
+            validZip, into: validStaging, expectedVersion: expected, currentVersion: current
+        )
+        XCTAssertEqual(validApp.lastPathComponent, "NanoParrot.app")
+
+        // 1. Downgrade rejected
+        let downgradeZip = try makeArchive { src in
+            _ = try createMockAppBundle(in: src, shortVersion: "0.1.0")
+        }
+        XCTAssertThrowsError(
+            try SelfUpdater.extractAndValidateArchive(
+                downgradeZip, into: try makeTempDir("stage-down"),
+                expectedVersion: SemVer(major: 0, minor: 1, patch: 0), currentVersion: current
+            )
+        ) { XCTAssertEqual($0 as? SelfUpdater.Failure, .notNewerVersion(current: current, candidate: SemVer(major: 0, minor: 1, patch: 0))) }
+
+        // 2. Same version rejected
+        let sameZip = try makeArchive { src in
+            _ = try createMockAppBundle(in: src, shortVersion: "0.2.0")
+        }
+        XCTAssertThrowsError(
+            try SelfUpdater.extractAndValidateArchive(
+                sameZip, into: try makeTempDir("stage-same"),
+                expectedVersion: current, currentVersion: current
+            )
+        ) { XCTAssertEqual($0 as? SelfUpdater.Failure, .notNewerVersion(current: current, candidate: current)) }
+
+        // 3. Tag/version mismatch rejected
+        let mismatchZip = try makeArchive { src in
+            _ = try createMockAppBundle(in: src, shortVersion: "0.2.5")
+        }
+        XCTAssertThrowsError(
+            try SelfUpdater.extractAndValidateArchive(
+                mismatchZip, into: try makeTempDir("stage-mismatch"),
+                expectedVersion: expected, currentVersion: current
+            )
+        ) { XCTAssertEqual($0 as? SelfUpdater.Failure, .versionMismatch(expected: expected, actual: SemVer(major: 0, minor: 2, patch: 5))) }
+
+        // 4. Prerelease marker rejected
+        let prereleaseZip = try makeArchive { src in
+            _ = try createMockAppBundle(in: src, shortVersion: "0.3.0", displayVersion: "0.3.0-beta.1")
+        }
+        XCTAssertThrowsError(
+            try SelfUpdater.extractAndValidateArchive(
+                prereleaseZip, into: try makeTempDir("stage-pre"),
+                expectedVersion: expected, currentVersion: current
+            )
+        ) { XCTAssertEqual($0 as? SelfUpdater.Failure, .prereleaseRejected("0.3.0-beta.1")) }
+
+        // 5. Wrong Bundle ID rejected
+        let wrongIDZip = try makeArchive { src in
+            _ = try createMockAppBundle(in: src, bundleID: "com.example.other", shortVersion: "0.3.0")
+        }
+        XCTAssertThrowsError(
+            try SelfUpdater.extractAndValidateArchive(
+                wrongIDZip, into: try makeTempDir("stage-id"),
+                expectedVersion: expected, currentVersion: current
+            )
+        ) { XCTAssertEqual($0 as? SelfUpdater.Failure, .bundleIdentifierMismatch("com.example.other")) }
+
+        // 6. Extra top-level file rejected
+        let extraTopZip = try makeArchive { src in
+            _ = try createMockAppBundle(in: src, shortVersion: "0.3.0")
+            try Data("extra".utf8).write(to: src.appendingPathComponent("README.txt"))
+        }
+        XCTAssertThrowsError(
+            try SelfUpdater.extractAndValidateArchive(
+                extraTopZip, into: try makeTempDir("stage-extra"),
+                expectedVersion: expected, currentVersion: current
+            )
+        ) { error in
+            guard case .invalidArchiveLayout = error as? SelfUpdater.Failure else {
+                return XCTFail("Expected invalidArchiveLayout, got \(error)")
+            }
+        }
+
+        // 7. Symlink inside bundle rejected
+        let symlinkZip = try makeArchive { src in
+            _ = try createMockAppBundle(in: src, shortVersion: "0.3.0", addSymlink: true, sign: false)
+        }
+        XCTAssertThrowsError(
+            try SelfUpdater.extractAndValidateArchive(
+                symlinkZip, into: try makeTempDir("stage-link"),
+                expectedVersion: expected, currentVersion: current
+            )
+        ) { error in
+            guard case .unsafeFileInBundle = error as? SelfUpdater.Failure else {
+                return XCTFail("Expected unsafeFileInBundle, got \(error)")
+            }
+        }
+
+        // 8. Broken code signature rejected
+        let badSignZip = try makeArchive { src in
+            _ = try createMockAppBundle(in: src, shortVersion: "0.3.0", sign: true, tamperAfterSigning: true)
+        }
+        XCTAssertThrowsError(
+            try SelfUpdater.extractAndValidateArchive(
+                badSignZip, into: try makeTempDir("stage-badsig"),
+                expectedVersion: expected, currentVersion: current
+            )
+        ) { error in
+            guard case .codesignVerificationFailed = error as? SelfUpdater.Failure else {
+                return XCTFail("Expected codesignVerificationFailed, got \(error)")
+            }
+        }
+    }
+
+    // MARK: - 4. Pre-Exit Read-Only Target Parent Directory (0555)
+
+    func testReadOnlyTargetParentDirectoryFailsWithoutExitingOrCorruptingOriginalApp() async throws {
+        let key = Curve25519.Signing.PrivateKey()
+        let pubB64 = key.publicKey.rawRepresentation.base64EncodedString()
+
+        // Create installed v0.2.0 app inside parentDir
+        let parentDir = try makeTempDir("readonly-parent")
+        let installedApp = try createMockAppBundle(in: parentDir, shortVersion: "0.2.0", markerText: "installed-v0.2.0")
+
+        // Build signed v0.3.0 archive
+        let srcDir = try makeTempDir("readonly-src")
+        _ = try createMockAppBundle(in: srcDir, shortVersion: "0.3.0", markerText: "new-v0.3.0")
+        let zipData = try zipDirectory(srcDir, to: try makeTempDir("readonly-zip").appendingPathComponent("v0.3.0.zip"))
+        let sigData = Data(try signArchive(zipData, with: key).utf8)
+
+        // Lock parentDir to 0555 (no write permission)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: parentDir.path)
+
+        let archiveURL = try XCTUnwrap(URL(string: "https://github.com/fatoncn/nanoparrot/releases/download/v0.3.0/NanoParrot-v0.3.0-macos-universal.zip"))
+        let sigURL = try XCTUnwrap(URL(string: "https://github.com/fatoncn/nanoparrot/releases/download/v0.3.0/NanoParrot-v0.3.0-macos-universal.zip.sig"))
+        let releaseURL = try XCTUnwrap(URL(string: "https://github.com/fatoncn/nanoparrot/releases/tag/v0.3.0"))
+        let update = AvailableUpdate(version: SemVer(major: 0, minor: 3, patch: 0), url: releaseURL, archiveURL: archiveURL, signatureURL: sigURL)
+
+        let terminateCalled = LockedFlag()
+        let env = SelfUpdater.ExecutionEnvironment(
+            targetAppURL: installedApp,
+            currentVersion: SemVer(major: 0, minor: 2, patch: 0),
+            publicKeyBase64: pubB64,
+            downloader: { url, _ in
+                url.pathExtension == "sig" ? sigData : zipData
+            },
+            terminateApp: {
+                terminateCalled.set()
+            },
+            openCommand: "/usr/bin/true",
+            maxWaitTenths: 5
+        )
+
+        do {
+            _ = try await SelfUpdater.performUpdate(update: update, environment: env)
+            XCTFail("Expected targetDirectoryPermissionDenied")
+        } catch let failure as SelfUpdater.Failure {
+            XCTAssertTrue(failure.isPermissionDenied, "Expected permission denied failure, got \(failure)")
+        }
+
+        XCTAssertFalse(terminateCalled.value, "App must NOT terminate when pre-exit target staging fails")
+        let marker = try String(contentsOf: installedApp.appendingPathComponent("Contents/Resources/marker.txt"), encoding: .utf8)
+        XCTAssertEqual(marker, "installed-v0.2.0", "Original app bundle must remain intact")
+        let entries = try FileManager.default.contentsOfDirectory(atPath: parentDir.path)
+        XCTAssertEqual(entries, ["NanoParrot.app"], "No leftover .new bundle should remain")
+    }
+
+    func testMissingBundleVersionRefusesSelfUpdateWithoutDownloading() async throws {
+        let parentDir = try makeTempDir("no-version")
+        let installedApp = try createMockAppBundle(in: parentDir, shortVersion: "0.2.0", sign: false)
+        let releaseURL = try XCTUnwrap(URL(string: "https://github.com/fatoncn/nanoparrot/releases/tag/v0.3.0"))
+        let archiveURL = try XCTUnwrap(URL(string: "https://github.com/fatoncn/nanoparrot/releases/download/v0.3.0/NanoParrot-v0.3.0-macos-universal.zip"))
+        let sigURL = try XCTUnwrap(URL(string: "https://github.com/fatoncn/nanoparrot/releases/download/v0.3.0/NanoParrot-v0.3.0-macos-universal.zip.sig"))
+        let update = AvailableUpdate(version: SemVer(major: 0, minor: 3, patch: 0), url: releaseURL, archiveURL: archiveURL, signatureURL: sigURL)
+
+        let downloadCalled = LockedFlag()
+        let terminateCalled = LockedFlag()
+        let env = SelfUpdater.ExecutionEnvironment(
+            targetAppURL: installedApp,
+            currentVersion: nil,
+            downloader: { _, _ in
+                downloadCalled.set()
+                return Data()
+            },
+            terminateApp: {
+                terminateCalled.set()
+            },
+            openCommand: "/usr/bin/true"
+        )
+
+        do {
+            _ = try await SelfUpdater.performUpdate(update: update, environment: env)
+            XCTFail("Expected unreadableCurrentVersion")
+        } catch let failure as SelfUpdater.Failure {
+            XCTAssertEqual(failure, .unreadableCurrentVersion)
+        }
+        XCTAssertFalse(downloadCalled.value)
+        XCTAssertFalse(terminateCalled.value)
+    }
+
+    func testEndToEndPerformUpdateSwapsAppAndCallsTerminate() async throws {
+        let key = Curve25519.Signing.PrivateKey()
+        let pubB64 = key.publicKey.rawRepresentation.base64EncodedString()
+
+        let parentDir = try makeTempDir("e2e-parent")
+        let installedApp = try createMockAppBundle(in: parentDir, shortVersion: "0.2.0", markerText: "old-v0.2.0")
+
+        let srcDir = try makeTempDir("e2e-src")
+        _ = try createMockAppBundle(in: srcDir, shortVersion: "0.3.0", markerText: "new-v0.3.0")
+        let zipData = try zipDirectory(srcDir, to: try makeTempDir("e2e-zip").appendingPathComponent("v0.3.0.zip"))
+        let sigData = Data(try signArchive(zipData, with: key).utf8)
+
+        let sleeper = Process()
+        sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        sleeper.arguments = ["5"]
+        try sleeper.run()
+        defer {
+            if sleeper.isRunning {
+                sleeper.terminate()
+                sleeper.waitUntilExit()
+            }
+        }
+
+        let releaseURL = try XCTUnwrap(URL(string: "https://github.com/fatoncn/nanoparrot/releases/tag/v0.3.0"))
+        let archiveURL = try XCTUnwrap(URL(string: "https://github.com/fatoncn/nanoparrot/releases/download/v0.3.0/NanoParrot-v0.3.0-macos-universal.zip"))
+        let sigURL = try XCTUnwrap(URL(string: "https://github.com/fatoncn/nanoparrot/releases/download/v0.3.0/NanoParrot-v0.3.0-macos-universal.zip.sig"))
+        let update = AvailableUpdate(version: SemVer(major: 0, minor: 3, patch: 0), url: releaseURL, archiveURL: archiveURL, signatureURL: sigURL)
+
+        let terminateCalled = LockedFlag()
+        let env = SelfUpdater.ExecutionEnvironment(
+            targetAppURL: installedApp,
+            currentVersion: SemVer(major: 0, minor: 2, patch: 0),
+            currentPID: sleeper.processIdentifier,
+            publicKeyBase64: pubB64,
+            downloader: { url, _ in
+                url.pathExtension == "sig" ? sigData : zipData
+            },
+            terminateApp: {
+                terminateCalled.set()
+                sleeper.terminate()
+            },
+            openCommand: "/usr/bin/true",
+            maxWaitTenths: 50
+        )
+
+        let updaterProcess = try await SelfUpdater.performUpdate(update: update, environment: env)
+        sleeper.waitUntilExit()
+        updaterProcess.waitUntilExit()
+
+        XCTAssertTrue(terminateCalled.value)
+        XCTAssertEqual(updaterProcess.terminationStatus, 0)
+        let marker = try String(contentsOf: installedApp.appendingPathComponent("Contents/Resources/marker.txt"), encoding: .utf8)
+        XCTAssertEqual(marker, "new-v0.3.0")
+        XCTAssertNoThrow(try SelfUpdater.verifyCodeSignature(of: installedApp))
+    }
+
+    // MARK: - 5. Replacement Script: Normal Swap, Rollback, and Live-PID Protection
+
+    func testReplacementScriptNormalSwapRollbackAndTimeoutProtection() throws {
+        let fm = FileManager.default
+
+        func makeOpenRecorder(in dir: URL) throws -> (scriptPath: String, logURL: URL) {
+            let logURL = dir.appendingPathComponent("open-calls.log")
+            let scriptURL = dir.appendingPathComponent("fake-open.sh")
+            let body = """
+            #!/bin/sh
+            printf '%s\\n' "$*" >> "\(logURL.path)"
+            """
+            try Data(body.utf8).write(to: scriptURL)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+            return (scriptURL.path, logURL)
+        }
+
+        // 5a. Normal swap after old process exits
+        do {
+            let work = try makeTempDir("swap-ok")
+            let target = try createMockAppBundle(in: work, shortVersion: "0.2.0", markerText: "v0.2.0")
+            let newApp = try createMockAppBundle(in: work, appName: ".NanoParrot.app.new.4242", shortVersion: "0.3.0", markerText: "v0.3.0")
+            let oldApp = work.appendingPathComponent(".NanoParrot.app.old.4242", isDirectory: true)
+            let staging = try makeTempDir("swap-ok-staging")
+            let recorder = try makeOpenRecorder(in: work)
+
+            let sleeper = Process()
+            sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+            sleeper.arguments = ["0.2"]
+            try sleeper.run()
+
+            let updater = try SelfUpdater.launchReplacementScript(
+                oldPID: sleeper.processIdentifier,
+                targetAppURL: target,
+                newAppURL: newApp,
+                oldAppURL: oldApp,
+                stagingDir: staging,
+                openCommand: recorder.scriptPath,
+                maxWaitTenths: 30
+            )
+            sleeper.waitUntilExit()
+            updater.waitUntilExit()
+
+            XCTAssertEqual(updater.terminationStatus, 0)
+            XCTAssertEqual(
+                try String(contentsOf: target.appendingPathComponent("Contents/Resources/marker.txt"), encoding: .utf8),
+                "v0.3.0"
+            )
+            XCTAssertEqual(
+                try String(contentsOf: oldApp.appendingPathComponent("Contents/Resources/marker.txt"), encoding: .utf8),
+                "v0.2.0"
+            )
+            XCTAssertFalse(fm.fileExists(atPath: newApp.path))
+            XCTAssertFalse(fm.fileExists(atPath: staging.path))
+            let log = try String(contentsOf: recorder.logURL, encoding: .utf8)
+            XCTAssertTrue(log.contains("-g \(target.path)"))
+        }
+
+        // 5b. Failure rollback (newApp missing -> mv target old succeeds, mv new target fails -> rollback restores v0.2.0)
+        do {
+            let work = try makeTempDir("swap-rollback")
+            let target = try createMockAppBundle(in: work, shortVersion: "0.2.0", markerText: "v0.2.0")
+            let missingNew = work.appendingPathComponent(".NanoParrot.app.new.4243", isDirectory: true)
+            let oldApp = work.appendingPathComponent(".NanoParrot.app.old.4243", isDirectory: true)
+            let staging = try makeTempDir("swap-rollback-staging")
+            let recorder = try makeOpenRecorder(in: work)
+
+            // Use an already-exited PID
+            let doneProc = Process()
+            doneProc.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+            try doneProc.run()
+            doneProc.waitUntilExit()
+
+            let updater = try SelfUpdater.launchReplacementScript(
+                oldPID: doneProc.processIdentifier,
+                targetAppURL: target,
+                newAppURL: missingNew,
+                oldAppURL: oldApp,
+                stagingDir: staging,
+                openCommand: recorder.scriptPath,
+                maxWaitTenths: 10
+            )
+            updater.waitUntilExit()
+
+            XCTAssertEqual(updater.terminationStatus, 1)
+            XCTAssertEqual(
+                try String(contentsOf: target.appendingPathComponent("Contents/Resources/marker.txt"), encoding: .utf8),
+                "v0.2.0",
+                "Rollback must restore original v0.2.0 bundle"
+            )
+            XCTAssertFalse(fm.fileExists(atPath: oldApp.path), "Rollback must move oldApp back to target")
+            XCTAssertFalse(fm.fileExists(atPath: staging.path))
+            let log = try String(contentsOf: recorder.logURL, encoding: .utf8)
+            XCTAssertTrue(log.contains("-g \(target.path)"), "Rollback must relaunch restored original app")
+        }
+
+        // 5c. Old process does not exit within timeout -> abort safely without touching targetApp
+        do {
+            let work = try makeTempDir("swap-timeout")
+            let target = try createMockAppBundle(in: work, shortVersion: "0.2.0", markerText: "v0.2.0")
+            let newApp = try createMockAppBundle(in: work, appName: ".NanoParrot.app.new.4244", shortVersion: "0.3.0", markerText: "v0.3.0")
+            let oldApp = work.appendingPathComponent(".NanoParrot.app.old.4244", isDirectory: true)
+            let staging = try makeTempDir("swap-timeout-staging")
+            let recorder = try makeOpenRecorder(in: work)
+
+            let stubborn = Process()
+            stubborn.executableURL = URL(fileURLWithPath: "/bin/sleep")
+            stubborn.arguments = ["30"]
+            try stubborn.run()
+            defer {
+                stubborn.terminate()
+                stubborn.waitUntilExit()
+            }
+
+            let updater = try SelfUpdater.launchReplacementScript(
+                oldPID: stubborn.processIdentifier,
+                targetAppURL: target,
+                newAppURL: newApp,
+                oldAppURL: oldApp,
+                stagingDir: staging,
+                openCommand: recorder.scriptPath,
+                maxWaitTenths: 4
+            )
+            updater.waitUntilExit()
+
+            XCTAssertEqual(updater.terminationStatus, 1)
+            XCTAssertEqual(
+                try String(contentsOf: target.appendingPathComponent("Contents/Resources/marker.txt"), encoding: .utf8),
+                "v0.2.0",
+                "Original app must not be touched when old process stays alive"
+            )
+            XCTAssertFalse(fm.fileExists(atPath: newApp.path), "Timed-out script must clean up .new")
+            XCTAssertFalse(fm.fileExists(atPath: oldApp.path))
+            XCTAssertFalse(fm.fileExists(atPath: staging.path))
+            XCTAssertFalse(fm.fileExists(atPath: recorder.logURL.path), "Timed-out script must not relaunch while old process is alive")
+        }
+    }
+
+    // MARK: - 6. Startup Background Cleanup of Leftover .old.* and Stale .new.*
+
+    func testStartupCleanupRemovesOldAndStaleNewBundlesPreservesLiveNewAndOtherFiles() throws {
+        let fm = FileManager.default
+        let work = try makeTempDir("cleanup")
+        let appURL = try createMockAppBundle(in: work, shortVersion: "0.3.0", sign: false)
+        let oldBundle = work.appendingPathComponent(".NanoParrot.app.old.11111", isDirectory: true)
+        let staleNew = work.appendingPathComponent(".NanoParrot.app.new.22222", isDirectory: true)
+        let liveNew = work.appendingPathComponent(".NanoParrot.app.new.33333", isDirectory: true)
+        let selfNew = work.appendingPathComponent(".NanoParrot.app.new.\(getpid())", isDirectory: true)
+        let unrelated = work.appendingPathComponent(".unrelated-file")
+
+        try fm.createDirectory(at: oldBundle, withIntermediateDirectories: true)
+        try fm.createDirectory(at: staleNew, withIntermediateDirectories: true)
+        try fm.createDirectory(at: liveNew, withIntermediateDirectories: true)
+        try fm.createDirectory(at: selfNew, withIntermediateDirectories: true)
+        try Data("keep".utf8).write(to: unrelated)
+
+        var trashed: [URL] = []
+        let cleaned = SelfUpdater.cleanupLeftoverBundles(
+            near: appURL,
+            currentPID: getpid(),
+            isProcessAlive: { pid in pid == 33333 },
+            trashOrRemove: { url in
+                trashed.append(url)
+                try fm.removeItem(at: url)
+            }
+        )
+
+        let cleanedNames = Set(cleaned.map(\.lastPathComponent))
+        XCTAssertEqual(cleanedNames, [".NanoParrot.app.old.11111", ".NanoParrot.app.new.22222"])
+        XCTAssertEqual(Set(trashed.map(\.lastPathComponent)), cleanedNames)
+        XCTAssertFalse(fm.fileExists(atPath: oldBundle.path))
+        XCTAssertFalse(fm.fileExists(atPath: staleNew.path))
+        XCTAssertTrue(fm.fileExists(atPath: liveNew.path), "Live PID .new bundle must be preserved")
+        XCTAssertTrue(fm.fileExists(atPath: selfNew.path), "Current PID .new bundle must be preserved")
+        XCTAssertTrue(fm.fileExists(atPath: appURL.path))
+        XCTAssertTrue(fm.fileExists(atPath: unrelated.path))
+
+        // Verify real FileManager.trashItem path (and immediately remove trashed test item from ~/.Trash)
+        let trashProbe = work.appendingPathComponent(".NanoParrot.app.old.55555", isDirectory: true)
+        try fm.createDirectory(at: trashProbe, withIntermediateDirectories: true)
+        var trashedDestination: NSURL?
+        defer {
+            if let dest = trashedDestination as URL? {
+                try? fm.removeItem(at: dest)
+            }
+        }
+        try fm.trashItem(at: trashProbe, resultingItemURL: &trashedDestination)
+        XCTAssertFalse(fm.fileExists(atPath: trashProbe.path))
+        XCTAssertNotNil(trashedDestination)
+    }
+}
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+
+    var value: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return flag
+    }
+
+    func set() {
+        lock.lock()
+        flag = true
+        lock.unlock()
+    }
+}
+
+private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var handler: ((URLRequest) -> (HTTPURLResponse, Data))?
+
+    static func setHandler(_ block: @escaping (URLRequest) -> (HTTPURLResponse, Data)) {
+        lock.lock()
+        handler = block
+        lock.unlock()
+    }
+
+    static func reset() {
+        lock.lock()
+        handler = nil
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.lock()
+        let block = Self.handler
+        Self.lock.unlock()
+
+        guard let block else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        let (response, data) = block(request)
+        if (300..<400).contains(response.statusCode),
+           let location = response.value(forHTTPHeaderField: "Location"),
+           let targetURL = URL(string: location) {
+            client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: targetURL), redirectResponse: response)
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if !data.isEmpty {
+            client?.urlProtocol(self, didLoad: data)
+        }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}

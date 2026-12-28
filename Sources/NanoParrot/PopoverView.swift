@@ -9,14 +9,14 @@ private func ms(_ value: Double?) -> String {
 }
 
 struct PopoverView: View {
-    private static let appVersion: String = {
+    static let appVersion: String = {
         for key in ["NanoParrotDisplayVersion", "CFBundleShortVersionString"] {
             if let raw = (Bundle.main.object(forInfoDictionaryKey: key) as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
                 return raw
             }
         }
-        return "0.1.2"
+        return "0.2.0"
     }()
 
     @ObservedObject var model: Monitor
@@ -508,6 +508,9 @@ private struct SettingsStrip: View {
                     model.refresh(manual: true)
                 }.disabled(!valid || model.busy)
             }
+            row("软件更新") {
+                updateControl
+            }
             if !valid { Text("请检查主机和端口").foregroundStyle(.orange) }
             if !message.isEmpty { Text(message).foregroundStyle(.secondary) }
         }
@@ -515,6 +518,81 @@ private struct SettingsStrip: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 9)
         .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    @ViewBuilder
+    private var updateControl: some View {
+        switch model.updateState {
+        case .idle:
+            HStack(spacing: 6) {
+                Text("当前 v\(PopoverView.appVersion)")
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button("检查更新") { model.onCheckForUpdates?() }
+            }
+            .frame(height: settingsControlHeight)
+        case .checking:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text("正在检查…")
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .frame(height: settingsControlHeight)
+        case .upToDate:
+            HStack(spacing: 6) {
+                Text("已是最新版本")
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button("检查更新") { model.onCheckForUpdates?() }
+            }
+            .frame(height: settingsControlHeight)
+        case .available(let update, let canSelfUpdate):
+            HStack(spacing: 6) {
+                if canSelfUpdate {
+                    Button("立即更新 v\(update.version.description)") { model.onInstallUpdate?(update) }
+                        .buttonStyle(.borderedProminent)
+                    Spacer(minLength: 4)
+                    Button("下载页") { model.onOpenUpdateURL?(update.url) }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("发现 v\(update.version.description)")
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button("前往下载页") { model.onOpenUpdateURL?(update.url) }
+                }
+            }
+            .frame(height: settingsControlHeight)
+        case .updating(let status):
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text(status)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 0)
+            }
+            .frame(height: settingsControlHeight)
+        case .failed(let text, let fallbackURL):
+            HStack(spacing: 6) {
+                Text(text)
+                    .foregroundStyle(.orange)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(text)
+                Spacer(minLength: 4)
+                if let fallbackURL {
+                    Button("下载页") { model.onOpenUpdateURL?(fallbackURL) }
+                } else {
+                    Button("重试") { model.onCheckForUpdates?() }
+                }
+            }
+            .frame(height: settingsControlHeight)
+        }
     }
 
     private func row<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
