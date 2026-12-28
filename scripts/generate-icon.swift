@@ -104,73 +104,99 @@ private func renderIconBitmap(pixels: Int, pointSize: Int) -> NSBitmapImageRep {
     ctx.strokePath()
     ctx.restoreGState()
 
-    // 3. Draw Scheme A cockatiel head (exact vector geometry from ParrotIconRenderer).
+    // 3. Cockatiel silhouette: same coordinates as the healthy pose in ParrotIconRenderer.
     ctx.saveGState()
-    let unitScale: CGFloat = 34.5
+    let unitScale: CGFloat = 35.5
     ctx.translateBy(x: 512, y: 518)
     ctx.scaleBy(x: unitScale, y: unitScale)
-    ctx.translateBy(x: -9.05, y: -9.05)
+    ctx.translateBy(x: -9.05, y: -9.2)
 
-    let ink = NSColor(srgbRed: 0.11, green: 0.105, blue: 0.10, alpha: 1.0)
-    ink.setFill()
-    ink.setStroke()
+    let crest = CGMutablePath()
+    crest.move(to: CGPoint(x: 6.4, y: 6))
+    crest.addCurve(to: CGPoint(x: 3.4, y: 2.7),
+                   control1: CGPoint(x: 6.5, y: 3.8), control2: CGPoint(x: 5.3, y: 2.6))
+    crest.addCurve(to: CGPoint(x: 3.1, y: 1.7),
+                   control1: CGPoint(x: 2.7, y: 2.7), control2: CGPoint(x: 2.6, y: 2))
+    crest.addCurve(to: CGPoint(x: 10.8, y: 5.4),
+                   control1: CGPoint(x: 6.2, y: -0.1), control2: CGPoint(x: 10.2, y: 1.2))
+    crest.closeSubpath()
 
-    let crest = NSBezierPath()
-    crest.move(to: .init(x: 5.8, y: 5.3))
-    crest.curve(to: .init(x: 3.05, y: 1.45),
-                controlPoint1: .init(x: 5.5, y: 3.3),
-                controlPoint2: .init(x: 4.4, y: 2.0))
-    crest.curve(to: .init(x: 10.3, y: 5.0),
-                controlPoint1: .init(x: 5.2, y: 0.65),
-                controlPoint2: .init(x: 8.8, y: 1.6))
-    crest.close()
-    crest.fill()
+    let hood = CGMutablePath()
+    hood.move(to: CGPoint(x: 14.1, y: 8))
+    hood.addCurve(to: CGPoint(x: 8.3, y: 4.2),
+                  control1: CGPoint(x: 13, y: 5.6), control2: CGPoint(x: 10.9, y: 4.2))
+    hood.addCurve(to: CGPoint(x: 1.6, y: 10.6),
+                  control1: CGPoint(x: 4.5, y: 4.2), control2: CGPoint(x: 1.6, y: 6.9))
+    hood.addCurve(to: CGPoint(x: 8.2, y: 17),
+                  control1: CGPoint(x: 1.6, y: 14.3), control2: CGPoint(x: 4.4, y: 17))
+    hood.addCurve(to: CGPoint(x: 12.4, y: 15.7),
+                  control1: CGPoint(x: 9.9, y: 17), control2: CGPoint(x: 11.3, y: 16.5))
+    hood.addCurve(to: CGPoint(x: 12, y: 14.7),
+                  control1: CGPoint(x: 12.95, y: 15.25), control2: CGPoint(x: 12.6, y: 14.6))
+    hood.addCurve(to: CGPoint(x: 11.4, y: 14.75),
+                  control1: CGPoint(x: 11.7, y: 14.75), control2: CGPoint(x: 11.6, y: 14.75))
+    hood.addCurve(to: CGPoint(x: 6.7, y: 11),
+                  control1: CGPoint(x: 8.7, y: 14.7), control2: CGPoint(x: 6.7, y: 13.3))
+    hood.addCurve(to: CGPoint(x: 11.3, y: 6.9),
+                  control1: CGPoint(x: 6.7, y: 8.6), control2: CGPoint(x: 8.8, y: 6.9))
+    hood.addCurve(to: CGPoint(x: 13.4, y: 8.2),
+                  control1: CGPoint(x: 12.2, y: 6.9), control2: CGPoint(x: 12.9, y: 7.5))
+    hood.addCurve(to: CGPoint(x: 14.1, y: 8),
+                  control1: CGPoint(x: 13.7, y: 8.6), control2: CGPoint(x: 14.35, y: 8.5))
+    hood.closeSubpath()
 
-    let head = NSBezierPath()
-    head.move(to: .init(x: 13.45, y: 8.2))
-    head.curve(to: .init(x: 7.55, y: 4.2),
-               controlPoint1: .init(x: 12.3, y: 5.4), controlPoint2: .init(x: 10.0, y: 4.2))
-    head.curve(to: .init(x: 1.6, y: 10.75),
-               controlPoint1: .init(x: 4.05, y: 4.2), controlPoint2: .init(x: 1.6, y: 7.1))
-    head.curve(to: .init(x: 7.65, y: 16.8),
-               controlPoint1: .init(x: 1.6, y: 14.4), controlPoint2: .init(x: 4.3, y: 16.8))
-    head.curve(to: .init(x: 12.25, y: 15.7),
-               controlPoint1: .init(x: 9.7, y: 16.8), controlPoint2: .init(x: 11.25, y: 16.3))
-    head.curve(to: .init(x: 11.45, y: 14.8),
-               controlPoint1: .init(x: 12.45, y: 15.4), controlPoint2: .init(x: 12.0, y: 14.75))
-    head.curve(to: .init(x: 4.8, y: 10.75),
-               controlPoint1: .init(x: 7.8, y: 15.15), controlPoint2: .init(x: 4.8, y: 13.5))
-    head.curve(to: .init(x: 12.75, y: 8.3),
-               controlPoint1: .init(x: 4.8, y: 7.45), controlPoint2: .init(x: 8.95, y: 6.1))
-    head.curve(to: .init(x: 13.5, y: 8.2),
-               controlPoint1: .init(x: 13.15, y: 8.5), controlPoint2: .init(x: 13.6, y: 8.45))
-    head.close()
-    head.fill()
+    let upper = CGMutablePath()
+    upper.move(to: CGPoint(x: 13.05, y: 9.6))
+    upper.addCurve(to: CGPoint(x: 16.55, y: 12.2),
+                   control1: CGPoint(x: 14.75, y: 8.9), control2: CGPoint(x: 16.65, y: 10))
+    upper.addCurve(to: CGPoint(x: 15.55, y: 12.6),
+                   control1: CGPoint(x: 16.5, y: 12.9), control2: CGPoint(x: 15.95, y: 13))
+    upper.addCurve(to: CGPoint(x: 13.15, y: 11.9),
+                   control1: CGPoint(x: 14.85, y: 12), control2: CGPoint(x: 14.05, y: 11.8))
+    upper.addCurve(to: CGPoint(x: 13.05, y: 9.6),
+                   control1: CGPoint(x: 12.55, y: 11.3), control2: CGPoint(x: 12.45, y: 10.1))
+    upper.closeSubpath()
+    let lower = CGMutablePath()
+    lower.move(to: CGPoint(x: 12.85, y: 12.8))
+    lower.addCurve(to: CGPoint(x: 14.55, y: 13.3),
+                   control1: CGPoint(x: 13.55, y: 12.7), control2: CGPoint(x: 14.15, y: 12.9))
+    lower.addCurve(to: CGPoint(x: 13.05, y: 14.1),
+                   control1: CGPoint(x: 14.35, y: 14), control2: CGPoint(x: 13.65, y: 14.3))
+    lower.addCurve(to: CGPoint(x: 12.85, y: 12.8),
+                   control1: CGPoint(x: 12.65, y: 13.8), control2: CGPoint(x: 12.65, y: 13.2))
+    lower.closeSubpath()
 
-    NSBezierPath(ovalIn: NSRect(x: 6.2, y: 9.3, width: 1.95, height: 2.45)).fill()
-    NSBezierPath(ovalIn: NSRect(x: 9.55, y: 9.45, width: 1.65, height: 2.1)).fill()
+    // Isolated layer: `.clear` gaps cut only the ink, never the card underneath.
+    ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+    let ink = CGColor(srgbRed: 0.11, green: 0.105, blue: 0.10, alpha: 1.0)
+    ctx.setFillColor(ink)
+    ctx.setStrokeColor(ink)
+    ctx.setLineCap(.round)
+    ctx.setLineJoin(.round)
+    for path in [crest, hood] {
+        ctx.addPath(path)
+        ctx.fillPath()
+    }
+    ctx.setBlendMode(.clear)
+    for (path, gap) in [(upper, 1.5), (lower, 1.1)] as [(CGPath, CGFloat)] {
+        ctx.setLineWidth(gap)
+        ctx.addPath(path)
+        ctx.strokePath()
+    }
+    ctx.setBlendMode(.normal)
+    for path in [upper, lower] {
+        ctx.addPath(path)
+        ctx.fillPath()
+    }
+    ctx.fillEllipse(in: CGRect(x: 8.2, y: 8.95, width: 3.4, height: 3.9))
+    ctx.setBlendMode(.clear)
+    ctx.fillEllipse(in: CGRect(x: 9.85, y: 9.55, width: 1.1, height: 1.2))
+    ctx.setBlendMode(.normal)
+    ctx.endTransparencyLayer()
 
-    let upperBill = NSBezierPath()
-    upperBill.move(to: .init(x: 12.8, y: 9.0))
-    upperBill.curve(to: .init(x: 16.5, y: 14.2),
-                    controlPoint1: .init(x: 16.0, y: 8.75), controlPoint2: .init(x: 17.35, y: 11.55))
-    upperBill.curve(to: .init(x: 12.3, y: 12.0),
-                    controlPoint1: .init(x: 15.2, y: 12.55), controlPoint2: .init(x: 13.6, y: 12.0))
-    upperBill.curve(to: .init(x: 12.8, y: 9.0),
-                    controlPoint1: .init(x: 12.25, y: 10.75), controlPoint2: .init(x: 12.4, y: 9.45))
-    upperBill.close()
-    upperBill.fill()
-
-    let lowerBill = NSBezierPath()
-    lowerBill.move(to: .init(x: 12.2, y: 12.9))
-    lowerBill.curve(to: .init(x: 14.55, y: 13.85),
-                    controlPoint1: .init(x: 13.1, y: 12.95), controlPoint2: .init(x: 13.9, y: 13.35))
-    lowerBill.curve(to: .init(x: 12.6, y: 14.75),
-                    controlPoint1: .init(x: 14.25, y: 14.65), controlPoint2: .init(x: 13.35, y: 14.85))
-    lowerBill.curve(to: .init(x: 12.2, y: 12.9),
-                    controlPoint1: .init(x: 12.2, y: 14.4), controlPoint2: .init(x: 12.05, y: 13.5))
-    lowerBill.close()
-    lowerBill.fill()
+    // Cockatiel blush on the cheek.
+    ctx.setFillColor(CGColor(srgbRed: 0.97, green: 0.55, blue: 0.25, alpha: 0.5))
+    ctx.fillEllipse(in: CGRect(x: 8.75, y: 13, width: 1.9, height: 1.1))
 
     ctx.restoreGState()
     return rep

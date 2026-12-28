@@ -17,8 +17,6 @@ final class IconTests: XCTestCase {
         for rep in reps {
             XCTAssertEqual(rep.size, icon.size, label)
             let side = rep.pixelsWide
-            // 健康态 1x 第 0 帧底边有轻微抗锯齿；其余位图四边必须完全透明。
-            let limit = severity == .healthy && frame == 0 && side == 18 ? 32 : 0
             var opaque = 0
             retina.removeAll()
             for y in 0..<side {
@@ -27,7 +25,7 @@ final class IconTests: XCTestCase {
                     rep.getPixel(&pixel, atX: x, y: y)
                     if pixel[3] > 128 { opaque += 1 }
                     if x == 0 || x == side - 1 || y == 0 || y == side - 1 {
-                        XCTAssertLessThanOrEqual(pixel[3], limit, "Clipped border pixel at (\(x), \(y)) \(side)px \(label)")
+                        XCTAssertEqual(pixel[3], 0, "Clipped border pixel at (\(x), \(y)) \(side)px \(label)")
                     }
                     retina.append(contentsOf: pixel.map { UInt8(clamping: $0) })
                 }
@@ -40,15 +38,27 @@ final class IconTests: XCTestCase {
 
     func testEverySeverityHasSixDistinctBitmapFrames() throws {
         var all = Set<Data>()
-        for severity in [Severity.healthy, .warning, .critical] {
-            let frames = try Set((0..<SystemMetrics.nodFrameCount).map { try pixels($0, severity) })
-            XCTAssertEqual(frames.count, 6, "\(severity)")
+        for (severity, blink) in [(Severity.healthy, false), (.healthy, true), (.warning, false), (.critical, false)] {
+            let frames = try Set((0..<SystemMetrics.nodFrameCount).map { try pixels($0, severity, blink: blink) })
+            XCTAssertEqual(frames.count, 6, "\(severity) blink=\(blink)")
             all.formUnion(frames)
         }
-        all.insert(try pixels(0, .healthy, blink: true))
-        XCTAssertEqual(all.count, 19)
+        XCTAssertEqual(all.count, 24)
         // 告警态不眨眼。
         XCTAssertEqual(try pixels(0, .warning, blink: true), try pixels(0, .warning))
         XCTAssertEqual(try pixels(0, .critical, blink: true), try pixels(0, .critical))
+    }
+
+    /// 警告与严重是两套表情和符号，不只是换色：只比较 alpha，忽略颜色。
+    func testWarningAndCriticalDifferInShape() throws {
+        func alphas(_ frame: Int, _ severity: Severity) throws -> [Int] {
+            let data = try pixels(frame, severity)
+            return stride(from: 3, to: data.count, by: 4).map { Int(data[$0]) }
+        }
+        for frame in 0..<SystemMetrics.nodFrameCount {
+            let changed = try zip(alphas(frame, .warning), alphas(frame, .critical)).filter { abs($0 - $1) > 128 }.count
+            // 36×36 位图中至少 5% 的像素由实变空或由空变实。
+            XCTAssertGreaterThan(changed, 36 * 36 / 20, "frame=\(frame)")
+        }
     }
 }
