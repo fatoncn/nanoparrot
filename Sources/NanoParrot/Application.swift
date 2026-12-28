@@ -9,6 +9,7 @@ enum ProxyChoice: String, CaseIterable {
 @MainActor
 final class LiveMetrics: ObservableObject {
     private(set) var current = SystemMetrics()
+    private let diskSampler = DiskSampler()
     private(set) var expandedMetrics: Set<String> = []
     private(set) var isPopoverVisible = false
     private var lastProcessSampleAt = -Double.infinity
@@ -48,6 +49,7 @@ final class LiveMetrics: ObservableObject {
     func sample(publish: Bool, recordAlert: Bool = true) {
         if publish { objectWillChange.send() }
         current.sample(recordAlert: recordAlert)
+        refreshDisk(ifOlderThan: 15)
         guard publish else { return }
         let incCPU = expandedMetrics.contains("cpu")
         let incMem = expandedMetrics.contains("memory")
@@ -107,23 +109,21 @@ final class LiveMetrics: ObservableObject {
     }
 
     private func syncExpandedSampling(targets: Set<String>, didSend: Bool) {
-        var sent = didSend
-        func willMutate() {
-            if !sent {
-                objectWillChange.send()
-                sent = true
-            }
-        }
-        if targets.contains("disk") && current.secondsSinceLastDiskSample > 3 {
-            willMutate()
-            current.refreshDiskNow()
-        }
+        if targets.contains("disk") { refreshDisk(ifOlderThan: 3) }
         if targets.contains("cpu") || targets.contains("memory") {
-            willMutate()
+            if !didSend { objectWillChange.send() }
             sampleProcessesNow()
             if targets.contains("cpu") && !current.cpuProcessesReady {
                 scheduleCPUWarmup()
             }
+        }
+    }
+
+    private func refreshDisk(ifOlderThan age: TimeInterval) {
+        diskSampler.refresh(ifOlderThan: age) { [weak self] snapshot in
+            guard let self else { return }
+            if self.isPopoverVisible { self.objectWillChange.send() }
+            self.current.applyDisk(snapshot)
         }
     }
 
@@ -322,16 +322,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let monitor = Monitor()
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let popover = NSPopover()
-    private let frames = (0..<SystemMetrics.nodFrameCount).map { ParrotIconRenderer.image(frame: $0, severity: .healthy) }
+    private let healthyFrames = AppDelegate.nodFrames(.healthy)
+    private let warningFrames = AppDelegate.nodFrames(.warning)
+    private let criticalFrames = AppDelegate.nodFrames(.critical)
     private let blink = ParrotIconRenderer.image(frame: 0, severity: .healthy, blink: true)
-    private let warning = ParrotIconRenderer.image(frame: 0, severity: .warning)
-    private let critical = ParrotIconRenderer.image(frame: 0, severity: .critical)
-    private var frame = 0
-    private var nextBlink = Date().addingTimeInterval(5)
-    private var lastFrameAt = Date.distantPast
-    private var showingBlink = false
+    private var animator = NodAnimator(now: ProcessInfo.processInfo.systemUptime)
     private var animation: Timer?
-    private var lastSeverity: Severity?
     private var checkingUpdate = false
     private var wakeObserver: NSObjectProtocol?
     private var globalClickMonitor: Any?
@@ -402,17 +398,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
+    private static func nodFrames(_ severity: Severity) -> [NSImage] {
+        (0..<SystemMetrics.nodFrameCount).map { ParrotIconRenderer.image(frame: $0, severity: severity) }
+    }
+
     private func preemptAnimationIfNeeded() {
-        guard NetworkVerdict(monitor.readings, system: monitor.metrics.systemAlert).severity == .healthy,
-              !showingBlink, let timer = animation, timer.isValid else { return }
-        let now = Date()
-        guard let delay = SystemMetrics.preemptedDelay(
-            elapsed: now.timeIntervalSince(lastFrameAt),
-            remaining: timer.fireDate.timeIntervalSince(now),
-            targetInterval: 1 / SystemMetrics.fps(cpu: monitor.metrics.cpu)
-        ) else { return }
-        if delay <= 0 { timer.invalidate(); animate() }
-        else { scheduleAnimation(after: delay, from: now) }
+        guard let delay = animator.preempt(now: ProcessInfo.processInfo.systemUptime, cpu: monitor.metrics.cpu)
+        else { return }
+        if delay <= 0 { animate() } else { scheduleAnimation(after: delay) }
     }
 
     private func updateTitle(system: SystemAlert?) {
@@ -430,34 +423,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         updateTitle(system: system)
         let tip = verdict.detail.isEmpty ? "NanoParrot" : verdict.detail
         if item.button?.toolTip != tip { item.button?.toolTip = tip }
-        guard verdict.severity != lastSeverity else { return }
-        lastSeverity = verdict.severity
-        animation?.invalidate()
-        animation = nil
-        showingBlink = false
-        switch verdict.severity {
-        case .critical: item.button?.image = critical
-        case .warning: item.button?.image = warning
-        case .healthy: animate()
+        if animator.setSeverity(verdict.severity) { showFrame() }
+        // 定时器从未启动或意外失效时在此恢复。
+        if animation?.isValid != true { animate() }
+    }
+
+    private func showFrame() {
+        let frames = switch animator.severity {
+        case .critical: criticalFrames
+        case .warning: warningFrames
+        case .healthy, nil: healthyFrames
         }
+        item.button?.image = animator.showingBlink ? blink : frames[animator.frame]
     }
 
     @objc private func animate() {
-        let now = Date()
-        let blinking = now >= nextBlink
-        showingBlink = blinking
-        lastFrameAt = now
-        item.button?.image = blinking ? blink : frames[frame]
-        if blinking { nextBlink = now.addingTimeInterval(.random(in: 5...10)) }
-        else { frame = (frame + 1) % frames.count }
-        let delay = blinking ? 0.11 : 1 / SystemMetrics.fps(cpu: monitor.metrics.cpu)
-        scheduleAnimation(after: delay, from: now)
+        let delay = animator.advance(now: ProcessInfo.processInfo.systemUptime, cpu: monitor.metrics.cpu)
+        showFrame()
+        scheduleAnimation(after: delay)
     }
 
-    private func scheduleAnimation(after delay: Double, from now: Date) {
+    private func scheduleAnimation(after delay: TimeInterval) {
         animation?.invalidate()
         let timer = Timer(timeInterval: delay, target: self, selector: #selector(animate), userInfo: nil, repeats: false)
-        timer.fireDate = now.addingTimeInterval(delay)
         timer.tolerance = min(0.05, delay * 0.1)
         animation = timer
         RunLoop.main.add(timer, forMode: .common)

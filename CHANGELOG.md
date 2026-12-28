@@ -4,6 +4,17 @@
 
 日志格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
 
+## [0.1.2] - 2026-12-28
+
+### 修复
+
+- **繁忙时鹦鹉不再静止**：此前 CPU 持续满载、内存压力严重或网络异常触发告警后，菜单栏鹦鹉会停在一张静态图上。现在告警态保留橙 / 红配色、炸毛冠羽与大圆眼，同时继续按 CPU 负载以 `1–30 FPS` 点头，负载飙升时同样立即提速；动画计时改用单调时钟，不受系统时间调整影响，定时器意外失效时会自动恢复。
+
+### 优化
+
+- **图标预栅格化**：各状态的点头帧在启动时一次画成 `1x` / `2x` 位图，换帧时直接贴图，不再反复矢量绘制。
+- **磁盘异步采样**：硬盘容量查询移到后台队列，不再阻塞界面；磁盘响应慢时不会堆积查询。
+
 ## [0.1.1] - 2026-12-27
 
 ### 新增
@@ -36,5 +47,6 @@
 - **故障层自动定位与顺滑交互**：当当前最高优先级告警归因于某网络层时，点开弹窗自动切换至该故障层；点击弹窗外部区域或切换前台应用自动收起弹窗；内联无下拉框设置条支持修改直连目标、代理模式与 `SMAppService` 登录时自启，底栏展示当前版本号。
 - **通用二进制发行包与自动发版流程**：新增正式圆角应用图标 `AppIcon.icns`、`VERSION` 单一版本真源、`./scripts/build-app.sh --universal`（同时包含 `arm64` 与 `x86_64` 的 macOS Universal `.zip` 与 `.sha256` 校验文件）以及基于 Git Tag 的 GitHub Release 自动打包发布工作流。
 
+[0.1.2]: https://github.com/fatoncn/nanoparrot/releases/tag/v0.1.2
 [0.1.1]: https://github.com/fatoncn/nanoparrot/releases/tag/v0.1.1
 [0.1.0]: https://github.com/fatoncn/nanoparrot/releases/tag/v0.1.0

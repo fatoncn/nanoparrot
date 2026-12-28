@@ -3,45 +3,52 @@ import XCTest
 @testable import NanoParrotCore
 
 final class IconTests: XCTestCase {
-    func testDistinctRetinaFrames() throws {
-        var frames = Set<Data>()
-        func draw(_ frame: Int, _ severity: Severity, blink: Bool = false) throws {
-            let icon = ParrotIconRenderer.image(frame: frame, severity: severity, blink: blink)
-            XCTAssertEqual(icon.size, NSSize(width: 18, height: 18))
-            XCTAssertEqual(icon.isTemplate, severity == .healthy)
-            let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 36, pixelsHigh: 36,
-                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
-                bytesPerRow: 0, bitsPerPixel: 0))
-            bitmap.size = icon.size
-            NSGraphicsContext.saveGraphicsState()
-            defer { NSGraphicsContext.restoreGraphicsState() }
-            NSGraphicsContext.current = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: bitmap))
-            icon.draw(in: NSRect(origin: .zero, size: icon.size))
-            let data = try XCTUnwrap(bitmap.bitmapData)
-            let rowStride = bitmap.bytesPerRow
+    /// 校验图像只含 1x / 2x 位图、四边无残留像素，并返回 2x 像素数据。
+    private func pixels(_ frame: Int, _ severity: Severity, blink: Bool = false) throws -> Data {
+        let label = "frame=\(frame) severity=\(severity) blink=\(blink)"
+        let icon = ParrotIconRenderer.image(frame: frame, severity: severity, blink: blink)
+        XCTAssertEqual(icon.size, NSSize(width: 18, height: 18))
+        XCTAssertEqual(icon.isTemplate, severity == .healthy, label)
+        let reps = icon.representations.compactMap { $0 as? NSBitmapImageRep }
+        XCTAssertEqual(reps.count, icon.representations.count, "Lazy representation in \(label)")
+        XCTAssertEqual(reps.map(\.pixelsWide), [18, 36], label)
+        XCTAssertEqual(reps.map(\.pixelsHigh), [18, 36], label)
+        var retina = Data()
+        for rep in reps {
+            XCTAssertEqual(rep.size, icon.size, label)
+            let side = rep.pixelsWide
+            // 健康态 1x 第 0 帧底边有轻微抗锯齿；其余位图四边必须完全透明。
+            let limit = severity == .healthy && frame == 0 && side == 18 ? 32 : 0
             var opaque = 0
-            var rawPixels = Data(capacity: 36 * 36 * 4)
-            for y in 0..<36 {
-                for x in 0..<36 {
-                    let offset = y * rowStride + x * 4
-                    let alpha = data[offset + 3]
-                    if alpha > 128 { opaque += 1 }
-                    if x == 0 || x == 35 || y == 0 || y == 35 {
-                        XCTAssertLessThanOrEqual(alpha, 32, "Clipped border pixel at (\(x), \(y)) frame=\(frame) severity=\(severity) blink=\(blink)")
+            retina.removeAll()
+            for y in 0..<side {
+                for x in 0..<side {
+                    var pixel = [Int](repeating: 0, count: 4)
+                    rep.getPixel(&pixel, atX: x, y: y)
+                    if pixel[3] > 128 { opaque += 1 }
+                    if x == 0 || x == side - 1 || y == 0 || y == side - 1 {
+                        XCTAssertLessThanOrEqual(pixel[3], limit, "Clipped border pixel at (\(x), \(y)) \(side)px \(label)")
                     }
-                    rawPixels.append(data[offset])
-                    rawPixels.append(data[offset + 1])
-                    rawPixels.append(data[offset + 2])
-                    rawPixels.append(alpha)
+                    retina.append(contentsOf: pixel.map { UInt8(clamping: $0) })
                 }
             }
-            XCTAssertTrue((300...900).contains(opaque), "Unexpected opaque pixel count \(opaque)")
-            frames.insert(rawPixels)
+            let area = side * side
+            XCTAssertTrue((area * 23 / 100...area * 70 / 100).contains(opaque), "Unexpected opaque count \(opaque) \(label)")
         }
-        for i in 0..<6 { try draw(i, .healthy) }
-        try draw(0, .healthy, blink: true)
-        try draw(0, .warning)
-        try draw(0, .critical)
-        XCTAssertEqual(frames.count, 9)
+        return retina
+    }
+
+    func testEverySeverityHasSixDistinctBitmapFrames() throws {
+        var all = Set<Data>()
+        for severity in [Severity.healthy, .warning, .critical] {
+            let frames = try Set((0..<SystemMetrics.nodFrameCount).map { try pixels($0, severity) })
+            XCTAssertEqual(frames.count, 6, "\(severity)")
+            all.formUnion(frames)
+        }
+        all.insert(try pixels(0, .healthy, blink: true))
+        XCTAssertEqual(all.count, 19)
+        // 告警态不眨眼。
+        XCTAssertEqual(try pixels(0, .warning, blink: true), try pixels(0, .warning))
+        XCTAssertEqual(try pixels(0, .critical, blink: true), try pixels(0, .critical))
     }
 }
