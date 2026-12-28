@@ -21,24 +21,79 @@ public struct SemVer: Comparable, Equatable, Sendable, CustomStringConvertible {
     }
 }
 
-public struct AvailableUpdate: Equatable, Sendable { public let version: SemVer, url: URL }
+public struct AvailableUpdate: Equatable, Sendable {
+    public let version: SemVer
+    public let url: URL
+    public let archiveURL: URL?
+    public let signatureURL: URL?
+
+    public var canSelfUpdate: Bool { archiveURL != nil && signatureURL != nil }
+
+    public init(version: SemVer, url: URL, archiveURL: URL? = nil, signatureURL: URL? = nil) {
+        self.version = version
+        self.url = url
+        self.archiveURL = archiveURL
+        self.signatureURL = signatureURL
+    }
+}
+
+public enum UpdateCheckOutcome: Equatable, Sendable {
+    case upToDate
+    case updateAvailable(AvailableUpdate)
+    case failed
+}
 
 public enum UpdateChecker {
+    public static let fallbackVersion = SemVer(major: 0, minor: 2, patch: 0)
     public static let lastPromptAtKey = "NanoParrotLastUpdatePromptAt"
     public static let promptCooldown: TimeInterval = 30 * 24 * 3600
     public static let latestReleaseAPI = URL(string: "https://api.github.com/repos/fatoncn/nanoparrot/releases/latest")!
     public static let allowedURLPrefix = "https://github.com/fatoncn/nanoparrot/releases/tag/"
+    public static let allowedDownloadHosts: Set<String> = [
+        "github.com",
+        "api.github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com"
+    ]
 
-    private struct ReleasePayload: Decodable { let tag_name, html_url: String; let draft, prerelease: Bool }
+    private struct ReleaseAsset: Decodable {
+        let name: String
+        let browser_download_url: String
+    }
+
+    private struct ReleasePayload: Decodable {
+        let tag_name: String
+        let html_url: String
+        let draft: Bool
+        let prerelease: Bool
+        let assets: [ReleaseAsset]?
+    }
+
+    /// Reads the official SemVer from the app bundle Info.plist, returning `nil` if missing, non-official, or non-release.
+    public static func bundleVersion(bundle: Bundle = .main) -> SemVer? {
+        guard bundle.bundleIdentifier == SelfUpdater.expectedBundleIdentifier else { return nil }
+        if let display = (bundle.object(forInfoDictionaryKey: "NanoParrotDisplayVersion") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !display.isEmpty {
+            return SemVer(display)
+        }
+        if let short = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+            return SemVer(short)
+        }
+        return nil
+    }
 
     public static func currentVersion(bundle: Bundle = .main) -> SemVer {
-        for key in ["NanoParrotDisplayVersion", "CFBundleShortVersionString"] {
-            if let raw = bundle.object(forInfoDictionaryKey: key) as? String, let ver = SemVer(raw) { return ver }
-        }
-        return SemVer(major: 0, minor: 1, patch: 2)
+        bundleVersion(bundle: bundle) ?? fallbackVersion
     }
 
     public static func shouldCheck(now: Date = Date(), defaults: UserDefaults = .standard) -> Bool {
+        shouldCheck(now: now, defaults: defaults, ignoreCooldown: false)
+    }
+
+    public static func shouldCheck(
+        now: Date = Date(), defaults: UserDefaults = .standard, ignoreCooldown: Bool
+    ) -> Bool {
+        if ignoreCooldown { return true }
         let nowTs = now.timeIntervalSince1970
         let last = (defaults.object(forKey: lastPromptAtKey) as? NSNumber)?.doubleValue
         if let last, last.isFinite, last > 0, nowTs < last {
@@ -56,6 +111,7 @@ public enum UpdateChecker {
     public static func recordPrompt(at now: Date = Date(), defaults: UserDefaults = .standard) {
         defaults.set(now.timeIntervalSince1970, forKey: lastPromptAtKey)
     }
+
     public static func validatedReleaseURL(_ raw: String) -> URL? {
         let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let tagPath = "/fatoncn/nanoparrot/releases/tag/"
@@ -66,11 +122,58 @@ public enum UpdateChecker {
         let tag = c.path.dropFirst(tagPath.count)
         return (!tag.isEmpty && !tag.contains("/")) ? c.url : nil
     }
+
+    public static func validatedDownloadURL(_ raw: String) -> URL? {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty,
+              let c = URLComponents(string: clean),
+              c.scheme?.lowercased() == "https",
+              let host = c.host?.lowercased(),
+              allowedDownloadHosts.contains(host),
+              c.user == nil, c.password == nil, c.port == nil,
+              !c.path.contains("..") else {
+            return nil
+        }
+        return c.url
+    }
+
+    public static func validatedDownloadURL(_ url: URL) -> URL? {
+        validatedDownloadURL(url.absoluteString)
+    }
+
+    public static func parseUpdateOutcome(data: Data, current: SemVer) -> UpdateCheckOutcome {
+        guard let p = try? JSONDecoder().decode(ReleasePayload.self, from: data) else { return .failed }
+        if p.draft || p.prerelease { return .upToDate }
+        guard let remote = SemVer(p.tag_name),
+              let url = validatedReleaseURL(p.html_url) else { return .failed }
+        guard remote > current else { return .upToDate }
+
+        let tag = p.tag_name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let zipName = "NanoParrot-\(tag)-macos-universal.zip"
+        let sigName = "NanoParrot-\(tag)-macos-universal.zip.sig"
+        var archiveURL: URL?
+        var signatureURL: URL?
+        if let assets = p.assets,
+           let rawZip = assets.first(where: { $0.name == zipName })?.browser_download_url,
+           let rawSig = assets.first(where: { $0.name == sigName })?.browser_download_url,
+           let validZip = validatedDownloadURL(rawZip),
+           let validSig = validatedDownloadURL(rawSig) {
+            archiveURL = validZip
+            signatureURL = validSig
+        }
+        return .updateAvailable(AvailableUpdate(
+            version: remote,
+            url: url,
+            archiveURL: archiveURL,
+            signatureURL: signatureURL
+        ))
+    }
+
     public static func parseAvailableUpdate(data: Data, current: SemVer) -> AvailableUpdate? {
-        guard let p = try? JSONDecoder().decode(ReleasePayload.self, from: data), !p.draft, !p.prerelease,
-              let remote = SemVer(p.tag_name), remote > current,
-              let url = validatedReleaseURL(p.html_url) else { return nil }
-        return AvailableUpdate(version: remote, url: url)
+        if case .updateAvailable(let update) = parseUpdateOutcome(data: data, current: current) {
+            return update
+        }
+        return nil
     }
 
     public static func makeRequest(current: SemVer) -> URLRequest {
@@ -80,23 +183,39 @@ public enum UpdateChecker {
         return req
     }
 
+    public static func fetchUpdateOutcome(
+        current: SemVer, transport: ((URLRequest) async throws -> (Data, URLResponse))? = nil
+    ) async -> UpdateCheckOutcome {
+        let req = makeRequest(current: current)
+        let data: Data
+        if let transport {
+            guard let (body, resp) = try? await transport(req),
+                  (resp as? HTTPURLResponse)?.statusCode == 200 else {
+                return .failed
+            }
+            if let finalURL = resp.url, validatedDownloadURL(finalURL) == nil {
+                return .failed
+            }
+            data = body
+        } else {
+            guard let body = try? await SelfUpdater.downloadData(
+                request: req,
+                maxBytes: 1024 * 1024,
+                timeout: 10
+            ) else {
+                return .failed
+            }
+            data = body
+        }
+        return parseUpdateOutcome(data: data, current: current)
+    }
+
     public static func fetchAvailableUpdate(
         current: SemVer, transport: ((URLRequest) async throws -> (Data, URLResponse))? = nil
     ) async -> AvailableUpdate? {
-        let req = makeRequest(current: current)
-        let pair: (Data, URLResponse)?
-        if let transport { pair = try? await transport(req) }
-        else {
-            let cfg = URLSessionConfiguration.ephemeral
-            cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-            cfg.urlCache = nil
-            cfg.timeoutIntervalForRequest = 10
-            cfg.timeoutIntervalForResource = 10
-            let session = URLSession(configuration: cfg)
-            defer { session.finishTasksAndInvalidate() }
-            pair = try? await session.data(for: req)
+        if case .updateAvailable(let update) = await fetchUpdateOutcome(current: current, transport: transport) {
+            return update
         }
-        guard let (data, resp) = pair, (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-        return parseAvailableUpdate(data: data, current: current)
+        return nil
     }
 }

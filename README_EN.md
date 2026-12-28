@@ -42,21 +42,19 @@
 
 Requires **macOS 14.0 (Sonoma) or later**. Distributed as a native Universal Binary supporting both **Apple Silicon** and **Intel** Macs.
 
-### Option 1: Download Prebuilt Release (Recommended)
+### Option 1: Download the `.pkg` Installer (Recommended, Drag-Free)
 
-1. Download the latest `NanoParrot-v*-macos-universal.zip` and its companion `.sha256` file from the official [**GitHub Releases**](https://github.com/fatoncn/nanoparrot/releases/latest) page, and verify the SHA-256 checksum first:
-
-```sh
-shasum -a 256 -c NanoParrot-v*-macos-universal.zip.sha256
-```
-
-2. Unzip and drag `NanoParrot.app` into `/Applications`.
-3. **First Launch Note**: Release builds use ad-hoc code signing without a paid Apple Developer ID certificate or notarization. When opening a quarantined browser download for the first time, if macOS displays an "unverified developer" or "not opened" prompt, first confirm the archive came from official GitHub Releases and passed `.sha256` verification, then **prefer approving it via System Settings**: open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway** next to NanoParrot (subsequent launches and Login Item startups require no further prompts).
-4. If you prefer Terminal after verifying the official source and `.sha256` checksum, you can launch after clearing extended attributes (note: `xattr -cr /Applications/NanoParrot.app` recursively removes all extended attributes on that app bundle, including the `com.apple.quarantine` download quarantine attribute):
+1. Download the latest **`NanoParrot-v*-macos-universal.pkg`** from the official [**GitHub Releases**](https://github.com/fatoncn/nanoparrot/releases/latest) page and double-click to install directly into `/Applications` and launch silently in the background — no dragging required.
+2. **First-Launch Note for Unnotarized Packages (macOS 15+)**: Release builds use ad-hoc code signing with Hardened Runtime and do not carry a paid Apple Developer ID certificate or notarization. Starting in **macOS 15 (Sequoia)**, Control-click can no longer bypass Gatekeeper: after double-clicking the `.pkg` and dismissing the initial alert, open **System Settings → Privacy & Security**, scroll down, click **Open Anyway** next to the NanoParrot package, and authenticate (approval lasts ~1 hour).
+3. If you prefer Terminal after confirming the official GitHub Releases download, you can remove the quarantine attribute before opening:
 
 ```sh
-xattr -cr /Applications/NanoParrot.app && open /Applications/NanoParrot.app
+xattr -d com.apple.quarantine NanoParrot-v*-macos-universal.pkg && open NanoParrot-v*-macos-universal.pkg
 ```
+
+4. **One-Click In-App Self-Update**: Starting in `v0.2.0`, future updates can be installed directly inside the app via **Settings → 软件更新 → 检查更新** or by clicking **立即更新并重启** on the 30-day reminder alert. NanoParrot downloads the official `.zip` and `.zip.sig` over a credential-free HTTPS session, verifies the raw archive bytes against its built-in Ed25519 public key before extraction, validates bundle structure/symlinks/code signature/version monotonicity, and pre-stages the new bundle before quitting so that any permission or macOS App Management block leaves the running app intact with guidance to use `.pkg` or grant permission in **System Settings → Privacy & Security → App Management**.
+
+> Prefer manual archive installation? Each release also publishes `NanoParrot-v*-macos-universal.zip`, `.zip.sha256`, and `.zip.sig` (`shasum -a 256 -c NanoParrot-v*-macos-universal.zip.sha256`).
 
 ### Option 2: Build from Source
 
@@ -72,7 +70,7 @@ cp -R dist/NanoParrot.app /Applications/
 open /Applications/NanoParrot.app
 ```
 
-To run the unit test suite and package a Universal Binary distribution archive (`.zip` + `.sha256`):
+To run the unit test suite and package a Universal Binary distribution archive (`.zip` + `.sha256` + `.pkg`):
 
 ```sh
 swift test
@@ -93,9 +91,9 @@ swift test
   - Side-by-side latency and health indicators for **LAN**, **ISP**, and **Proxy**, paired with live `en*` download/upload throughput.
   - Flushes independent interval buckets approximately every `15s` into a local SQLite WAL database (never smearing prior sliding-window loss across intervals), retaining `30 days` of local history and rendering multi-window dual-axis trend charts up to `7 days` (`15m / 1h / 24h / 7d`).
   - **Auto-Focus on Faults & Wake Isolation**: Opening the popover automatically switches to the failing network tab whenever the current highest-priority alert is attributed to a network layer; sleep/wake transitions, long sampling gaps, or wall-clock rollbacks automatically reset the corresponding probe windows and alert baselines.
-- **Inline Dropdown-Free Settings & Login Item**
+- **Inline Dropdown-Free Settings, Login Item & Verified Self-Update**
   - Configure menu bar display mode, direct ISP probe host, proxy discovery mode (Auto / Manual HTTP / Off), and `SMAppService` Launch at Login inline; clicking outside or switching apps cleanly dismisses the popover.
-  - Lightweight built-in update reminder checks GitHub Releases in the background and prompts at most once every `30 days` when a newer official release is available (failing silently when offline or rate-limited).
+  - Supports manual "Check for Updates" in Settings and a 30-day automatic update reminder; user-confirmed updates download via credential-free HTTPS, verify Ed25519 signatures before extraction, pre-stage safely before exit, and relaunch cleanly.
 
 ## Probing Mechanics & Alert Thresholds
 
@@ -129,12 +127,15 @@ Menu bar alert tags are fixed to **2–3 characters** and evaluated from highest
   - `VERSION` & `CHANGELOG.md`: Single source of truth for semantic versioning and release notes.
   - `Sources/NanoParrotCore/`: Testable core metrics, 3-layer network prober, SQLite store, alert hysteresis, and vector icon renderer.
   - `Sources/NanoParrot/`: Menu bar app lifecycle (`Application.swift`) and SwiftUI popover (`PopoverView.swift`).
-  - `scripts/generate-icon.swift` & `scripts/build-app.sh`: Native `AppIcon.icns` generator and local / `--universal` app bundler.
-  - `.github/workflows/release.yml`: Tag-driven (`v*`) CI pipeline that validates `VERSION`, runs `swift test`, builds the Universal (`arm64 + x86_64`, `minos 14.0`) `.zip` + `.sha256`, extracts `CHANGELOG.md` notes, and publishes the GitHub Release.
+  - `scripts/generate-icon.swift`, `scripts/sign-release.swift` & `scripts/build-app.sh`: Native `AppIcon.icns` generator, CryptoKit Ed25519 release signer/verifier, and local / `--universal` `.zip` + `.pkg` bundler.
+  - `.github/workflows/release.yml`: Tag-driven (`v*`) CI pipeline that validates `VERSION`, runs `swift test`, builds the Hardened-Runtime Universal (`arm64 + x86_64`, `minos 14.0`) `.zip` + `.sha256` + `.pkg`, signs `.zip.sig` via `RELEASE_SIGNING_PRIVATE_KEY`, extracts `CHANGELOG.md` notes, and publishes the GitHub Release.
 
 ## Privacy, Local Data & Uninstall
 
-- **Zero Telemetry**: NanoParrot contains zero analytics, crash reporters, or cloud sync. All history stays strictly on your Mac.
+- **Zero Telemetry**: NanoParrot contains zero analytics, crash reporters, or cloud sync. All history stays strictly on your Mac. The only outbound network traffic is:
+  - Read-only network health probes to your local gateway, configured direct public host (default `223.5.5.5`), and standard `generate_204` endpoint;
+  - Credential-free read-only checks to the GitHub Releases API (automatic checks run after launch and on a daily cadence while displayed automatic reminder alerts are throttled to at most once every 30 days; manual checks are unrestricted);
+  - User-initiated, credential-free ephemeral HTTPS downloads of signed release archives (`.zip` and `.zip.sig`) restricted strictly to official GitHub release hosts (`github.com`, `api.github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`) — never downloading or installing silently in the background.
 - **Local Paths**:
   - 30-day rolling SQLite history: `~/Library/Application Support/NanoParrot/history.sqlite3`
   - Preferences: `~/Library/Preferences/com.fatoncn.nanoparrot.plist`
@@ -150,7 +151,7 @@ defaults delete com.fatoncn.nanoparrot 2>/dev/null || true
 
 - **ICMP Filtering**: LAN and ISP probes rely on single-packet ICMP (`ping`). Networks or hosts blocking ICMP echo requests will report as disconnected; switch the direct target in Settings (e.g. `1.1.1.1`) if needed.
 - **TUN Routing & PAC Scripts**: Global TUN virtual interfaces that take over the default route without exposing a standard IPv4 gateway address may cause the LAN gateway layer to show as unavailable. Auto proxy mode reads explicit HTTP/HTTPS/SOCKS proxy settings from `SCDynamicStore` and does not evaluate PAC JavaScript files (configure Manual HTTP proxy in Settings if using PAC-only).
-- **Ad-hoc Signing & First-Launch Prompt**: Release bundles are signed ad-hoc; if Gatekeeper prompts on first launch of a downloaded archive, verify the `.sha256` checksum from official GitHub Releases first and approve via **System Settings → Privacy & Security → Open Anyway** (or clear the bundle's extended attributes with `xattr -cr` as shown above).
+- **Ad-hoc Signing & First-Launch Prompt**: Release packages use ad-hoc code signing without notarization. On macOS 15+, opening a browser-downloaded `.pkg` or `.zip` for the first time requires approval via **System Settings → Privacy & Security → Open Anyway** (or `xattr -d com.apple.quarantine` after confirming the official source). In-app self-updates independently verify release authenticity and integrity via the built-in Ed25519 public key.
 - **UI Localization**: Current in-app UI labels and 2–3 character menu bar alert tags are in concise Simplified Chinese.
 
 ## License

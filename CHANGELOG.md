@@ -4,6 +4,21 @@
 
 日志格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
 
+## [0.2.0] - 2026-12-28
+
+### 新增
+
+- **应用内 Ed25519 验签一键自更新**：支持在设置面板手动点击「检查更新」（不受 30 天冷却限制）并内联展示检查与更新状态，30 天自动提醒弹窗主按钮升级为「立即更新并重启」（保留「前往下载页」与「稍后」）。
+  - 全程采用无凭据 `ephemeral` 会话下载，限制单包体积上限并严格校验每次 HTTPS 重定向命中 GitHub 官方发布域名白名单；
+  - 解压前使用编译内置 Ed25519 公钥校验 `.zip` 原始字节签名，随后在 `0700` 临时目录解压并逐项校验顶层目录结构、零软链接/特殊文件、全架构 `codesign`、Bundle ID、非预发布包及严格版本递增；
+  - 退出前先在目标应用同目录暂存新包并二次验签，若遇目录不可写或 macOS「App 管理」权限拦截则立即清理并保持当前应用继续运行，同时提示前往下载 `.pkg` 或在系统设置授权；暂存通过后由最小干净环境的独立脚本等待旧进程优雅退出后执行同目录暂存替换，移动替换失败自动回滚、重启请求失败自动重试并保留旧包备份；新版启动后在后台异步将遗留旧包移入废纸篓。
+- **`.pkg` 免拖拽通用安装包**：发行包新增 `NanoParrot-v*-macos-universal.pkg`（支持 `arm64 + x86_64`、`macOS 14.0+`），禁用重定位以避免误覆盖开发目录副本；安装前按完整路径平滑停止旧进程，安装后将应用包归属当前桌面用户（常规 `/Applications` 场景下后续应用内自更新可免管理员授权；若父目录不可写或被 macOS「App 管理」拦截，仍保持运行并提示下载 `.pkg`），并在确认旧实例已退出后后台静默启动不抢焦点；应用构建同步启用 Hardened Runtime（`--options runtime`）。
+- **离线发版签名工具**：新增 `scripts/sign-release.swift`，仅从标准输入读取私钥并校验公钥一致性后对 `.zip` 原始字节生成与自验 `.zip.sig`，集成至 GitHub Actions Release 工作流并加入已签名资产防覆盖护栏。
+
+### 优化
+
+- **优雅响应 `SIGTERM`**：应用内通过 `DispatchSource` 监听 `SIGTERM` 并转调 `NSApp.terminate(nil)`，确保安装器升级或系统终止时平稳退出。
+
 ## [0.1.2] - 2026-12-28
 
 ### 修复
@@ -47,6 +62,7 @@
 - **故障层自动定位与顺滑交互**：当当前最高优先级告警归因于某网络层时，点开弹窗自动切换至该故障层；点击弹窗外部区域或切换前台应用自动收起弹窗；内联无下拉框设置条支持修改直连目标、代理模式与 `SMAppService` 登录时自启，底栏展示当前版本号。
 - **通用二进制发行包与自动发版流程**：新增正式圆角应用图标 `AppIcon.icns`、`VERSION` 单一版本真源、`./scripts/build-app.sh --universal`（同时包含 `arm64` 与 `x86_64` 的 macOS Universal `.zip` 与 `.sha256` 校验文件）以及基于 Git Tag 的 GitHub Release 自动打包发布工作流。
 
+[0.2.0]: https://github.com/fatoncn/nanoparrot/releases/tag/v0.2.0
 [0.1.2]: https://github.com/fatoncn/nanoparrot/releases/tag/v0.1.2
 [0.1.1]: https://github.com/fatoncn/nanoparrot/releases/tag/v0.1.1
 [0.1.0]: https://github.com/fatoncn/nanoparrot/releases/tag/v0.1.0

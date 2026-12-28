@@ -42,21 +42,19 @@
 
 支持 **macOS 14.0（Sonoma）及更高版本**，原生通用二进制同时兼容 **Apple Silicon（M 系列）与 Intel** 芯片。
 
-### 方式一：直接下载安装包（推荐，免编译）
+### 方式一：下载 `.pkg` 免拖拽安装包（推荐，首次安装免编译）
 
-1. 前往官方 [**GitHub Releases**](https://github.com/fatoncn/nanoparrot/releases/latest) 下载最新版本的 `NanoParrot-v*-macos-universal.zip` 与同名 `.sha256` 校验文件，并在下载目录核对 SHA-256 校验和确认来源完整一致：
-
-```sh
-shasum -a 256 -c NanoParrot-v*-macos-universal.zip.sha256
-```
-
-2. 解压后将 `NanoParrot.app` 拖入 `/Applications`（**应用程序**）目录。
-3. **首次启动说明**：开源发行包采用本地临时签名（Ad-hoc Signing），未购买付费 Apple Developer ID 证书与公证（Notarization）。浏览器下载带有隔离标记（Quarantine）的应用首次双击时，若 macOS 提示「未打开」或「无法验证开发者」，请先确认安装包来自官方 GitHub Releases 且 `.sha256` 校验通过，随后**优先推荐在系统设置中放行**：前往「**系统设置 → 隐私与安全性**」滑到底部，点击 NanoParrot 右侧的「**仍要打开**」（首次放行后，后续启动与开机自启均无需重复操作）。
-4. 若确认官方来源与 `.sha256` 校验无误后更习惯终端操作，也可手动移除应用包扩展属性后启动（注意：`xattr -cr /Applications/NanoParrot.app` 会递归清除该应用包上的全部扩展属性，含浏览器下载附加的 `com.apple.quarantine` 隔离属性）：
+1. 前往官方 [**GitHub Releases**](https://github.com/fatoncn/nanoparrot/releases/latest) 下载最新版本的 **`NanoParrot-v*-macos-universal.pkg`**，双击按向导即可自动安装到 `/Applications` 并后台静默启动，无需手动拖拽文件。
+2. **首次打开未公证包说明（macOS 15+ 必读）**：开源发行包采用本地临时签名（Ad-hoc Signing）与 Hardened Runtime，未购买付费 Apple Developer ID 证书与公证（Notarization）。在 **macOS 15（Sequoia）及更高版本** 上，系统不再支持右键「打开」绕过 Gatekeeper：双击 `.pkg` 弹出未验证开发者提示后，请先点击「完成」，随后前往「**系统设置 → 隐私与安全性**」滑到底部，点击 NanoParrot 安装包右侧的「**仍要打开**」并输入登录密码放行（约 1 小时内有效）。
+3. 如偏好终端放行，确认来自官方 GitHub Releases 后可移除隔离标记再打开：
 
 ```sh
-xattr -cr /Applications/NanoParrot.app && open /Applications/NanoParrot.app
+xattr -d com.apple.quarantine NanoParrot-v*-macos-universal.pkg && open NanoParrot-v*-macos-universal.pkg
 ```
+
+4. **后续一键自更新**：自 `v0.2.0` 起，无需再手动下载安装。可在弹窗「**设置 → 软件更新 → 检查更新**」手动检查，或在 30 天提醒弹窗中点击「**立即更新并重启**」——应用会在解压前使用内置 Ed25519 公钥对官方 `.zip` 与 `.zip.sig` 验签，完成包结构与代码签名校验并预暂存后再平滑替换重启。若因目录权限或 macOS「App 管理」权限受阻，应用会保持运行并引导下载 `.pkg` 或前往「**系统设置 → 隐私与安全性 → App 管理**」授权。
+
+> 如偏好绿色压缩包手动安装，Releases 亦同时提供 `NanoParrot-v*-macos-universal.zip`、`.zip.sha256` 与 `.zip.sig`（可执行 `shasum -a 256 -c NanoParrot-v*-macos-universal.zip.sha256` 校验后解压拖入 `/Applications`）。
 
 ### 方式二：从源码编译安装
 
@@ -72,7 +70,7 @@ cp -R dist/NanoParrot.app /Applications/
 open /Applications/NanoParrot.app
 ```
 
-如需在本机打包与 GitHub Release 一致的双架构通用发行包（`.zip` + `.sha256`）及运行单元测试：
+如需在本机打包与 GitHub Release 一致的双架构通用发行包（`.zip` + `.sha256` + `.pkg`）及运行单元测试：
 
 ```sh
 swift test
@@ -93,9 +91,9 @@ swift test
   - 同一面板并列展示**内网**、**宽带**、**代理**延迟与状态圆点，自动汇总活动 `en*` 网卡实时上下行速率。
   - 每约 `15 秒` 将独立区间样本写入本地 SQLite WAL 数据库（不跨区间重复涂抹滑窗旧丢包），本地自动滚动保留 `30 天` 历史，可查看最长 `7 天`（`15分 / 1小时 / 24小时 / 7天`）的平均延迟（左轴蓝线）与丢包率（右轴红柱）多窗口趋势图。
   - **故障层自动切层与唤醒隔离**：当当前最高优先级告警归因于某一网络层时，点击菜单栏图标打开弹窗会自动切到该故障层；系统睡眠唤醒、长采样间隙或墙钟回拨时，自动重置对应的探测窗口与资源告警基线。
-- **无下拉框顺滑内联设置与开机自启**
+- **无下拉框顺滑内联设置、开机自启与验签一键更新**
   - 全内联分段控件配置菜单栏显示方式、直连探测目标、系统代理模式（自动 / 手动 HTTP / 关闭）与 `SMAppService` 登录时启动；点击弹窗外部或切换前台应用立即收起弹窗。
-  - 内置零依赖轻量后台更新提醒：检测到 GitHub Release 新正式版时每 `30 天` 最多自动弹窗提醒一次，离线或限流自动静默忽略。
+  - 支持在设置面板手动「检查更新」及每 `30 天` 最多一次的自动新版本提醒；用户确认后通过无凭据 HTTPS 下载官方发行包，解压前以内置 Ed25519 公钥验签并做全套安全预检与同目录预暂存，一键平滑替换重启。
 
 ## 三层探测机制与菜单栏告警口径
 
@@ -143,17 +141,21 @@ nanoparrot/
 │   └── NanoParrotTests/            # 采样窗口、告警滞回、SQLite 聚合与图标帧单测
 ├── scripts/
 │   ├── generate-icon.swift         # 原生生成 AppIcon.icns 与高清文档图标
-│   └── build-app.sh                # 本地打包签名与 --universal 通用发行包脚本
-└── .github/workflows/release.yml   # Git Tag 触发的自动化测试与 GitHub Release 工作流
+│   ├── sign-release.swift          # Ed25519 离线发版签名与验签脚本（CryptoKit）
+│   └── build-app.sh                # 本地打包签名与 --universal 通用 .zip / .pkg 构建脚本
+└── .github/workflows/release.yml   # Git Tag 触发的自动化测试、签名与 GitHub Release 工作流
 ```
 
 ### 版本与发版约定
 
-仓库以根目录 `VERSION` 作为唯一版本号真源：`scripts/build-app.sh` 自动从中读取版本号写入 `Info.plist` 并生成 `AppIcon.icns`。维护者更新 `VERSION` 与 `CHANGELOG.md` 并合入 `main` 后，推送匹配的 `vX.Y.Z` 标签（例如 `git tag v0.1.0 && git push origin v0.1.0`），GitHub Actions 即会自动跑通全套单测、构建 `arm64 + x86_64`（`minos 14.0`）通用 `.zip` 与 `.sha256` 校验文件，并提取对应 `CHANGELOG.md` 章节发布 GitHub Release。
+仓库以根目录 `VERSION` 作为唯一版本号真源：`scripts/build-app.sh` 自动从中读取版本号写入 `Info.plist`、启用 Hardened Runtime 签名并生成 `AppIcon.icns`。维护者更新 `VERSION` 与 `CHANGELOG.md` 并合入 `main` 后，推送匹配的 `vX.Y.Z` 标签（例如 `git tag v0.2.0 && git push origin v0.2.0`），GitHub Actions 即会自动跑通全套单测、构建 `arm64 + x86_64`（`minos 14.0`）通用 `.zip` / `.sha256` / `.pkg`、使用 `RELEASE_SIGNING_PRIVATE_KEY` 经 `scripts/sign-release.swift` 生成并自验 `.zip.sig`，并提取对应 `CHANGELOG.md` 章节发布 GitHub Release。
 
 ## 隐私承诺、本地数据与彻底卸载
 
-- **零遥测、零隐私上传**：NanoParrot 不包含任何统计分析 SDK、崩溃上报或云端同步；除向本机默认网关、所选公网直连地址（默认 `223.5.5.5`）、返回 `204` 的标准连通性探针发起只读连通探测，以及满足 30 天门禁时的 GitHub Release 最新版本只读查询外，不发送任何网络请求。
+- **零遥测、零隐私上传**：NanoParrot 不包含任何统计分析 SDK、崩溃上报或云端同步。应用仅在以下明确场景发起网络请求：
+  - 向本机默认网关、所选公网直连地址（默认 `223.5.5.5`）及返回 `204` 的标准连通性探针发起只读网络健康探测；
+  - 满足 `30 天` 冷却或用户手动点击「检查更新」时，向 GitHub Releases API 发起无凭据只读最新版本查询；
+  - 仅在用户主动点击「立即更新」后，通过无凭据 `ephemeral` 会话（限制重定向仅限 `github.com` / `api.github.com` / `objects.githubusercontent.com` / `release-assets.githubusercontent.com`）下载经 Ed25519 签名的发行包与 `.sig` 文件，绝不自动在后台静默下载或安装。
 - **本地存储路径**：
   - 30 天滚动网络采样历史库：`~/Library/Application Support/NanoParrot/history.sqlite3`
   - 界面与探测偏好项：`~/Library/Preferences/com.fatoncn.nanoparrot.plist`
@@ -169,7 +171,7 @@ defaults delete com.fatoncn.nanoparrot 2>/dev/null || true
 
 - **ICMP 路由与防火墙策略**：内网与宽带层基于系统 `ping` 发送单包 ICMP。若所连网络或目标主机禁用了 ICMP 回显，对应层级会提示断开，可在「设置」中将直连目标改为当前网络允许 ping 的公网地址（如 `1.1.1.1`）。
 - **TUN 虚拟网卡与 PAC 自动代理**：当 VPN 或代理客户端开启全局 TUN 模式接管默认路由且未暴露常规 IPv4 网关地址时，内网网关层可能显示无有效路由；代理自动模式读取系统显式配置的 HTTP / HTTPS / SOCKS 代理端口，不执行 PAC 脚本解析（仅使用 PAC 时可在设置中手动填入本地 HTTP 代理端口）。
-- **本地临时签名与首次打开提示**：发行包采用本地临时签名（Ad-hoc Signing），浏览器下载后首次运行若触发系统安全提示，请先核对官方 Releases `.sha256` 校验和，再通过「系统设置 → 隐私与安全性 → 仍要打开」放行（或按上方安装说明用 `xattr -cr` 清除该应用包的扩展属性）。
+- **本地临时签名与首次打开提示**：发行包采用本地临时签名（Ad-hoc Signing）且未公证，macOS 15 及更高版本首次打开浏览器下载的 `.pkg` 或 `.zip` 需前往「系统设置 → 隐私与安全性 → 仍要打开」放行（或核对来源后使用 `xattr -d com.apple.quarantine` 移除隔离标记）。应用内自更新独立采用编译内置的 Ed25519 公钥校验发行包完整性与来源。
 
 ## 开源协议
 
