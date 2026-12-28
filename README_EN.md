@@ -134,7 +134,7 @@ Menu bar alert tags are fixed to **2–3 characters** and evaluated from highest
 
 - **Zero Telemetry**: NanoParrot contains zero analytics, crash reporters, or cloud sync. All history stays strictly on your Mac. The only outbound network traffic is:
   - Read-only network health probes to your local gateway, configured direct public host (default `223.5.5.5`), and standard `generate_204` endpoint;
-  - Credential-free read-only checks to the GitHub Releases API (at most once every 30 days automatically, or on manual click);
+  - Credential-free read-only checks to the GitHub Releases API (automatic checks run after launch and on a daily cadence while displayed automatic reminder alerts are throttled to at most once every 30 days; manual checks are unrestricted);
   - User-initiated, credential-free ephemeral HTTPS downloads of signed release archives (`.zip` and `.zip.sig`) restricted strictly to official GitHub release hosts (`github.com`, `api.github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`) — never downloading or installing silently in the background.
 - **Local Paths**:
   - 30-day rolling SQLite history: `~/Library/Application Support/NanoParrot/history.sqlite3`
