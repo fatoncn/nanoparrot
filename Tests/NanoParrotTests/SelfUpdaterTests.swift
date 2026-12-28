@@ -1014,16 +1014,37 @@ final class SelfUpdaterTests: XCTestCase {
         let fm = FileManager.default
         let work = try makeTempDir("cleanup")
         let appURL = try createMockAppBundle(in: work, shortVersion: "0.3.0", sign: false)
-        let oldBundle = work.appendingPathComponent(".NanoParrot.app.old.11111", isDirectory: true)
-        let staleNew = work.appendingPathComponent(".NanoParrot.app.new.22222", isDirectory: true)
-        let liveNew = work.appendingPathComponent(".NanoParrot.app.new.33333", isDirectory: true)
-        let selfNew = work.appendingPathComponent(".NanoParrot.app.new.\(getpid())", isDirectory: true)
-        let unrelated = work.appendingPathComponent(".unrelated-file")
 
-        try fm.createDirectory(at: oldBundle, withIntermediateDirectories: true)
-        try fm.createDirectory(at: staleNew, withIntermediateDirectories: true)
-        try fm.createDirectory(at: liveNew, withIntermediateDirectories: true)
-        try fm.createDirectory(at: selfNew, withIntermediateDirectories: true)
+        // Legitimate updater remnants that MUST be cleaned:
+        let oldBundle = try createMockAppBundle(in: work, appName: ".NanoParrot.app.old.11111", shortVersion: "0.2.0", sign: false)
+        let staleNew = try createMockAppBundle(in: work, appName: ".NanoParrot.app.new.22222", shortVersion: "0.3.0", sign: false)
+        let partialStaleNew = work.appendingPathComponent(".NanoParrot.app.new.22227", isDirectory: true)
+        try fm.createDirectory(at: partialStaleNew.appendingPathComponent("Contents", isDirectory: true), withIntermediateDirectories: true)
+
+        // Entries that MUST be preserved:
+        let liveNew = try createMockAppBundle(in: work, appName: ".NanoParrot.app.new.33333", shortVersion: "0.3.0", sign: false)
+        let selfNew = try createMockAppBundle(in: work, appName: ".NanoParrot.app.new.\(getpid())", shortVersion: "0.3.0", sign: false)
+        let selfOld = try createMockAppBundle(in: work, appName: ".NanoParrot.app.old.\(getpid())", shortVersion: "0.2.0", sign: false)
+        let manualBackup = try createMockAppBundle(in: work, appName: ".NanoParrot.app.old.backup", shortVersion: "0.2.0", sign: false)
+        let leadingZeroOld = try createMockAppBundle(in: work, appName: ".NanoParrot.app.old.0123", shortVersion: "0.2.0", sign: false)
+        let foreignOld = try createMockAppBundle(in: work, appName: ".NanoParrot.app.old.11112", bundleID: "com.example.other", shortVersion: "0.2.0", sign: false)
+        let foreignNew = try createMockAppBundle(in: work, appName: ".NanoParrot.app.new.22224", bundleID: "com.example.other", shortVersion: "0.3.0", sign: false)
+        let oldWithoutPlist = work.appendingPathComponent(".NanoParrot.app.old.11113", isDirectory: true)
+        try fm.createDirectory(at: oldWithoutPlist.appendingPathComponent("Contents", isDirectory: true), withIntermediateDirectories: true)
+        let emptyNewDir = work.appendingPathComponent(".NanoParrot.app.new.22225", isDirectory: true)
+        try fm.createDirectory(at: emptyNewDir, withIntermediateDirectories: true)
+        let unexpectedTopNewDir = work.appendingPathComponent(".NanoParrot.app.new.22226", isDirectory: true)
+        try fm.createDirectory(at: unexpectedTopNewDir.appendingPathComponent("Contents", isDirectory: true), withIntermediateDirectories: true)
+        try Data("user-note".utf8).write(to: unexpectedTopNewDir.appendingPathComponent("notes.txt"))
+        let regularOldFile = work.appendingPathComponent(".NanoParrot.app.old.11114")
+        let regularNewFile = work.appendingPathComponent(".NanoParrot.app.new.22228")
+        try Data("plain".utf8).write(to: regularOldFile)
+        try Data("plain".utf8).write(to: regularNewFile)
+        let symlinkOld = work.appendingPathComponent(".NanoParrot.app.old.11115")
+        let symlinkNew = work.appendingPathComponent(".NanoParrot.app.new.22229")
+        try fm.createSymbolicLink(atPath: symlinkOld.path, withDestinationPath: appURL.path)
+        try fm.createSymbolicLink(atPath: symlinkNew.path, withDestinationPath: appURL.path)
+        let unrelated = work.appendingPathComponent(".unrelated-file")
         try Data("keep".utf8).write(to: unrelated)
 
         var trashed: [URL] = []
@@ -1037,19 +1058,29 @@ final class SelfUpdaterTests: XCTestCase {
             }
         )
 
-        let cleanedNames = Set(cleaned.map(\.lastPathComponent))
-        XCTAssertEqual(cleanedNames, [".NanoParrot.app.old.11111", ".NanoParrot.app.new.22222"])
-        XCTAssertEqual(Set(trashed.map(\.lastPathComponent)), cleanedNames)
+        let expectedCleaned: Set<String> = [
+            ".NanoParrot.app.old.11111",
+            ".NanoParrot.app.new.22222",
+            ".NanoParrot.app.new.22227"
+        ]
+        XCTAssertEqual(Set(cleaned.map(\.lastPathComponent)), expectedCleaned)
+        XCTAssertEqual(Set(trashed.map(\.lastPathComponent)), expectedCleaned)
         XCTAssertFalse(fm.fileExists(atPath: oldBundle.path))
         XCTAssertFalse(fm.fileExists(atPath: staleNew.path))
-        XCTAssertTrue(fm.fileExists(atPath: liveNew.path), "Live PID .new bundle must be preserved")
-        XCTAssertTrue(fm.fileExists(atPath: selfNew.path), "Current PID .new bundle must be preserved")
-        XCTAssertTrue(fm.fileExists(atPath: appURL.path))
-        XCTAssertTrue(fm.fileExists(atPath: unrelated.path))
+        XCTAssertFalse(fm.fileExists(atPath: partialStaleNew.path))
+
+        let mustPreserve: [URL] = [
+            appURL, liveNew, selfNew, selfOld, manualBackup, leadingZeroOld,
+            foreignOld, foreignNew, oldWithoutPlist, emptyNewDir, unexpectedTopNewDir,
+            regularOldFile, regularNewFile, symlinkOld, symlinkNew, unrelated
+        ]
+        for kept in mustPreserve {
+            var st = stat()
+            XCTAssertEqual(lstat(kept.path, &st), 0, "Entry must be preserved: \(kept.lastPathComponent)")
+        }
 
         // Verify real FileManager.trashItem path (and immediately remove trashed test item from ~/.Trash)
-        let trashProbe = work.appendingPathComponent(".NanoParrot.app.old.55555", isDirectory: true)
-        try fm.createDirectory(at: trashProbe, withIntermediateDirectories: true)
+        let trashProbe = try createMockAppBundle(in: work, appName: ".NanoParrot.app.old.55555", shortVersion: "0.2.0", sign: false)
         var trashedDestination: NSURL?
         defer {
             if let dest = trashedDestination as URL? {

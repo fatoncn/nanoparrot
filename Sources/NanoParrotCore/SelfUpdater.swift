@@ -651,11 +651,15 @@ public enum SelfUpdater {
             let shouldRemove: Bool
             if name.hasPrefix(oldPrefix) {
                 let suffix = name.dropFirst(oldPrefix.count)
-                shouldRemove = !suffix.isEmpty
+                if let pid = parsePositiveASCIIPID(suffix), pid != currentPID {
+                    shouldRemove = isOwnedUpdaterRemnant(at: entry, isNewStaging: false)
+                } else {
+                    shouldRemove = false
+                }
             } else if name.hasPrefix(newPrefix) {
-                let suffix = String(name.dropFirst(newPrefix.count))
-                if let pid = pid_t(suffix), pid > 0, pid != currentPID, !isProcessAlive(pid) {
-                    shouldRemove = true
+                let suffix = name.dropFirst(newPrefix.count)
+                if let pid = parsePositiveASCIIPID(suffix), pid != currentPID, !isProcessAlive(pid) {
+                    shouldRemove = isOwnedUpdaterRemnant(at: entry, isNewStaging: true)
                 } else {
                     shouldRemove = false
                 }
@@ -677,6 +681,55 @@ public enum SelfUpdater {
             }
         }
         return cleaned
+    }
+
+    private static func parsePositiveASCIIPID(_ raw: Substring) -> pid_t? {
+        guard !raw.isEmpty,
+              let first = raw.first, first >= "1" && first <= "9",
+              raw.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+              let pid = pid_t(raw), pid > 0 else {
+            return nil
+        }
+        return pid
+    }
+
+    private static func isOwnedUpdaterRemnant(at url: URL, isNewStaging: Bool) -> Bool {
+        var rootStat = stat()
+        guard lstat(url.path, &rootStat) == 0,
+              (rootStat.st_mode & S_IFMT) == S_IFDIR else {
+            return false
+        }
+
+        let contentsURL = url.appendingPathComponent("Contents", isDirectory: true)
+        var contentsStat = stat()
+        guard lstat(contentsURL.path, &contentsStat) == 0,
+              (contentsStat.st_mode & S_IFMT) == S_IFDIR else {
+            return false
+        }
+
+        let plistURL = contentsURL.appendingPathComponent("Info.plist")
+        var plistStat = stat()
+        if lstat(plistURL.path, &plistStat) == 0 {
+            guard (plistStat.st_mode & S_IFMT) == S_IFREG,
+                  let data = try? Data(contentsOf: plistURL),
+                  let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                  (plist["CFBundleIdentifier"] as? String) == expectedBundleIdentifier else {
+                return false
+            }
+            return true
+        }
+
+        guard isNewStaging,
+              let topEntries = try? FileManager.default.contentsOfDirectory(
+                  at: url,
+                  includingPropertiesForKeys: nil,
+                  options: []
+              ),
+              topEntries.count == 1,
+              topEntries[0].lastPathComponent == "Contents" else {
+            return false
+        }
+        return true
     }
 
     public static func scheduleStartupCleanup(bundle: Bundle = .main) {
