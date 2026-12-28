@@ -96,16 +96,74 @@ final class PopoverLayoutTests: XCTestCase {
             XCTAssertEqual(edges.left, 84, accuracy: 0.5, "\(name) 左缘")
             XCTAssertEqual(edges.right, 334, accuracy: 0.5, "\(name) 右缘")
         }
-        var buttonEdges: [CGFloat] = []
+        var buttonFrames: [NSRect] = []
         func visit(_ node: NSView) {
             if let button = node as? NSButton {
-                buttonEdges.append(button.convert(button.alignmentRect(forFrame: button.bounds), to: view).minX)
+                buttonFrames.append(button.convert(button.alignmentRect(forFrame: button.bounds), to: view))
             }
             node.subviews.forEach(visit)
         }
         visit(view)
         // 最靠左的原生按钮是「登录时启动」复选框，即左列基准。
-        XCTAssertEqual(try XCTUnwrap(buttonEdges.min()), 24, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(buttonFrames.map(\.minX).min()), 24, accuracy: 0.5)
+
+        // 「软件更新」行位于设置卡最底行（底边距 14 + 卡片内边距 9 + 控件半高 11 = 34pt），与前四行共享 [84, 334] 列边缘。
+        let idleUpdateEdges = try controlEdges(in: view, rowMidY: view.bounds.maxY - 34)
+        XCTAssertEqual(idleUpdateEdges.left, 84, accuracy: 1.5, "软件更新(空闲) 左缘")
+        XCTAssertEqual(idleUpdateEdges.right, 334, accuracy: 0.5, "软件更新(空闲) 按钮右缘")
+
+        let releaseURL = try XCTUnwrap(URL(string: "https://github.com/fatoncn/nanoparrot/releases/tag/v0.3.0"))
+        let zipURL = try XCTUnwrap(URL(string: "https://github.com/fatoncn/nanoparrot/releases/download/v0.3.0/NanoParrot-v0.3.0-macos-universal.zip"))
+        let sigURL = try XCTUnwrap(URL(string: "https://github.com/fatoncn/nanoparrot/releases/download/v0.3.0/NanoParrot-v0.3.0-macos-universal.zip.sig"))
+        let signedUpdate = AvailableUpdate(version: SemVer(major: 0, minor: 3, patch: 0), url: releaseURL, archiveURL: zipURL, signatureURL: sigURL)
+        let model = Monitor()
+        model.updateState = .available(signedUpdate, canSelfUpdate: true)
+        let availView = NSHostingView(rootView: PopoverView(model: model, expanded: true))
+        availView.appearance = NSAppearance(named: .darkAqua)
+        availView.frame = NSRect(origin: .zero, size: availView.fittingSize)
+        availView.layoutSubtreeIfNeeded()
+        let availUpdateEdges = try controlEdges(in: availView, rowMidY: availView.bounds.maxY - 34)
+        XCTAssertEqual(availUpdateEdges.left, 84, accuracy: 0.5, "软件更新(可更新) 按钮左缘")
+        XCTAssertGreaterThanOrEqual(availUpdateEdges.right, 331, "软件更新(可更新) 文本右缘")
+        XCTAssertLessThanOrEqual(availUpdateEdges.right, 334.5, "软件更新(可更新) 不超出右列")
+
+        let fallbackModel = Monitor()
+        fallbackModel.updateState = .available(signedUpdate, canSelfUpdate: false)
+        let fallbackView = NSHostingView(rootView: PopoverView(model: fallbackModel, expanded: true))
+        fallbackView.appearance = NSAppearance(named: .darkAqua)
+        fallbackView.frame = NSRect(origin: .zero, size: fallbackView.fittingSize)
+        fallbackView.layoutSubtreeIfNeeded()
+        let fallbackUpdateEdges = try controlEdges(in: fallbackView, rowMidY: fallbackView.bounds.maxY - 34)
+        XCTAssertEqual(fallbackUpdateEdges.right, 334, accuracy: 0.5, "软件更新(下载页回退) 按钮右缘")
+    }
+
+    func testAppVersionIgnoresExternalHostBundleAndReadsOfficialBundle() throws {
+        // Under xctest host, PopoverView.appVersion falls back to official 0.2.0 instead of xctest 16.0
+        XCTAssertEqual(PopoverView.appVersion, "0.2.0")
+
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("nanoparrot-ver-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        func makeBundle(name: String, id: String, short: String, display: String? = nil) throws -> Bundle {
+            let appURL = tempRoot.appendingPathComponent(name, isDirectory: true)
+            try fm.createDirectory(at: appURL.appendingPathComponent("Contents", isDirectory: true), withIntermediateDirectories: true)
+            var dict: [String: Any] = [
+                "CFBundleIdentifier": id,
+                "CFBundleShortVersionString": short,
+                "CFBundlePackageType": "APPL"
+            ]
+            if let display { dict["NanoParrotDisplayVersion"] = display }
+            let data = try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
+            try data.write(to: appURL.appendingPathComponent("Contents/Info.plist"))
+            return try XCTUnwrap(Bundle(url: appURL))
+        }
+
+        XCTAssertEqual(PopoverView.appVersion(bundle: try makeBundle(name: "Ext2.app", id: "com.example.host", short: "16.0")), "0.2.0")
+        XCTAssertEqual(PopoverView.appVersion(bundle: try makeBundle(name: "Ext3.app", id: "com.example.host", short: "16.0.1")), "0.2.0")
+        XCTAssertEqual(PopoverView.appVersion(bundle: try makeBundle(name: "Official.app", id: SelfUpdater.expectedBundleIdentifier, short: "0.2.1")), "0.2.1")
+        XCTAssertEqual(PopoverView.appVersion(bundle: try makeBundle(name: "OfficialPre.app", id: SelfUpdater.expectedBundleIdentifier, short: "0.2.1", display: "0.2.1-beta.1")), "0.2.1-beta.1")
     }
 
     func testPopoverLayoutAcrossUpdateStates() throws {

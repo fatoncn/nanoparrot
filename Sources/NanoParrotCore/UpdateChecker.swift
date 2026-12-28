@@ -69,8 +69,9 @@ public enum UpdateChecker {
         let assets: [ReleaseAsset]?
     }
 
-    /// Reads the official SemVer from the app bundle Info.plist, returning `nil` if missing or non-release.
+    /// Reads the official SemVer from the app bundle Info.plist, returning `nil` if missing, non-official, or non-release.
     public static func bundleVersion(bundle: Bundle = .main) -> SemVer? {
+        guard bundle.bundleIdentifier == SelfUpdater.expectedBundleIdentifier else { return nil }
         if let display = (bundle.object(forInfoDictionaryKey: "NanoParrotDisplayVersion") as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines), !display.isEmpty {
             return SemVer(display)

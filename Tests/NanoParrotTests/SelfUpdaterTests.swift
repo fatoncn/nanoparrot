@@ -269,6 +269,44 @@ final class SelfUpdaterTests: XCTestCase {
         )
     }
 
+    func testBundleVersionRequiresOfficialBundleIdentifier() throws {
+        // Real test host bundle (xctest) must not leak host version or qualify for self-update
+        XCTAssertNil(UpdateChecker.bundleVersion(bundle: .main))
+        XCTAssertEqual(UpdateChecker.currentVersion(bundle: .main), UpdateChecker.fallbackVersion)
+        XCTAssertFalse(SelfUpdater.canSelfUpdate(bundle: .main))
+
+        // External Bundle ID with 2-part version ("16.0") -> nil / fallback / cannot self-update
+        let ext2Dir = try makeTempDir("bundle-ext2")
+        let ext2URL = try createMockAppBundle(in: ext2Dir, bundleID: "com.example.host", shortVersion: "16.0", sign: false)
+        let ext2Bundle = try XCTUnwrap(Bundle(url: ext2URL))
+        XCTAssertNil(UpdateChecker.bundleVersion(bundle: ext2Bundle))
+        XCTAssertEqual(UpdateChecker.currentVersion(bundle: ext2Bundle), UpdateChecker.fallbackVersion)
+        XCTAssertFalse(SelfUpdater.canSelfUpdate(bundle: ext2Bundle))
+
+        // External Bundle ID with 3-part version ("16.0.1") -> nil / fallback / cannot self-update
+        let ext3Dir = try makeTempDir("bundle-ext3")
+        let ext3URL = try createMockAppBundle(in: ext3Dir, bundleID: "com.example.host", shortVersion: "16.0.1", sign: false)
+        let ext3Bundle = try XCTUnwrap(Bundle(url: ext3URL))
+        XCTAssertNil(UpdateChecker.bundleVersion(bundle: ext3Bundle))
+        XCTAssertEqual(UpdateChecker.currentVersion(bundle: ext3Bundle), UpdateChecker.fallbackVersion)
+        XCTAssertFalse(SelfUpdater.canSelfUpdate(bundle: ext3Bundle))
+
+        // Official Bundle ID with official 3-part SemVer ("0.2.1") -> accepted & eligible
+        let officialDir = try makeTempDir("bundle-official")
+        let officialURL = try createMockAppBundle(in: officialDir, shortVersion: "0.2.1", sign: false)
+        let officialBundle = try XCTUnwrap(Bundle(url: officialURL))
+        XCTAssertEqual(UpdateChecker.bundleVersion(bundle: officialBundle), SemVer(major: 0, minor: 2, patch: 1))
+        XCTAssertEqual(UpdateChecker.currentVersion(bundle: officialBundle), SemVer(major: 0, minor: 2, patch: 1))
+        XCTAssertTrue(SelfUpdater.canSelfUpdate(bundle: officialBundle))
+
+        // Official Bundle ID with prerelease DisplayVersion -> bundleVersion nil & cannot self-update
+        let preDir = try makeTempDir("bundle-pre")
+        let preURL = try createMockAppBundle(in: preDir, shortVersion: "0.2.1", displayVersion: "0.2.1-beta.1", sign: false)
+        let preBundle = try XCTUnwrap(Bundle(url: preURL))
+        XCTAssertNil(UpdateChecker.bundleVersion(bundle: preBundle))
+        XCTAssertFalse(SelfUpdater.canSelfUpdate(bundle: preBundle))
+    }
+
     func testDownloadRejectsDisallowedRedirectHTTPDowngradeAndOversize() async throws {
         let initialURL = try XCTUnwrap(URL(string: "https://github.com/fatoncn/nanoparrot/releases/download/v0.3.0/test.zip"))
 

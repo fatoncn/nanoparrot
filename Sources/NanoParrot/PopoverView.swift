@@ -9,15 +9,20 @@ private func ms(_ value: Double?) -> String {
 }
 
 struct PopoverView: View {
-    static let appVersion: String = {
+    static func appVersion(bundle: Bundle = .main) -> String {
+        guard bundle.bundleIdentifier == SelfUpdater.expectedBundleIdentifier else {
+            return UpdateChecker.fallbackVersion.description
+        }
         for key in ["NanoParrotDisplayVersion", "CFBundleShortVersionString"] {
-            if let raw = (Bundle.main.object(forInfoDictionaryKey: key) as? String)?
+            if let raw = (bundle.object(forInfoDictionaryKey: key) as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
                 return raw
             }
         }
-        return "0.2.0"
-    }()
+        return UpdateChecker.fallbackVersion.description
+    }
+
+    static let appVersion: String = appVersion(bundle: .main)
 
     @ObservedObject var model: Monitor
     @State private var expanded: Bool
