@@ -355,6 +355,7 @@ private final class SingleAttemptDelegate: NSObject, URLSessionDataDelegate, @un
     private var cancelledAfterHeaders = false
     private var headerResponse: HTTPURLResponse?
     private var headerReceivedUptime: TimeInterval?
+    private var headerReceivedDate: Date?
     private var timings: [ProbeTransactionTiming] = []
     private var continuation: CheckedContinuation<(URLResponse?, Error?), Never>?
     private var externallyCancelled = false
@@ -449,10 +450,16 @@ private final class SingleAttemptDelegate: NSObject, URLSessionDataDelegate, @un
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
         let now = ProcessInfo.processInfo.systemUptime
-        let shouldCancel = cancelBodyOnHeaders
+        let nowDate = Date()
+        let http = response as? HTTPURLResponse
+        let isInformational = if let code = http?.statusCode { (100..<200).contains(code) } else { false }
+        let shouldCancel = cancelBodyOnHeaders && !isInformational
         lock.withLock {
-            headerResponse = response as? HTTPURLResponse
-            headerReceivedUptime = now
+            if !isInformational {
+                headerResponse = http
+                headerReceivedUptime = now
+                headerReceivedDate = nowDate
+            }
             if shouldCancel {
                 cancelledAfterHeaders = true
             }
@@ -494,10 +501,19 @@ private final class SingleAttemptDelegate: NSObject, URLSessionDataDelegate, @un
         cancelledAfterHeaders: Bool,
         headerResponse: HTTPURLResponse?,
         headerReceivedUptime: TimeInterval?,
+        headerReceivedDate: Date?,
         timings: [ProbeTransactionTiming]
     ) {
         lock.withLock {
-            (redirectCount, rejectedRedirect, cancelledAfterHeaders, headerResponse, headerReceivedUptime, timings)
+            (
+                redirectCount,
+                rejectedRedirect,
+                cancelledAfterHeaders,
+                headerResponse,
+                headerReceivedUptime,
+                headerReceivedDate,
+                timings
+            )
         }
     }
 }
@@ -596,12 +612,14 @@ public actor NetworkProber {
         _ transactions: [ProbeTransactionTiming],
         isHTTPS: Bool,
         cancelledAfterHeaders: Bool = false,
+        finalHeaderDate: Date? = nil,
         fallback: Double
     ) -> Double {
         calibrateTimings(
             transactions,
             isHTTPS: isHTTPS,
             cancelledAfterHeaders: cancelledAfterHeaders,
+            finalHeaderDate: finalHeaderDate,
             fallback: fallback
         ).rttMs
     }
@@ -610,20 +628,31 @@ public actor NetworkProber {
         _ transactions: [ProbeTransactionTiming],
         isHTTPS: Bool,
         cancelledAfterHeaders: Bool,
+        finalHeaderDate: Date? = nil,
         fallback: Double
     ) -> (rttMs: Double, excessHandshakeMs: Double) {
         let safeFallback = fallback.isFinite ? max(0, fallback) : 0
         if let first = transactions.first,
            let last = transactions.last,
            let fetchStart = first.fetchStart,
-           let requestStart = last.requestStart,
-           let httpEnd = (cancelledAfterHeaders ? last.responseStart : last.responseEnd) {
-            let httpRTT = httpEnd.timeIntervalSince(requestStart) * 1000.0
-            let preRequestMs = requestStart.timeIntervalSince(fetchStart) * 1000.0
-            if httpRTT.isFinite, preRequestMs.isFinite, httpRTT >= 0, preRequestMs >= 0 {
-                let allowance = (isHTTPS ? 2.5 : 1.5) * httpRTT + (isHTTPS ? 40.0 : 25.0)
-                let excess = max(0.0, preRequestMs - allowance)
-                return (httpRTT + excess, excess)
+           let requestStart = last.requestStart {
+            let httpEnd: Date? = if cancelledAfterHeaders {
+                if let r = last.responseStart, let f = finalHeaderDate {
+                    max(r, f)
+                } else {
+                    last.responseStart ?? finalHeaderDate
+                }
+            } else {
+                last.responseEnd
+            }
+            if let httpEnd {
+                let httpRTT = httpEnd.timeIntervalSince(requestStart) * 1000.0
+                let preRequestMs = requestStart.timeIntervalSince(fetchStart) * 1000.0
+                if httpRTT.isFinite, preRequestMs.isFinite, httpRTT >= 0, preRequestMs >= 0 {
+                    let allowance = (isHTTPS ? 2.5 : 1.5) * httpRTT + (isHTTPS ? 40.0 : 25.0)
+                    let excess = max(0.0, preRequestMs - allowance)
+                    return (httpRTT + excess, excess)
+                }
             }
         }
         return (safeFallback, 0.0)
@@ -902,6 +931,7 @@ public actor NetworkProber {
                             snap.timings,
                             isHTTPS: isHTTPS,
                             cancelledAfterHeaders: true,
+                            finalHeaderDate: snap.headerReceivedDate,
                             fallback: fallbackMs
                         )
                         return .succeeded(

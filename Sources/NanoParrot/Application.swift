@@ -644,8 +644,17 @@ final class Monitor: ObservableObject {
                         guard stillOwned else { return }
                         self.refresh(manual: true, wake: true)
                     case .stale:
-                        if stillOwned && (self.isStarted || self.hasTriggeredProbe) {
-                            self.scheduleProbes(manual: false, wake: false)
+                        guard stillOwned else { return }
+                        self.committedContexts.removeValue(forKey: dispatch.site.id)
+                        self.hasRecordedInitialBySite.remove(dispatch.site.id)
+                        self.lastRecordAtBySite.removeValue(forKey: dispatch.site.id)
+                        if let latestSite = self.sites.first(where: { $0.id == dispatch.site.id && $0.isEnabled }) {
+                            let previous = self.reading(for: dispatch.site.id)
+                            let placeholder = SiteReading(site: latestSite, target: "探测中", measurement: nil)
+                            self.upsertReading(placeholder)
+                            if previous != placeholder {
+                                self.onUpdate?()
+                            }
                         }
                         return
                     case .committed(let liveReading, let historyReading):

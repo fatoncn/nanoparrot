@@ -16,7 +16,7 @@ private final class LoopbackHTTPServer: @unchecked Sendable {
         case status(Int, extraHeaders: [String: String] = [:], delayMs: Int = 0)
         case head405ThenGetRange(bodyBytes: Int, slowTailDelayMs: Int)
         case head405ThenGetDelayedFirstBodyByte(firstByteDelayMs: Int)
-        case head405Then103EarlyHints200
+        case head405Then103EarlyHints(delayBeforeFinalMs: Int = 0, finalStatus: Int = 200)
         case httpForwardProxy(originPort: Int)
         case headRedirectThen405ThenGetRedirects(headHops: Int, getHops: Int, finalStatus: Int)
         case redirectChain(hops: Int, finalStatus: Int, downgradeToHTTPFromHTTPS: Bool = false)
@@ -230,15 +230,28 @@ private final class LoopbackHTTPServer: @unchecked Sendable {
                 Darwin.close(fd)
             }
 
-        case .head405Then103EarlyHints200:
+        case .head405Then103EarlyHints(let delayBeforeFinalMs, let finalStatus):
             if method == "HEAD" {
                 let resp = "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 _ = writeAll(resp)
             } else {
-                let payload =
-                    "HTTP/1.1 103 Early Hints\r\nLink: </app.css>; rel=preload; as=style\r\n\r\n" +
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
-                _ = writeAll(payload)
+                let early = "HTTP/1.1 103 Early Hints\r\nLink: </app.css>; rel=preload; as=style\r\n\r\n"
+                if delayBeforeFinalMs <= 0 {
+                    let finalResp = "HTTP/1.1 \(finalStatus) \(Self.reason(finalStatus))\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
+                    _ = writeAll(early + finalResp)
+                } else if writeAll(early) {
+                    Thread.sleep(forTimeInterval: Double(delayBeforeFinalMs) / 1000.0)
+                    var finalHeaders = [
+                        "HTTP/1.1 \(finalStatus) \(Self.reason(finalStatus))",
+                        "Content-Type: text/plain",
+                        "Content-Length: 1",
+                        "Connection: close"
+                    ]
+                    if finalStatus == 206 {
+                        finalHeaders.insert("Content-Range: bytes 0-0/16", at: 2)
+                    }
+                    _ = writeAll(finalHeaders.joined(separator: "\r\n") + "\r\n\r\nO")
+                }
             }
             Darwin.close(fd)
 
@@ -846,8 +859,9 @@ final class ProbeSitesTests: XCTestCase {
             "GET /encoded%20test/a%2Fb/?q=hello%20there HTTP/1.1"
         ])
 
-        // ③ HEAD 405 后服务器同包先写 103 Early Hints 再写最终 200 OK：URLSession 原生跳过 103 并按 200 计 RTT 成功
-        let earlyHintsServer = try LoopbackHTTPServer(behavior: .head405Then103EarlyHints200)
+        // ③ HEAD 405 后服务器同包或分包（间隔 250ms）先写 103 Early Hints 再写最终 200/206：
+        //    URLSession 跳过 103，且分包等待时 calibratedRTTMs 以最终非 1xx 响应头时间校准 RTT >= 200ms（含 HEAD->GET 与记忆后直发 GET）
+        let earlyHintsServer = try LoopbackHTTPServer(behavior: .head405Then103EarlyHints(delayBeforeFinalMs: 0, finalStatus: 200))
         defer { earlyHintsServer.stop() }
         let earlyHintsSite = ProbeSite(
             id: "early-hints-103",
@@ -864,6 +878,25 @@ final class ProbeSitesTests: XCTestCase {
         XCTAssertNotNil(earlyHintsReport.rttMs, "103 Early Hints before 200 OK must be skipped rather than treated as failure")
         XCTAssertEqual(earlyHintsReport.statusCode, 200)
         XCTAssertTrue(earlyHintsReport.usedGETFallback)
+
+        // 分包 103 -> sleep 250ms -> 200 OK（首次 HEAD 405 -> GET 回退）
+        earlyHintsServer.setBehavior(.head405Then103EarlyHints(delayBeforeFinalMs: 250, finalStatus: 200))
+        let splitFallbackReport = await NetworkProber.executeHTTPProbeDetailed(earlyHintsPlan)
+        let splitFallbackRTT = try XCTUnwrap(splitFallbackReport.rttMs)
+        XCTAssertEqual(splitFallbackReport.statusCode, 200)
+        XCTAssertTrue(splitFallbackReport.usedGETFallback)
+        XCTAssertGreaterThanOrEqual(splitFallbackRTT, 200.0, "Split 103 -> 250ms -> 200 OK must include wait for final 200 headers")
+
+        // 分包 103 -> sleep 250ms -> 206 Partial Content（记忆 405 后 preferGETRange 直发 GET）
+        earlyHintsServer.setBehavior(.head405Then103EarlyHints(delayBeforeFinalMs: 250, finalStatus: 206))
+        let directGETEarlyPlan = NetworkProber.buildProbePlan(
+            for: earlyHintsSite, proxyMode: .disabled, systemProxies: [:], preferGETRange: true
+        )
+        let splitDirectGETReport = await NetworkProber.executeHTTPProbeDetailed(directGETEarlyPlan)
+        let splitDirectGETRTT = try XCTUnwrap(splitDirectGETReport.rttMs)
+        XCTAssertEqual(splitDirectGETReport.statusCode, 206)
+        XCTAssertTrue(splitDirectGETReport.usedGETFallback)
+        XCTAssertGreaterThanOrEqual(splitDirectGETRTT, 200.0, "Direct GET Range after split 103 -> 250ms -> 206 must report >= 200ms")
 
         // ② 记忆 405/501 站点：首拍 HEAD(405)+GET，第二拍直接发 GET Range（不再重复发失败 HEAD），配置变更后重置
         let memory405Server = try LoopbackHTTPServer(behavior: .head405ThenGetRange(bodyBytes: 128, slowTailDelayMs: 0))
@@ -1489,37 +1522,58 @@ final class ProbeSitesTests: XCTestCase {
 
     @MainActor
     func testSystemAutoMidProbeProtocolSwitchAndPartialPendingVerdict() async throws {
-        // ① 复审 #2：.systemAuto 在探测途中同 host:port 从 HTTP (900ms) 切换为 SOCKS (30ms)：
-        //    旧 HTTP 900ms 既不得发布也不得写入 SQLite，切换后新 SOCKS 首拍 30ms 正常发布并写入 SQLite
+        // ① 复审 #2 + R3 #1 + R3 #3：
+        //    a) 单次 refresh() 在途 .systemAuto HTTP(900ms) -> SOCKS(30ms) 热切时：
+        //       旧 HTTP 900ms 被拒收并仅将该代理站重置为 nil 占位，未受影响的两路 .direct 站点探测次数 0 额外增加（即使大陆首拍偶发单败也保持 healthy 绝不被连探两次误判断网）；
+        //    b) 下一拍正常探测 SOCKS 首拍 30ms 落库后，沿用同一个已落库的 Monitor 与 HistoryStore 在 15s 窗口内改系统代理端口（7890 -> 7891, 42ms），
+        //       验证 onUpdate 经过 measurement == nil 过渡且新端口首拍立刻落盘第 2 条记录；
+        //    c) 连续 60 次交替抖动 HTTP/SOCKS 的 proxySettingsReader 在单次 refresh() 下每站最多 1 次探测、有界结束零失控重试。
         let defaults1 = try makeIsolatedDefaults()
         defaults1.set(ProxyChoice.systemAuto.rawValue, forKey: "proxyMode")
         let history1 = try HistoryStore(path: ":memory:")
 
         final class LiveProxyState: @unchecked Sendable {
             let lock = NSLock()
-            var useSocks = false
+            var mode: String = "http-7890"
+            var cnShouldFailFirst = true
             var observed900InUI = false
+            var siteCalls: [String: Int] = [:]
         }
         let proxyState = LiveProxyState()
         let prober1 = NetworkProber(
             proxySettingsReader: {
-                let socks = proxyState.lock.withLock { proxyState.useSocks }
-                if socks {
+                let current = proxyState.lock.withLock { proxyState.mode }
+                switch current {
+                case "socks-7890":
                     return ["SOCKSEnable": 1, "SOCKSProxy": "127.0.0.1", "SOCKSPort": 7890]
+                case "http-7891":
+                    return ["HTTPSEnable": 1, "HTTPSProxy": "127.0.0.1", "HTTPSPort": 7891]
+                default:
+                    return ["HTTPSEnable": 1, "HTTPSProxy": "127.0.0.1", "HTTPSPort": 7890]
                 }
-                return ["HTTPSEnable": 1, "HTTPSProxy": "127.0.0.1", "HTTPSPort": 7890]
             },
             executor: { plan in
+                let failCN = proxyState.lock.withLock { () -> Bool in
+                    proxyState.siteCalls[plan.site.id, default: 0] += 1
+                    if plan.site.id == "cn-direct" && proxyState.cnShouldFailFirst {
+                        proxyState.cnShouldFailFirst = false
+                        return true
+                    }
+                    return false
+                }
                 if plan.site.routePolicy == .direct {
-                    return 18.0
+                    return failCN ? nil : 18.0
                 }
                 switch plan.proxyConfiguration {
-                case .httpProxy:
-                    try? await Task.sleep(nanoseconds: 220_000_000)
+                case .httpProxy(_, let port) where port == 7890:
+                    try? await Task.sleep(nanoseconds: 180_000_000)
                     return 900.0
                 case .socksProxy:
                     try? await Task.sleep(nanoseconds: 30_000_000)
                     return 30.0
+                case .httpProxy(_, let port) where port == 7891:
+                    try? await Task.sleep(nanoseconds: 90_000_000)
+                    return 42.0
                 default:
                     return nil
                 }
@@ -1528,42 +1582,93 @@ final class ProbeSitesTests: XCTestCase {
 
         let monitor1 = Monitor(defaults: defaults1, prober: prober1, history: history1)
         defer { monitor1.stop() }
+        var sawNilProxyTransitionOnPortChange = false
+        var trackingPortChangeTransition = false
         monitor1.onUpdate = { [weak monitor1] in
             if let avg = monitor1?.reading(for: "proxy-exit")?.measurement?.avgLatencyMs, avg > 500 {
                 proxyState.lock.withLock { proxyState.observed900InUI = true }
             }
+            if trackingPortChangeTransition, monitor1?.reading(for: "proxy-exit")?.measurement == nil {
+                sawNilProxyTransitionOnPortChange = true
+            }
         }
 
-        // 启动首拍（HTTP 代理 220ms 在途），60ms 后将底层系统代理热切换为同端口 SOCKS
+        // 第 1 拍单次 refresh()：60ms 时 HTTP -> SOCKS 热切，等待 260ms 让旧 HTTP(180ms) 返回被拒收
         monitor1.refresh()
         try await Task.sleep(nanoseconds: 60_000_000)
-        proxyState.lock.withLock { proxyState.useSocks = true }
+        proxyState.lock.withLock { proxyState.mode = "socks-7890" }
+        try await Task.sleep(nanoseconds: 240_000_000)
 
-        // 等待旧 HTTP (220ms) 返回被拒收并自动触发 SOCKS 新上下文首探 (30ms) 完成落库
-        try await Task.sleep(nanoseconds: 360_000_000)
+        let callsAfterFirstRefresh = proxyState.lock.withLock { proxyState.siteCalls }
+        XCTAssertEqual(callsAfterFirstRefresh["cn-direct"], 1, "Mid-probe proxy switch must NOT trigger extra direct probes in same tick")
+        XCTAssertEqual(callsAfterFirstRefresh["global-direct"], 1, "Mid-probe proxy switch must NOT trigger extra direct probes in same tick")
+        XCTAssertEqual(callsAfterFirstRefresh["proxy-exit"], 1)
+        XCTAssertFalse(proxyState.lock.withLock { proxyState.observed900InUI }, "Stale HTTP 900ms must never publish")
+        XCTAssertNil(monitor1.reading(for: "proxy-exit")?.measurement, "Stale site must reset to pending placeholder")
+        XCTAssertEqual(NetworkVerdict(monitor1.readings).severity, .healthy, "Single transient cn-direct failure must not be double-probed into false Critical")
+        let preSecondTickBuckets = try await history1.buckets(slot: 2, window: .hour, now: Date().addingTimeInterval(5))
+        XCTAssertTrue(preSecondTickBuckets.isEmpty, "Stale HTTP 900ms must never write to SQLite")
 
-        XCTAssertFalse(proxyState.lock.withLock { proxyState.observed900InUI }, "Stale HTTP 900ms must never publish after mid-probe SOCKS switch")
+        // 第 2 拍正常推进：SOCKS 30ms 发布并首次落库
+        monitor1.refresh()
+        try await Task.sleep(nanoseconds: 120_000_000)
         let socksReading = try XCTUnwrap(monitor1.reading(for: "proxy-exit"))
         XCTAssertEqual(socksReading.measurement?.avgLatencyMs ?? -1, 30.0, accuracy: 0.1)
         XCTAssertEqual(socksReading.severity, .healthy)
 
-        let slot2Buckets = try await history1.buckets(slot: 2, window: .hour, now: Date().addingTimeInterval(5))
-        XCTAssertFalse(slot2Buckets.isEmpty, "First probe under newly switched SOCKS context must record to SQLite")
-        XCTAssertEqual(slot2Buckets.compactMap(\.maximum).max() ?? -1, 30.0, accuracy: 0.1, "SQLite must contain only SOCKS 30ms, never stale HTTP 900ms")
+        let slot2AfterSocks = try await history1.buckets(slot: 2, window: .hour, now: Date().addingTimeInterval(5))
+        XCTAssertEqual(slot2AfterSocks.reduce(0) { $0 + $1.samples }, 1)
+        XCTAssertEqual(slot2AfterSocks.compactMap(\.maximum).max() ?? -1, 30.0, accuracy: 0.1)
 
-        // 再验证已落库一次后，下一拍前再次切换系统代理端口时立即清空旧 UI 读数并重置首拍写库标志
-        proxyState.lock.withLock { proxyState.useSocks = false }
-        let proberResetCheck = NetworkProber(
-            proxySettingsReader: { ["HTTPSEnable": 1, "HTTPSProxy": "127.0.0.1", "HTTPSPort": 7891] },
-            executor: { _ in
-                try? await Task.sleep(nanoseconds: 200_000_000)
-                return 42.0
+        // 同一已落库 Monitor + HistoryStore 在 15s 冷却窗内（<1s）切系统代理端口至 7891 (42ms)：
+        // 验证 onUpdate 先经过 measurement == nil 占位过渡，且新端口首拍立刻落盘第 2 条记录
+        trackingPortChangeTransition = true
+        proxyState.lock.withLock { proxyState.mode = "http-7891" }
+        monitor1.refresh()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        trackingPortChangeTransition = false
+
+        XCTAssertTrue(sawNilProxyTransitionOnPortChange, "onUpdate must observe proxy-exit reset to nil placeholder upon context change")
+        XCTAssertEqual(monitor1.reading(for: "proxy-exit")?.measurement?.avgLatencyMs ?? -1, 42.0, accuracy: 0.1)
+        let slot2AfterPortChange = try await history1.buckets(slot: 2, window: .hour, now: Date().addingTimeInterval(5))
+        XCTAssertEqual(slot2AfterPortChange.reduce(0) { $0 + $1.samples }, 2, "Resetting initial-record flag on context change must record new port immediately within 15s window")
+        XCTAssertEqual(slot2AfterPortChange.compactMap(\.maximum).max() ?? -1, 42.0, accuracy: 0.1)
+
+        // c) 连续 60 次交替抖动 HTTP/SOCKS 的 proxySettingsReader 在单次 refresh() 下有界结束（每站最多 1 次探测）
+        final class FlappingProxyMock: @unchecked Sendable {
+            let lock = NSLock()
+            var readerCalls = 0
+            var probeCalls: [String: Int] = [:]
+        }
+        let flap = FlappingProxyMock()
+        let flapDefaults = try makeIsolatedDefaults()
+        flapDefaults.set(ProxyChoice.systemAuto.rawValue, forKey: "proxyMode")
+        let flapProber = NetworkProber(
+            proxySettingsReader: {
+                let idx = flap.lock.withLock { () -> Int in
+                    flap.readerCalls += 1
+                    return flap.readerCalls
+                }
+                if idx <= 60 && idx.isMultiple(of: 2) {
+                    return ["SOCKSEnable": 1, "SOCKSProxy": "127.0.0.1", "SOCKSPort": 7890]
+                }
+                return ["HTTPSEnable": 1, "HTTPSProxy": "127.0.0.1", "HTTPSPort": 7890]
+            },
+            executor: { plan in
+                flap.lock.withLock { flap.probeCalls[plan.site.id, default: 0] += 1 }
+                try? await Task.sleep(nanoseconds: 1_000_000)
+                return 25.0
             }
         )
-        let monitorReset = Monitor(defaults: defaults1, prober: proberResetCheck, history: try HistoryStore(path: ":memory:"))
-        defer { monitorReset.stop() }
-        XCTAssertEqual(monitorReset.readings.map(\.site.id), ["cn-direct", "global-direct", "proxy-exit"])
-        XCTAssertTrue(monitorReset.readings.allSatisfy { $0.measurement == nil })
+        let flapMonitor = Monitor(defaults: flapDefaults, prober: flapProber, history: try HistoryStore(path: ":memory:"))
+        defer { flapMonitor.stop() }
+        flapMonitor.refresh()
+        try await Task.sleep(nanoseconds: 250_000_000)
+        let flapCounts = flap.lock.withLock { flap.probeCalls }
+        for site in ProbeSite.defaultSites {
+            XCTAssertEqual(flapCounts[site.id], 1, "Single refresh() under flapping proxySettingsReader must run at most 1 probe for \(site.id)")
+        }
+        XCTAssertFalse(flapMonitor.busy)
 
         // ② 复审 #3：冷启动代理连败两拍、两路直连各需 2.8s 尚未返回时，第 2 拍代理断开必须判 Warning「代理断」而非 Critical「断网」
         let defaults2 = try makeIsolatedDefaults()
