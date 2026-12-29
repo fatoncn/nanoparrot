@@ -8,25 +8,8 @@ import XCTest
 @MainActor
 final class PopoverLayoutTests: XCTestCase {
     private var tempSuites: [String] = []
-    private var savedArgumentDomain: [String: Any] = [:]
-
-    /// 常驻滚动条会占用内容宽度；布局断言按叠加滚动条校准，仅在本进程的易失参数域内固定，不写系统偏好。
-    override func setUp() async throws {
-        let defaults = UserDefaults.standard
-        savedArgumentDomain = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
-        var pinned = savedArgumentDomain
-        pinned["AppleShowScrollBars"] = "WhenScrolling"
-        replaceArgumentDomain(with: pinned)
-        XCTAssertEqual(NSScroller.preferredScrollerStyle, .overlay)
-    }
-
-    private func replaceArgumentDomain(with domain: [String: Any]) {
-        UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain)
-        UserDefaults.standard.setVolatileDomain(domain, forName: UserDefaults.argumentDomain)
-    }
 
     override func tearDown() async throws {
-        replaceArgumentDomain(with: savedArgumentDomain)
         for suite in tempSuites {
             UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
         }
@@ -592,6 +575,9 @@ final class PopoverLayoutTests: XCTestCase {
             }
             findScroll(hostView)
             let sv = try XCTUnwrap(outerScroll)
+            // 常驻滚动条会占用内容宽度；右缘断言按叠加滚动条校准，故只固定被测滚动视图，不依赖系统偏好。
+            sv.scrollerStyle = .overlay
+            hostView.layoutSubtreeIfNeeded()
             let doc = try XCTUnwrap(sv.documentView)
             let maxY = max(0, doc.bounds.height - sv.contentView.bounds.height)
             sv.contentView.scroll(to: NSPoint(x: 0, y: maxY))
