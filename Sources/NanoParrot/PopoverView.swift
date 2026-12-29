@@ -882,7 +882,7 @@ private struct SettingsStrip: View {
                 Spacer(minLength: 0)
             }
             .frame(height: settingsControlHeight)
-        case .failed(let text, let fallbackURL):
+        case .failed(let text, let fallbackURL, let retryUpdate):
             HStack(spacing: 6) {
                 Text(text)
                     .foregroundStyle(Palette.orangeText.color)
@@ -892,9 +892,10 @@ private struct SettingsStrip: View {
                 Spacer(minLength: 4)
                 if let fallbackURL {
                     Button("下载页") { model.onOpenUpdateURL?(fallbackURL) }
-                } else {
-                    Button("重试") { model.onCheckForUpdates?() }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Palette.secondaryText.color)
                 }
+                Button("重试") { model.retryUpdate(retryUpdate) }
             }
             .frame(height: settingsControlHeight)
         }
