@@ -138,7 +138,7 @@ final class PopoverLayoutTests: XCTestCase {
     }
 
     func testAppVersionIgnoresExternalHostBundleAndReadsOfficialBundle() throws {
-        // Under xctest host, PopoverView.appVersion falls back to official 0.2.2 instead of xctest 16.0
+        // Under xctest host, PopoverView.appVersion falls back to official 0.2.3 instead of xctest 16.0
         XCTAssertEqual(PopoverView.appVersion, "0.2.3")
 
         let fm = FileManager.default

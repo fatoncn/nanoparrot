@@ -119,7 +119,8 @@ final class IconTests: XCTestCase {
         let rep = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: output)))
         XCTAssertEqual([rep.pixelsWide, rep.pixelsHigh], [side, side])
         let actual = rgba(try XCTUnwrap(rep.cgImage), side)
-        XCTAssertLessThanOrEqual(maxDifference(actual, rgba(Reference.appIcon(bird: true), side)), 1)
+        XCTAssertEqual(maxDifference(actual, rgba(Reference.appIcon(bird: true), side)), 0)
+        assertOutlineMatchesMenuFrameZero(actual, side)
 
         // 内缩 6px 避开描边，只统计底牌内部。
         let mask = rgba(Reference.cardMask(inset: 6), side)
@@ -160,6 +161,36 @@ final class IconTests: XCTestCase {
         XCTAssertTrue(blobs.allSatisfy { $0 > 1000 }, "\(blobs)")
     }
 
+    /// 每行最左 / 最右、每列最高 / 最低的墨点应与菜单栏第 0 帧放大 35 倍重合，只有下巴补缺和额尖削圆两小块例外。
+    private func assertOutlineMatchesMenuFrameZero(_ icon: [UInt8], _ side: Int) {
+        let zoom = 35
+        let menuSide = 18 * zoom
+        let menu = rgba(Reference.menu(frame: 0, severity: .healthy, blink: false, scale: zoom), menuSide)
+        func menuInk(_ x: Int, _ y: Int) -> Bool {
+            let (mx, my) = (x - 201, y - 198)
+            guard (0..<menuSide).contains(mx), (0..<menuSide).contains(my) else { return false }
+            return menu[(my * menuSide + mx) * 4 + 3] >= 128
+        }
+        // 底牌圆角外是透明像素，不算墨。
+        func iconInk(_ x: Int, _ y: Int) -> Bool {
+            let i = (y * side + x) * 4
+            return icon[i + 3] == 255 && icon[i] < 140
+        }
+        let span = 110..<914
+        let throat = (x: 595...622, y: 650...732), forehead = (x: 610...642, y: 526...554)
+        for i in span {
+            let edges: [(String, Int?, Int?, Bool)] = [
+                ("左缘", span.first { menuInk($0, i) }, span.first { iconInk($0, i) }, false),
+                ("右缘", span.last { menuInk($0, i) }, span.last { iconInk($0, i) }, throat.y.contains(i) || forehead.y.contains(i)),
+                ("顶缘", span.first { menuInk(i, $0) }, span.first { iconInk(i, $0) }, false),
+                ("底缘", span.last { menuInk(i, $0) }, span.last { iconInk(i, $0) }, throat.x.contains(i) || forehead.x.contains(i))
+            ]
+            for (name, expected, actual, exempt) in edges where !exempt {
+                XCTAssertLessThanOrEqual(abs((expected ?? -1) - (actual ?? -1)), 1, "\(name) \(i)")
+            }
+        }
+    }
+
     private func rgba(_ image: CGImage, _ side: Int) -> [UInt8] {
         var data = [UInt8](repeating: 0, count: side * side * 4)
         data.withUnsafeMutableBytes {
@@ -187,11 +218,10 @@ private enum Reference {
         """
     static let upper = "13.0 9.3 14.9 8.5 17.0 9.9 16.75 12.5 16.7 13.2 16.05 13.35 15.65 12.85 15.0 12.15 14.1 12.2 13.1 12.2 12.4 11.6 12.3 9.9 13.0 9.3"
     static let lower = "13.0 12.95 13.7 12.85 14.4 12.9 14.85 13.4 14.6 14.3 13.7 14.5 13.1 14.1 12.8 13.8 12.8 13.3 13.0 12.95"
-    static let slit = "12.65 12.0 13.6 12.1 14.6 12.1 15.2 12.4 15.1 12.8 15.0 13.1 14.85 13.4 14.4 13.0 13.7 13.05 12.75 13.05"
-    static let face = """
-        13.1 9.2 12.2 7.3 10.5 6.2 8.3 6.2 5.5 6.2 3.6 8.1 3.6 10.8 3.6 11.9 3.9 12.8 3.9 13.6 3.9 14.5 4.4 14.9 5.2 14.9 \
-        6.6 14.9 8.0 14.9 9.2 14.9 10.6 14.9 11.0 13.6 12.9 13.0 13.3 12.0 13.4 10.2 13.1 9.2
-        """
+    // 以下三段按 1024 图坐标书写。
+    static let chinPatch = "588 690 595 690 602 692 611 690 605 703 600.4 714 600.4 728 596 729 592 729 588 729 588 716 588 703 588 690"
+    static let foreheadCut = "616 526 619 537 623 543.5 650 535.5 650 541 650 547 642 553 632 553 622 553 612 553"
+    static let throatArc = "533 693.6 570 693.6 576 671 614 671"
     static let warningCrests = [
         "7.2 5.6 7.2 3.9 6.6 2.9 5.5 2.0 4.9 1.5 5.3 0.8 6.0 0.8 8.9 0.8 11.2 2.5 11.4 6.0",
         "4.4 6.6 4.5 5.3 3.8 4.5 2.7 4.0 2.0 3.6 2.2 2.9 2.9 2.8 5.2 2.5 7.4 3.6 8.0 5.8"
@@ -260,28 +290,37 @@ private enum Reference {
         c.setLineJoin(.round)
     }
 
+    static func pose(frame: Int, calm: Bool) -> CGAffineTransform {
+        let phase = Double(frame) * .pi / 3
+        let nod = cos(phase), spring = sin(phase)
+        return CGAffineTransform(translationX: 9 + (calm ? 0.55 : 0.3) * spring, y: 9 + (calm ? 0.7 : 0.4) * nod)
+            .rotated(by: (calm ? 0.15 : 0.07) * nod + (calm ? 0.06 : 0.04) * spring)
+            .scaledBy(x: calm ? 0.9 : 0.86, y: calm ? 0.9 : 0.86)
+            .translatedBy(x: -9.05, y: calm ? -9 : -8.8)
+    }
+
+    /// 头颈轮廓：越靠下的点越跟随静止底座。
+    static func neck(_ pose: CGAffineTransform) -> CGPath {
+        let still = CGAffineTransform(translationX: 9, y: 8.76).scaledBy(x: 0.9, y: 0.9)
+            .translatedBy(x: -9.05, y: -9).concatenating(pose.inverted())
+        return curve(body) { point in
+            let w = min(1, max(0, (point.y - 13) / 2.4)), q = point.applying(still)
+            return CGPoint(x: point.x + (q.x - point.x) * w, y: point.y + (q.y - point.y) * w)
+        }
+    }
+
     static func menu(frame: Int, severity: Severity, blink: Bool, scale: Int) -> CGImage {
         canvas(18 * scale, CGFloat(scale)) { c in
-            let phase = Double(frame) * .pi / 3
-            let nod = cos(phase), spring = sin(phase)
-            let calm = severity == .healthy
-            let pose = CGAffineTransform(translationX: 9 + (calm ? 0.55 : 0.3) * spring, y: 9 + (calm ? 0.7 : 0.4) * nod)
-                .rotated(by: (calm ? 0.15 : 0.07) * nod + (calm ? 0.06 : 0.04) * spring)
-                .scaledBy(x: calm ? 0.9 : 0.86, y: calm ? 0.9 : 0.86)
-                .translatedBy(x: -9.05, y: calm ? -9 : -8.8)
+            let spring = sin(Double(frame) * .pi / 3)
+            let pose = Self.pose(frame: frame, calm: severity == .healthy)
             c.concatenate(pose)
-            let still = CGAffineTransform(translationX: 9, y: 8.76).scaledBy(x: 0.9, y: 0.9)
-                .translatedBy(x: -9.05, y: -9).concatenating(pose.inverted())
-            let neck = curve(body) { point in
-                let w = min(1, max(0, (point.y - 13) / 2.4)), q = point.applying(still)
-                return CGPoint(x: point.x + (q.x - point.x) * w, y: point.y + (q.y - point.y) * w)
-            }
+            let neck = Self.neck(pose)
             switch severity {
             case .healthy:
                 useInk(c, 0, 0, 0)
                 fill(c, turned(curve(crest), -7 * spring, 8.5, 6))
                 fill(c, neck)
-                closedBeak(c, gap: 1.1)
+                closedBeak(c)
                 if blink {
                     let smile = CGMutablePath()
                     smile.move(to: CGPoint(x: 7.1, y: 10.9))
@@ -323,13 +362,12 @@ private enum Reference {
         }
     }
 
-    static func closedBeak(_ c: CGContext, gap: CGFloat) {
+    static func closedBeak(_ c: CGContext) {
         let shift: Map = { CGPoint(x: $0.x + 0.1, y: $0.y - 0.4) }
         let top = curve(upper, shift), bottom = curve(lower, shift)
         cut(c) {
-            if gap < 1 { fill(c, curve(slit, shift)) }
-            line(c, top, gap)
-            line(c, bottom, gap * 2 / 3)
+            line(c, top, 1.1)
+            line(c, bottom, 1.1 * 2 / 3)
         }
         fill(c, top)
         fill(c, bottom)
@@ -385,18 +423,43 @@ private enum Reference {
             c.restoreGState()
 
             guard bird else { return }
-            c.translateBy(x: 512, y: 518)
-            c.scaleBy(x: 32.5, y: 32.5)
-            c.translateBy(x: -9.05, y: -9.2)
+            c.translateBy(x: 201, y: 198)
+            c.scaleBy(x: 35, y: 35)
             c.beginTransparencyLayer(auxiliaryInfo: nil)
             useInk(c, 0.11, 0.105, 0.10)
-            fill(c, curve(crest))
-            fill(c, curve(body))
-            cut(c) { fill(c, curve(face)) }
-            closedBeak(c, gap: 0.78)
-            fill(c, disc(8.75, 9.85, 2.35, 2.4))
-            cut(c) { fill(c, disc(9.42, 9.18, 1, 1)) }
+            openFaceBird(c)
             c.endTransparencyLayer()
         }
+    }
+
+    /// 菜单栏第 0 帧的轮廓与姿态，头颈等厚内缩成白脸，眼睛改为实心圆挖小高光。
+    static func openFaceBird(_ c: CGContext) {
+        let pose = Self.pose(frame: 0, calm: true)
+        var fromIcon = pose.concatenating(CGAffineTransform(a: 35, b: 0, c: 0, d: 35, tx: 201, ty: 198)).inverted()
+        func band(_ path: CGPath, _ width: CGFloat) -> CGPath {
+            path.copy(strokingWithWidth: width, lineCap: .round, lineJoin: .round, miterLimit: 10)
+        }
+        let neck = Self.neck(pose)
+        var face = neck.subtracting(band(neck, 3.2))
+        face = face.subtracting(band(face, 1.2))
+        face = face.union(band(face, 1.2))
+        let n = throatArc.split(separator: " ").map { Double($0)! }
+        let throat = CGMutablePath()
+        throat.move(to: CGPoint(x: n[0], y: n[1]))
+        throat.addCurve(to: CGPoint(x: n[6], y: n[7]), control1: CGPoint(x: n[2], y: n[3]), control2: CGPoint(x: n[4], y: n[5]))
+        for (x, y) in [(626.0, 671.0), (626, 599), (473, 599), (473, 693.6)] { throat.addLine(to: CGPoint(x: x, y: y)) }
+        throat.closeSubpath()
+
+        c.concatenate(pose)
+        fill(c, curve(crest))
+        fill(c, neck)
+        fill(c, curve(chinPatch).copy(using: &fromIcon)!)
+        cut(c) {
+            fill(c, face.union(throat.copy(using: &fromIcon)!))
+            fill(c, curve(foreheadCut).copy(using: &fromIcon)!)
+        }
+        closedBeak(c)
+        fill(c, disc(8.75, 9.85, 2.35, 2.4))
+        cut(c) { fill(c, disc(9.42, 9.18, 0.75, 0.75)) }
     }
 }

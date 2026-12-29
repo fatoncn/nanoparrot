@@ -83,10 +83,9 @@ private func renderIconBitmap(pixels: Int, pointSize: Int) -> NSBitmapImageRep {
     ctx.strokePath()
     ctx.restoreGState()
 
-    // 3. Cockatiel in a single ink: solid crest and neck, large open face, no blush.
-    ctx.translateBy(x: 512, y: 518)
-    ctx.scaleBy(x: 32.5, y: 32.5)
-    ctx.translateBy(x: -9.05, y: -9.2)
+    // 3. Cockatiel in a single ink, posed exactly like menu bar frame 0 at 35 px per point.
+    ctx.translateBy(x: birdOrigin.x, y: birdOrigin.y)
+    ctx.scaleBy(x: birdScale, y: birdScale)
     // Isolated layer: `.clear` gaps cut only the ink, never the card underneath.
     ctx.beginTransparencyLayer(auxiliaryInfo: nil)
     let ink = CGColor(srgbRed: 0.11, green: 0.105, blue: 0.10, alpha: 1.0)
@@ -105,13 +104,39 @@ private func renderIconBitmap(pixels: Int, pointSize: Int) -> NSBitmapImageRep {
 
 private func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x, y: y) }
 
-/// Closed path from a start point and (control 1, control 2, end) curves, in 18x18 design units.
-private func shape(_ start: CGPoint, _ curves: [(CGPoint, CGPoint, CGPoint)]) -> CGPath {
+/// Closed path from a start point and (control 1, control 2, end) curves; `map` transforms each point.
+private func shape(_ start: CGPoint, _ curves: [(CGPoint, CGPoint, CGPoint)],
+                   map: (CGPoint) -> CGPoint = { $0 }) -> CGPath {
     let path = CGMutablePath()
-    path.move(to: start)
-    for (control1, control2, end) in curves { path.addCurve(to: end, control1: control1, control2: control2) }
+    path.move(to: map(start))
+    for (control1, control2, end) in curves {
+        path.addCurve(to: map(end), control1: map(control1), control2: map(control2))
+    }
     path.closeSubpath()
     return path
+}
+
+private let birdScale: CGFloat = 35
+private let birdOrigin = p(201, 198)
+/// Menu bar frame 0: the head leans forward by 0.15 rad.
+private let pose = CGAffineTransform(translationX: 9, y: 9.7)
+    .rotated(by: 0.15).scaledBy(x: 0.9, y: 0.9).translatedBy(x: -9.05, y: -9)
+/// Resting base; lower points follow it so the flat bottom stays level while the head leans.
+private let still = CGAffineTransform(translationX: 9, y: 8.76)
+    .scaledBy(x: 0.9, y: 0.9).translatedBy(x: -9.05, y: -9).concatenating(pose.inverted())
+
+private func anchor(_ point: CGPoint) -> CGPoint {
+    let weight = min(1, max(0, (point.y - 13) / 2.4))
+    let fixed = point.applying(still)
+    return p(point.x + (fixed.x - point.x) * weight, point.y + (fixed.y - point.y) * weight)
+}
+
+private extension CGPath {
+    func band(_ width: CGFloat) -> CGPath {
+        copy(strokingWithWidth: width, lineCap: .round, lineJoin: .round, miterLimit: 10)
+    }
+    func inset(_ distance: CGFloat) -> CGPath { subtracting(band(2 * distance)) }
+    func outset(_ distance: CGFloat) -> CGPath { union(band(2 * distance)) }
 }
 
 private func drawBird(in ctx: CGContext) {
@@ -131,6 +156,13 @@ private func drawBird(in ctx: CGContext) {
         }
         ctx.setBlendMode(.normal)
     }
+    /// The hand-tuned throat and forehead shapes below are written in 1024 px icon coordinates.
+    var iconToDesign = pose
+        .concatenating(CGAffineTransform(a: birdScale, b: 0, c: 0, d: birdScale, tx: birdOrigin.x, ty: birdOrigin.y))
+        .inverted()
+    func fromIcon(_ path: CGPath) -> CGPath { path.copy(using: &iconToDesign)! }
+
+    ctx.concatenate(pose)
 
     // Crest and neck: same outline as the healthy pose in ParrotIconRenderer.
     fill(shape(p(5.6, 6.6), [
@@ -138,7 +170,7 @@ private func drawBird(in ctx: CGContext) {
         (p(2.0, 3.4), p(1.9, 2.6), p(2.5, 2.3)),
         (p(5.4, 0.5), p(9.8, 1.2), p(10.8, 5.6))
     ]))
-    fill(shape(p(2.5, 16.6), [
+    let body = shape(p(2.5, 16.6), [
         (p(2.1, 16.6), p(1.9, 16.3), p(2.0, 15.9)),
         (p(2.4, 14.4), p(1.7, 12.8), p(1.7, 10.8)),
         (p(1.7, 7.0), p(4.5, 4.3), p(8.2, 4.3)),
@@ -146,46 +178,51 @@ private func drawBird(in ctx: CGContext) {
         (p(14.2, 12.2), p(13.2, 13.9), p(12.0, 14.7)),
         (p(11.6, 15.0), p(11.6, 15.5), p(11.7, 15.9)),
         (p(11.8, 16.3), p(11.6, 16.6), p(11.2, 16.6))
-    ]))
-    // Open face: meets the beak on the right, runs parallel to the flat base.
-    erase(shape(p(13.1, 9.2), [
-        (p(12.2, 7.3), p(10.5, 6.2), p(8.3, 6.2)),
-        (p(5.5, 6.2), p(3.6, 8.1), p(3.6, 10.8)),
-        (p(3.6, 11.9), p(3.9, 12.8), p(3.9, 13.6)),
-        (p(3.9, 14.5), p(4.4, 14.9), p(5.2, 14.9)),
-        (p(6.6, 14.9), p(8.0, 14.9), p(9.2, 14.9)),
-        (p(10.6, 14.9), p(11.0, 13.6), p(12.9, 13.0)),
-        (p(13.3, 12.0), p(13.4, 10.2), p(13.1, 9.2))
-    ]))
+    ], map: anchor)
+    fill(body)
+    // Small ink patch that evens out the notch under the chin.
+    fill(fromIcon(shape(p(588, 690), [
+        (p(595, 690), p(602, 692), p(611, 690)),
+        (p(605, 703), p(600.4, 714), p(600.4, 728)),
+        (p(596, 729), p(592, 729), p(588, 729)),
+        (p(588, 716), p(588, 703), p(588, 690))
+    ])))
 
-    ctx.saveGState()
-    ctx.translateBy(x: 0.1, y: -0.4)
+    // Open face: the neck inset by an even 1.6 rim with softened corners, plus a hand-drawn throat arc.
+    let throat = CGMutablePath()
+    throat.move(to: p(533, 693.6))
+    throat.addCurve(to: p(614, 671), control1: p(570, 693.6), control2: p(576, 671))
+    for point in [p(626, 671), p(626, 599), p(473, 599), p(473, 693.6)] { throat.addLine(to: point) }
+    throat.closeSubpath()
+    // Cleared in one pass: two overlapping passes would leave a visible step along the shared edge.
+    erase(body.inset(1.6).inset(0.6).outset(0.6).union(fromIcon(throat)))
+    // Round off the sharp tip where the forehead rim ends.
+    erase(fromIcon(shape(p(616, 526), [
+        (p(619, 537), p(623, 543.5), p(650, 535.5)),
+        (p(650, 541), p(650, 547), p(642, 553)),
+        (p(632, 553), p(622, 553), p(612, 553))
+    ])))
+
+    let beakOffset = CGAffineTransform(translationX: 0.1, y: -0.4)
     let upper = shape(p(13.0, 9.3), [
         (p(14.9, 8.5), p(17.0, 9.9), p(16.75, 12.5)),
         (p(16.7, 13.2), p(16.05, 13.35), p(15.65, 12.85)),
         (p(15.0, 12.15), p(14.1, 12.2), p(13.1, 12.2)),
         (p(12.4, 11.6), p(12.3, 9.9), p(13.0, 9.3))
-    ])
+    ]) { $0.applying(beakOffset) }
     let lower = shape(p(13.0, 12.95), [
         (p(13.7, 12.85), p(14.4, 12.9), p(14.85, 13.4)),
         (p(14.6, 14.3), p(13.7, 14.5), p(13.1, 14.1)),
         (p(12.8, 13.8), p(12.8, 13.3), p(13.0, 12.95))
-    ])
-    // The narrow gap would leave a sliver of ink between the two halves; clear it first.
-    erase(shape(p(12.65, 12.0), [
-        (p(13.6, 12.1), p(14.6, 12.1), p(15.2, 12.4)),
-        (p(15.1, 12.8), p(15.0, 13.1), p(14.85, 13.4)),
-        (p(14.4, 13.0), p(13.7, 13.05), p(12.75, 13.05))
-    ]))
-    erase(upper, outline: 0.78)
-    erase(lower, outline: 0.78 * 2 / 3)
+    ]) { $0.applying(beakOffset) }
+    erase(upper, outline: 1.1)
+    erase(lower, outline: 1.1 * 2 / 3)
     fill(upper)
     fill(lower)
-    ctx.restoreGState()
 
-    // Eye on the open face: solid disc with a cut-out highlight.
+    // Eye on the open face: solid disc with a small cut-out highlight.
     fill(CGPath(ellipseIn: CGRect(x: 6.4, y: 7.45, width: 4.7, height: 4.8), transform: nil))
-    erase(CGPath(ellipseIn: CGRect(x: 8.42, y: 8.18, width: 2, height: 2), transform: nil))
+    erase(CGPath(ellipseIn: CGRect(x: 8.67, y: 8.43, width: 1.5, height: 1.5), transform: nil))
 }
 
 private func writePNG(pixels: Int, pointSize: Int, to url: URL) throws {
