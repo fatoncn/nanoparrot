@@ -35,12 +35,13 @@ public enum ParrotIconRenderer {
         let phase = Double(frame % 6) * .pi / 3
         let nod = cos(phase)
         let spring = sin(phase)
-        // 告警态多了炸冠与右上角符号，整体与位移略收，使 1x / 2x 位图四边都留出至少 1px 空白。
-        context.translateBy(x: 9 + (alert ? 0.3 : 0.55) * spring, y: 9 + (alert ? 0.4 : 0.7) * nod)
-        context.rotate(by: (alert ? 0.07 : 0.15) * nod + (alert ? 0.04 : 0.06) * spring)
+        // 告警态多了羽冠与右上角符号，整体与位移略收，使 1x / 2x 位图四边都留出至少 1px 空白。
         let scale = alert ? 0.86 : 0.9
-        context.scaleBy(x: scale, y: scale)
-        context.translateBy(x: -9.05, y: alert ? -8.8 : -9)
+        let pose = CGAffineTransform(translationX: 9 + (alert ? 0.3 : 0.55) * spring, y: 9 + (alert ? 0.4 : 0.7) * nod)
+            .rotated(by: (alert ? 0.07 : 0.15) * nod + (alert ? 0.04 : 0.06) * spring)
+            .scaledBy(x: scale, y: scale)
+            .translatedBy(x: -9.05, y: alert ? -8.8 : -9)
+        context.concatenate(pose)
 
         let ink: CGColor = switch severity {
         case .healthy: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
@@ -52,238 +53,142 @@ public enum ParrotIconRenderer {
         context.setLineCap(.round)
         context.setLineJoin(.round)
 
+        let body = silhouette(pose: pose)
         switch severity {
         case .healthy:
             context.fill(calmCrest(spring: spring))
-            context.fill(hood())
+            context.fill(body)
             drawClosedBeak(in: context)
             if blink {
                 let smile = CGMutablePath()
-                smile.move(to: CGPoint(x: 8.3, y: 11.5))
-                smile.addQuadCurve(to: CGPoint(x: 11.1, y: 11.5), control: CGPoint(x: 9.7, y: 9.2))
-                context.stroke(smile, width: 1.3)
+                smile.move(to: p(7.1, 10.9))
+                smile.addQuadCurve(to: p(10.9, 10.9), control: p(9.0, 7.7))
+                context.erase(smile, outline: 1.35)
             } else {
-                context.fill(oval(9.9, 10.9, 1.7, 1.95))
-                context.erase(oval(10.4, 10.15, 0.55, 0.6))
+                context.erase(oval(8.75, 9.85, 2.35, 2.4))
+                context.fill(oval(9.42, 9.18, 1.0, 1.0))
             }
         case .warning:
-            context.fill(warningCrest())
-            context.fill(hood())
-            drawOpenBeak(in: context, wide: false)
-            context.fill(oval(9.7, 10.9, 1.8, 1.95))
-            context.erase(oval(10.1, 10.8, 0.65, 0.65))
+            warningCrest().forEach { context.fill($0) }
+            context.fill(body)
+            drawOpenBeak(in: context, critical: false)
+            context.erase(oval(8.65, 9.9, 2.5, 2.55))
+            context.fill(oval(8.7, 9.9, 0.85, 0.85))
             context.stroke(shakeLines(), width: 0.989)
         case .critical:
-            context.fill(criticalCrest())
-            context.fill(wideFaceHood())
-            drawOpenBeak(in: context, wide: true)
+            criticalCrest().forEach { context.fill($0) }
+            context.fill(body)
+            drawOpenBeak(in: context, critical: true)
             let squint = CGMutablePath()
-            squint.move(to: CGPoint(x: 8.1, y: 8.5))
-            squint.addLine(to: CGPoint(x: 11, y: 10.7))
-            squint.addLine(to: CGPoint(x: 8.1, y: 12.9))
-            context.stroke(squint, width: 1.4)
+            squint.move(to: p(6.6, 7.8))
+            squint.addLine(to: p(9.7, 9.9))
+            squint.addLine(to: p(6.6, 12.0))
+            context.erase(squint, outline: 1.55)
             context.stroke(angerVein(), width: 0.9)
         }
     }
 
-    // MARK: - 头冠
+    // MARK: - 羽冠
 
-    /// 单撮呆毛：根部固定，尖端随 `spring` 摆动。
+    /// 常态单撮冠羽：根部固定，尖端随 `spring` 摆动。
     private static func calmCrest(spring: CGFloat) -> CGPath {
-        let path = CGMutablePath()
-        path.move(to: CGPoint(x: 6.4, y: 6))
-        path.addCurve(to: CGPoint(x: 3.4, y: 2.7),
-                      control1: CGPoint(x: 6.5, y: 3.8), control2: CGPoint(x: 5.3, y: 2.6))
-        path.addCurve(to: CGPoint(x: 3.1, y: 1.7),
-                      control1: CGPoint(x: 2.7, y: 2.7), control2: CGPoint(x: 2.6, y: 2))
-        path.addCurve(to: CGPoint(x: 10.8, y: 5.4),
-                      control1: CGPoint(x: 6.2, y: -0.1), control2: CGPoint(x: 10.2, y: 1.2))
-        path.closeSubpath()
-        return rotated(path, degrees: -7 * spring, around: CGPoint(x: 8.5, y: 6))
+        rotated(shape(p(5.6, 6.6), [
+            (p(5.8, 4.6), p(4.4, 3.4), p(2.7, 3.4)),
+            (p(2.0, 3.4), p(1.9, 2.6), p(2.5, 2.3)),
+            (p(5.4, 0.5), p(9.8, 1.2), p(10.8, 5.6))
+        ]), degrees: -7 * spring, around: p(8.5, 6))
     }
 
-    private static func warningCrest() -> CGPath {
-        let path = CGMutablePath()
-        path.move(to: CGPoint(x: 2.6, y: 8.4))
-        path.addCurve(to: CGPoint(x: 1.3, y: 5),
-                      control1: CGPoint(x: 1.5, y: 7.4), control2: CGPoint(x: 1.1, y: 6.2))
-        path.addCurve(to: CGPoint(x: 6.2, y: 6.2),
-                      control1: CGPoint(x: 3.2, y: 4.8), control2: CGPoint(x: 5, y: 5.2))
-        path.closeSubpath()
-        path.move(to: CGPoint(x: 4.4, y: 6.6))
-        path.addCurve(to: CGPoint(x: 4.8, y: 2.2),
-                      control1: CGPoint(x: 3.8, y: 5), control2: CGPoint(x: 4, y: 3.4))
-        path.addCurve(to: CGPoint(x: 8.8, y: 5.6),
-                      control1: CGPoint(x: 6.8, y: 2.8), control2: CGPoint(x: 8.3, y: 4))
-        path.closeSubpath()
-        path.move(to: CGPoint(x: 7.4, y: 5.6))
-        path.addCurve(to: CGPoint(x: 10.2, y: 2),
-                      control1: CGPoint(x: 7.6, y: 4.2), control2: CGPoint(x: 8.6, y: 2.9))
-        path.addCurve(to: CGPoint(x: 11, y: 6.4),
-                      control1: CGPoint(x: 11.4, y: 3.2), control2: CGPoint(x: 11.7, y: 4.9))
-        path.closeSubpath()
-        return path
+    /// 两簇都向后掠、前高后低，根部埋进头顶；尖端圆润。
+    private static func warningCrest() -> [CGPath] {
+        [shape(p(7.2, 5.6), [
+            (p(7.2, 3.9), p(6.6, 2.9), p(5.5, 2.0)),
+            (p(4.9, 1.5), p(5.3, 0.8), p(6.0, 0.8)),
+            (p(8.9, 0.8), p(11.2, 2.5), p(11.4, 6.0))
+        ]), shape(p(4.4, 6.6), [
+            (p(4.5, 5.3), p(3.8, 4.5), p(2.7, 4.0)),
+            (p(2.0, 3.6), p(2.2, 2.9), p(2.9, 2.8)),
+            (p(5.2, 2.5), p(7.4, 3.6), p(8.0, 5.8))
+        ])]
     }
 
-    private static func criticalCrest() -> CGPath {
-        let path = CGMutablePath()
-        path.move(to: CGPoint(x: 2.2, y: 9))
-        path.addCurve(to: CGPoint(x: 0.5, y: 3.6),
-                      control1: CGPoint(x: 0.9, y: 7.3), control2: CGPoint(x: 0.3, y: 5.5))
-        path.addCurve(to: CGPoint(x: 6.4, y: 6.2),
-                      control1: CGPoint(x: 2.9, y: 3.5), control2: CGPoint(x: 5.2, y: 4.6))
-        path.closeSubpath()
-        path.move(to: CGPoint(x: 4, y: 6.8))
-        path.addCurve(to: CGPoint(x: 4.4, y: 0.3),
-                      control1: CGPoint(x: 3.1, y: 4.6), control2: CGPoint(x: 3.3, y: 2.2))
-        path.addCurve(to: CGPoint(x: 8.9, y: 5.6),
-                      control1: CGPoint(x: 6.8, y: 1.2), control2: CGPoint(x: 8.5, y: 3.4))
-        path.closeSubpath()
-        path.move(to: CGPoint(x: 7.4, y: 5.6))
-        path.addCurve(to: CGPoint(x: 10.8, y: 0.1),
-                      control1: CGPoint(x: 7.5, y: 3.6), control2: CGPoint(x: 8.8, y: 1.4))
-        path.addCurve(to: CGPoint(x: 11.4, y: 6.6),
-                      control1: CGPoint(x: 12.2, y: 1.9), control2: CGPoint(x: 12.4, y: 4.5))
-        path.closeSubpath()
-        return path
+    /// 比警告更高、更外张，尖端收锐。
+    private static func criticalCrest() -> [CGPath] {
+        [shape(p(7.4, 5.6), [
+            (p(7.5, 3.6), p(6.7, 1.8), p(5.0, 0.2)),
+            (p(8.4, 0.0), p(11.4, 2.0), p(11.6, 6.2)),
+            (p(10.0, 6.4), p(8.7, 6.2), p(7.4, 5.6))
+        ]), shape(p(3.9, 7.2), [
+            (p(3.9, 5.4), p(2.9, 3.9), p(1.0, 2.7)),
+            (p(4.0, 2.3), p(6.8, 3.5), p(7.8, 5.8)),
+            (p(6.5, 6.4), p(5.2, 6.9), p(3.9, 7.2))
+        ])]
     }
 
-    // MARK: - 头套（包住白脸的深色轮廓）
+    // MARK: - 头颈
 
-    private static func hood() -> CGPath {
-        let path = CGMutablePath()
-        path.move(to: CGPoint(x: 14.1, y: 8))
-        path.addCurve(to: CGPoint(x: 8.3, y: 4.2),
-                      control1: CGPoint(x: 13, y: 5.6), control2: CGPoint(x: 10.9, y: 4.2))
-        path.addCurve(to: CGPoint(x: 1.6, y: 10.6),
-                      control1: CGPoint(x: 4.5, y: 4.2), control2: CGPoint(x: 1.6, y: 6.9))
-        path.addCurve(to: CGPoint(x: 8.2, y: 17),
-                      control1: CGPoint(x: 1.6, y: 14.3), control2: CGPoint(x: 4.4, y: 17))
-        path.addCurve(to: CGPoint(x: 12.4, y: 15.7),
-                      control1: CGPoint(x: 9.9, y: 17), control2: CGPoint(x: 11.3, y: 16.5))
-        path.addCurve(to: CGPoint(x: 12, y: 14.7),
-                      control1: CGPoint(x: 12.95, y: 15.25), control2: CGPoint(x: 12.6, y: 14.6))
-        path.addCurve(to: CGPoint(x: 11.4, y: 14.75),
-                      control1: CGPoint(x: 11.7, y: 14.75), control2: CGPoint(x: 11.6, y: 14.75))
-        path.addCurve(to: CGPoint(x: 6.7, y: 11),
-                      control1: CGPoint(x: 8.7, y: 14.7), control2: CGPoint(x: 6.7, y: 13.3))
-        path.addCurve(to: CGPoint(x: 11.3, y: 6.9),
-                      control1: CGPoint(x: 6.7, y: 8.6), control2: CGPoint(x: 8.8, y: 6.9))
-        path.addCurve(to: CGPoint(x: 13.4, y: 8.2),
-                      control1: CGPoint(x: 12.2, y: 6.9), control2: CGPoint(x: 12.9, y: 7.5))
-        path.addCurve(to: CGPoint(x: 14.1, y: 8),
-                      control1: CGPoint(x: 13.7, y: 8.6), control2: CGPoint(x: 14.35, y: 8.5))
-        path.closeSubpath()
-        return path
-    }
-
-    /// 严重态白脸开口略撑大，给 `>` 挤眼四周留白。
-    private static func wideFaceHood() -> CGPath {
-        let path = CGMutablePath()
-        path.move(to: CGPoint(x: 14.1, y: 8))
-        path.addCurve(to: CGPoint(x: 8.3, y: 4.2),
-                      control1: CGPoint(x: 13, y: 5.6), control2: CGPoint(x: 10.9, y: 4.2))
-        path.addCurve(to: CGPoint(x: 1.6, y: 10.6),
-                      control1: CGPoint(x: 4.5, y: 4.2), control2: CGPoint(x: 1.6, y: 6.9))
-        path.addCurve(to: CGPoint(x: 8.2, y: 17),
-                      control1: CGPoint(x: 1.6, y: 14.3), control2: CGPoint(x: 4.4, y: 17))
-        path.addCurve(to: CGPoint(x: 11.75, y: 16.15),
-                      control1: CGPoint(x: 9.6, y: 17), control2: CGPoint(x: 10.8, y: 16.7))
-        path.addCurve(to: CGPoint(x: 11.4, y: 15.05),
-                      control1: CGPoint(x: 12.35, y: 15.75), control2: CGPoint(x: 12, y: 15))
-        path.addCurve(to: CGPoint(x: 11.1, y: 15.05),
-                      control1: CGPoint(x: 11.3, y: 15.06), control2: CGPoint(x: 11.2, y: 15.06))
-        path.addCurve(to: CGPoint(x: 5.6, y: 10.8),
-                      control1: CGPoint(x: 8.1, y: 14.8), control2: CGPoint(x: 5.6, y: 13.4))
-        path.addCurve(to: CGPoint(x: 10.9, y: 6.75),
-                      control1: CGPoint(x: 5.6, y: 8.4), control2: CGPoint(x: 8.2, y: 6.75))
-        path.addCurve(to: CGPoint(x: 13.4, y: 8.2),
-                      control1: CGPoint(x: 12, y: 6.75), control2: CGPoint(x: 12.8, y: 7.4))
-        path.addCurve(to: CGPoint(x: 14.1, y: 8),
-                      control1: CGPoint(x: 13.7, y: 8.6), control2: CGPoint(x: 14.35, y: 8.5))
-        path.closeSubpath()
-        return path
+    /// 四态共用的实心头颈。越靠下的点越跟随静止底座，点头时颈部自然弯曲、底边始终停在 15.6pt。
+    private static func silhouette(pose: CGAffineTransform) -> CGPath {
+        let still = CGAffineTransform(translationX: 9, y: 8.76)
+            .scaledBy(x: 0.9, y: 0.9)
+            .translatedBy(x: -9.05, y: -9)
+            .concatenating(pose.inverted())
+        return shape(p(2.5, 16.6), [
+            (p(2.1, 16.6), p(1.9, 16.3), p(2.0, 15.9)),
+            (p(2.4, 14.4), p(1.7, 12.8), p(1.7, 10.8)),
+            (p(1.7, 7.0), p(4.5, 4.3), p(8.2, 4.3)),
+            (p(11.6, 4.3), p(14.0, 6.7), p(14.2, 9.9)),
+            (p(14.2, 12.2), p(13.2, 13.9), p(12.0, 14.7)),
+            (p(11.6, 15.0), p(11.6, 15.5), p(11.7, 15.9)),
+            (p(11.8, 16.3), p(11.6, 16.6), p(11.2, 16.6))
+        ]) { point in
+            let weight = min(1, max(0, (point.y - 13) / 2.4))
+            let fixed = point.applying(still)
+            return p(point.x + (fixed.x - point.x) * weight, point.y + (fixed.y - point.y) * weight)
+        }
     }
 
     // MARK: - 喙（先挖出留白，再上墨）
 
+    /// 圆润闭合喙：上喙饱满下勾，下喙只露一小片并贴住上喙。
     private static func drawClosedBeak(in context: CGContext) {
-        let upper = CGMutablePath()
-        upper.move(to: CGPoint(x: 13.05, y: 9.6))
-        upper.addCurve(to: CGPoint(x: 16.55, y: 12.2),
-                       control1: CGPoint(x: 14.75, y: 8.9), control2: CGPoint(x: 16.65, y: 10))
-        upper.addCurve(to: CGPoint(x: 15.55, y: 12.6),
-                       control1: CGPoint(x: 16.5, y: 12.9), control2: CGPoint(x: 15.95, y: 13))
-        upper.addCurve(to: CGPoint(x: 13.15, y: 11.9),
-                       control1: CGPoint(x: 14.85, y: 12), control2: CGPoint(x: 14.05, y: 11.8))
-        upper.addCurve(to: CGPoint(x: 13.05, y: 9.6),
-                       control1: CGPoint(x: 12.55, y: 11.3), control2: CGPoint(x: 12.45, y: 10.1))
-        upper.closeSubpath()
-        let lower = CGMutablePath()
-        lower.move(to: CGPoint(x: 12.85, y: 12.8))
-        lower.addCurve(to: CGPoint(x: 14.55, y: 13.3),
-                       control1: CGPoint(x: 13.55, y: 12.7), control2: CGPoint(x: 14.15, y: 12.9))
-        lower.addCurve(to: CGPoint(x: 13.05, y: 14.1),
-                       control1: CGPoint(x: 14.35, y: 14), control2: CGPoint(x: 13.65, y: 14.3))
-        lower.addCurve(to: CGPoint(x: 12.85, y: 12.8),
-                       control1: CGPoint(x: 12.65, y: 13.8), control2: CGPoint(x: 12.65, y: 13.2))
-        lower.closeSubpath()
-        context.erase(upper, outline: 1.5)
-        context.erase(lower, outline: 1.1)
+        let offset = CGAffineTransform(translationX: 0.1, y: -0.4)
+        let upper = shape(p(13.0, 9.3), [
+            (p(14.9, 8.5), p(17.0, 9.9), p(16.75, 12.5)),
+            (p(16.7, 13.2), p(16.05, 13.35), p(15.65, 12.85)),
+            (p(15.0, 12.15), p(14.1, 12.2), p(13.1, 12.2)),
+            (p(12.4, 11.6), p(12.3, 9.9), p(13.0, 9.3))
+        ]) { $0.applying(offset) }
+        let lower = shape(p(13.0, 12.95), [
+            (p(13.7, 12.85), p(14.4, 12.9), p(14.85, 13.4)),
+            (p(14.6, 14.3), p(13.7, 14.5), p(13.1, 14.1)),
+            (p(12.8, 13.8), p(12.8, 13.3), p(13.0, 12.95))
+        ]) { $0.applying(offset) }
+        context.erase(upper, outline: 1.1)
+        context.erase(lower, outline: 1.1 * 2 / 3)
         context.fill(upper)
         context.fill(lower)
     }
 
-    /// 上下喙在喙根相连、朝右张开；坐标以喙根为原点。
-    private static func drawOpenBeak(in context: CGContext, wide: Bool) {
-        let upper = CGMutablePath()
-        let lower = CGMutablePath()
-        if wide {
-            upper.move(to: CGPoint(x: 0, y: 0.5))
-            upper.addCurve(to: CGPoint(x: 1.7, y: -3.1),
-                           control1: CGPoint(x: -0.5, y: -1), control2: CGPoint(x: 0.1, y: -2.9))
-            upper.addCurve(to: CGPoint(x: 4.5, y: -0.9),
-                           control1: CGPoint(x: 3.5, y: -3.2), control2: CGPoint(x: 4.7, y: -2.3))
-            upper.addCurve(to: CGPoint(x: 3.7, y: -0.7),
-                           control1: CGPoint(x: 4.4, y: -0.4), control2: CGPoint(x: 4, y: -0.4))
-            upper.addCurve(to: CGPoint(x: 0, y: 0.5),
-                           control1: CGPoint(x: 2.9, y: -1.1), control2: CGPoint(x: 1.8, y: -0.4))
-            upper.closeSubpath()
-            lower.move(to: CGPoint(x: -0.1, y: 0.1))
-            lower.addCurve(to: CGPoint(x: 3.1, y: 2.7),
-                           control1: CGPoint(x: 0.9, y: 0.6), control2: CGPoint(x: 2, y: 1.6))
-            lower.addCurve(to: CGPoint(x: 0.6, y: 3.3),
-                           control1: CGPoint(x: 3, y: 3.6), control2: CGPoint(x: 1.7, y: 3.9))
-            lower.addCurve(to: CGPoint(x: -0.1, y: 0.1),
-                           control1: CGPoint(x: -0.2, y: 2.4), control2: CGPoint(x: -0.5, y: 1.2))
-            lower.closeSubpath()
-        } else {
-            upper.move(to: CGPoint(x: 0, y: 0.5))
-            upper.addCurve(to: CGPoint(x: 1.7, y: -2.7),
-                           control1: CGPoint(x: -0.5, y: -1), control2: CGPoint(x: 0.1, y: -2.6))
-            upper.addCurve(to: CGPoint(x: 4.5, y: -0.1),
-                           control1: CGPoint(x: 3.5, y: -2.8), control2: CGPoint(x: 4.7, y: -1.7))
-            upper.addCurve(to: CGPoint(x: 3.7, y: 0.05),
-                           control1: CGPoint(x: 4.4, y: 0.4), control2: CGPoint(x: 4, y: 0.4))
-            upper.addCurve(to: CGPoint(x: 0, y: 0.5),
-                           control1: CGPoint(x: 2.9, y: -0.6), control2: CGPoint(x: 1.8, y: -0.4))
-            upper.closeSubpath()
-            lower.move(to: CGPoint(x: -0.1, y: 0.1))
-            lower.addCurve(to: CGPoint(x: 3.1, y: 1.9),
-                           control1: CGPoint(x: 0.9, y: 0.6), control2: CGPoint(x: 2, y: 1.2))
-            lower.addCurve(to: CGPoint(x: 0.6, y: 2.8),
-                           control1: CGPoint(x: 3, y: 2.8), control2: CGPoint(x: 1.7, y: 3.3))
-            lower.addCurve(to: CGPoint(x: -0.1, y: 0.1),
-                           control1: CGPoint(x: -0.2, y: 2.4), control2: CGPoint(x: -0.5, y: 1.2))
-            lower.closeSubpath()
-        }
-        let root = CGAffineTransform(translationX: 13.3, y: 11.4)
-        let top = rotated(upper, degrees: wide ? -14 : -9, around: .zero, then: root)
-        let bottom = rotated(lower, degrees: wide ? 12 : 8, around: .zero, then: root)
-        context.erase(top, outline: 1.7)
-        context.erase(bottom, outline: 1.7)
-        context.fill(top)
-        context.fill(bottom)
+    /// 与闭合喙同族，绕喙根张开：上喙钩尖仍朝下，下喙是小圆勺。
+    private static func drawOpenBeak(in context: CGContext, critical: Bool) {
+        let root = p(13.0, 11.3)
+        let upper = rotated(shape(p(13.1, 8.5), [
+            (p(15.1, 7.6), p(17.3, 9.0), p(17.1, 11.9)),
+            (p(17.05, 12.7), p(16.4, 12.9), p(16.0, 12.35)),
+            (p(15.4, 11.5), p(14.4, 11.3), p(13.2, 11.3)),
+            (p(12.5, 10.8), p(12.4, 9.1), p(13.1, 8.5))
+        ]), degrees: critical ? -13 : -8, around: root)
+        let lower = rotated(shape(p(12.8, 12.4), [
+            (p(13.7, 12.3), p(14.8, 12.5), p(15.8, 13.0)),
+            (p(15.9, 14.3), p(14.3, 15.0), p(13.2, 14.5)),
+            (p(12.5, 14.1), p(12.4, 13.0), p(12.8, 12.4))
+        ]), degrees: critical ? 11 : 7, around: root)
+        let gap: CGFloat = critical ? 1.2 : 1.15
+        context.erase(upper, outline: gap)
+        context.erase(lower, outline: gap)
+        context.fill(upper)
+        context.fill(lower)
     }
 
     // MARK: - 右上角符号
@@ -314,16 +219,28 @@ public enum ParrotIconRenderer {
 
     // MARK: - 路径工具
 
+    private static func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x, y: y) }
+
+    /// 起点 + 若干 (控制点 1, 控制点 2, 终点)，自动闭合；`map` 逐点变换。
+    private static func shape(_ start: CGPoint, _ curves: [(CGPoint, CGPoint, CGPoint)],
+                              map: (CGPoint) -> CGPoint = { $0 }) -> CGPath {
+        let path = CGMutablePath()
+        path.move(to: map(start))
+        for (control1, control2, end) in curves {
+            path.addCurve(to: map(end), control1: map(control1), control2: map(control2))
+        }
+        path.closeSubpath()
+        return path
+    }
+
     private static func oval(_ x: CGFloat, _ y: CGFloat, _ rx: CGFloat, _ ry: CGFloat) -> CGPath {
         CGPath(ellipseIn: CGRect(x: x - rx, y: y - ry, width: rx * 2, height: ry * 2), transform: nil)
     }
 
-    private static func rotated(_ path: CGPath, degrees: CGFloat, around pivot: CGPoint,
-                                then next: CGAffineTransform = .identity) -> CGPath {
+    private static func rotated(_ path: CGPath, degrees: CGFloat, around pivot: CGPoint) -> CGPath {
         let transform = CGAffineTransform(translationX: -pivot.x, y: -pivot.y)
             .concatenating(CGAffineTransform(rotationAngle: degrees * .pi / 180))
             .concatenating(CGAffineTransform(translationX: pivot.x, y: pivot.y))
-            .concatenating(next)
         let result = CGMutablePath()
         result.addPath(path, transform: transform)
         return result

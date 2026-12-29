@@ -436,7 +436,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let healthyFrames = AppDelegate.nodFrames(.healthy)
     private let warningFrames = AppDelegate.nodFrames(.warning)
     private let criticalFrames = AppDelegate.nodFrames(.critical)
-    private let blink = ParrotIconRenderer.image(frame: 0, severity: .healthy, blink: true)
+    private let blinkFrames = AppDelegate.nodFrames(.healthy, blink: true)
     private var animator = NodAnimator(now: ProcessInfo.processInfo.systemUptime)
     private var animation: Timer?
     private var checkingUpdate = false
@@ -639,8 +639,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    private static func nodFrames(_ severity: Severity) -> [NSImage] {
-        (0..<SystemMetrics.nodFrameCount).map { ParrotIconRenderer.image(frame: $0, severity: severity) }
+    private static func nodFrames(_ severity: Severity, blink: Bool = false) -> [NSImage] {
+        (0..<SystemMetrics.nodFrameCount).map { ParrotIconRenderer.image(frame: $0, severity: severity, blink: blink) }
     }
 
     private func preemptAnimationIfNeeded() {
@@ -673,9 +673,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let frames = switch animator.severity {
         case .critical: criticalFrames
         case .warning: warningFrames
-        case .healthy, nil: healthyFrames
+        case .healthy, nil: animator.showingBlink ? blinkFrames : healthyFrames
         }
-        item.button?.image = animator.showingBlink ? blink : frames[animator.frame]
+        item.button?.image = frames[animator.frame]
     }
 
     @objc private func animate() {
