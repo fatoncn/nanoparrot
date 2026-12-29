@@ -346,12 +346,22 @@ final class PopoverLayoutTests: XCTestCase {
 
         // 「软件更新」行中线距底边 29pt；「重试」贴右缘 334pt，「下载页」紧邻其左。
         func click(x: CGFloat) throws {
-            let point = view.convert(NSPoint(x: x, y: view.bounds.maxY - 29), to: nil)
-            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-                window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(
-                    with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                    windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
-                )))
+            let target = NSPoint(x: x, y: view.bounds.maxY - 29)
+            // macOS 14/15 的带边框按钮是真实 NSButton，合成 mouseDown 会进入跟踪循环一直等待 mouseUp，故直接触发。
+            func nativeButton(_ node: NSView) -> NSButton? {
+                if let button = node as? NSButton, button.convert(button.bounds, to: view).contains(target) { return button }
+                return node.subviews.lazy.compactMap(nativeButton).first
+            }
+            if let button = nativeButton(view) {
+                button.performClick(nil)
+            } else {
+                for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                    window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(
+                        with: type, location: view.convert(target, to: nil), modifierFlags: [],
+                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                        context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+                    )))
+                }
             }
             RunLoop.main.run(until: Date().addingTimeInterval(0.08))
         }

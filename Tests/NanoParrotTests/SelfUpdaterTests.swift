@@ -1386,7 +1386,8 @@ final class SelfUpdaterTests: XCTestCase {
         stuck.arguments = ["30"]
         try stuck.run()
         await SelfUpdater.waitForHandoffToSettle(stuck, timeout: 0.3)
-        stuck.waitUntilExit()
+        for _ in 0..<50 where stuck.isRunning { try await Task.sleep(nanoseconds: 100_000_000) }
+        guard !stuck.isRunning else { return XCTFail("Stuck script must be killed") }
         XCTAssertEqual(stuck.terminationReason, .uncaughtSignal)
     }
 
