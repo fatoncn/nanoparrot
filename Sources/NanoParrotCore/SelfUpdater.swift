@@ -7,6 +7,7 @@ public enum SelfUpdater {
     public static let releaseSigningPublicKeyBase64 = "gF25Wa6AhaBCfNtUYZQfdGji+FlWeuLOweDAbynUMsc="
     public static let expectedBundleIdentifier = "com.fatoncn.nanoparrot"
     public static let expectedAppName = "NanoParrot.app"
+    private static let expectedExecutableName = "NanoParrot"
     private static let stagingPrefix = "nanoparrot-update-"
     public static let maxArchiveBytes = 50 * 1024 * 1024
     public static let maxSignatureBytes = 4 * 1024
@@ -113,10 +114,15 @@ public enum SelfUpdater {
             }
         }
 
-        /// Single line, home directory collapsed to `~`, bounded length.
+        /// Single line, home directory collapsed to `~`, http(s) URLs reduced to `scheme://host`, bounded length.
         private static func sanitized(_ text: String) -> String {
             let line = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
                 .replacingOccurrences(of: NSHomeDirectory(), with: "~")
+                .replacingOccurrences(
+                    of: #"(https?)://(?:[^\s/?#"<>]*@)?(\[[^\]\s]*\]|[^\s/?#:"<>]*)[^\s"<>]*"#,
+                    with: "$1://$2",
+                    options: [.regularExpression, .caseInsensitive]
+                )
             return line.count > 300 ? line.prefix(300) + "…" : line
         }
     }
@@ -387,7 +393,7 @@ public enum SelfUpdater {
         guard result.status == 0 else {
             throw Failure.codesignVerificationFailed(result.output)
         }
-        try verifyHardenedRuntime(of: appURL.appendingPathComponent("Contents/MacOS/NanoParrot"))
+        try verifyHardenedRuntime(of: appURL.appendingPathComponent("Contents/MacOS/\(expectedExecutableName)"))
     }
 
     /// Requires hardened runtime and no `get-task-allow` on every slice of the main executable.
@@ -460,7 +466,9 @@ public enum SelfUpdater {
             let stride = magic == FAT_MAGIC ? 5 : 8
             for index in 0..<Int(count) {
                 guard let type = word(2 + index * stride, bigEndian: true),
-                      let subtype = word(3 + index * stride, bigEndian: true) else { break }
+                      let subtype = word(3 + index * stride, bigEndian: true) else {
+                    throw Failure.codesignVerificationFailed("truncated Mach-O header in \(name)")
+                }
                 archs.append((Int32(bitPattern: type), Int32(bitPattern: subtype & 0x00FF_FFFF)))
             }
         }
@@ -489,6 +497,12 @@ public enum SelfUpdater {
         let bundleID = plist["CFBundleIdentifier"] as? String ?? ""
         guard bundleID == expectedBundleIdentifier else {
             throw Failure.bundleIdentifierMismatch(bundleID)
+        }
+
+        // The hardened-runtime check covers this executable, so it must be the one the system launches.
+        let executable = plist["CFBundleExecutable"] as? String ?? ""
+        guard executable == expectedExecutableName else {
+            throw Failure.invalidArchiveLayout("unexpected CFBundleExecutable: \(executable)")
         }
 
         if let displayVersion = plist["NanoParrotDisplayVersion"] {
@@ -738,12 +752,18 @@ public enum SelfUpdater {
     /// Call after `performUpdate` returns. If the app is still alive, waits for the replacement script to give up
     /// (it stops on its own after `maxWaitTenths`), killing it past `timeout` so that a retry never races with it.
     public static func waitForHandoffToSettle(_ process: Process, timeout: TimeInterval = 20) async {
-        let deadline = ProcessInfo.processInfo.systemUptime + timeout
-        while process.isRunning, ProcessInfo.processInfo.systemUptime < deadline {
-            try? await Task.sleep(nanoseconds: 100_000_000)
+        func waitForExit(upTo limit: TimeInterval) async {
+            let deadline = ProcessInfo.processInfo.systemUptime + limit
+            while process.isRunning, ProcessInfo.processInfo.systemUptime < deadline {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
         }
+        await waitForExit(upTo: timeout)
         // Safe to kill: the script only touches the installed app once this process is gone.
-        if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
+        if process.isRunning {
+            Darwin.kill(process.processIdentifier, SIGKILL)
+            await waitForExit(upTo: 2)
+        }
     }
 
     // MARK: - Startup Leftover Bundle Cleanup
@@ -955,8 +975,8 @@ public enum SelfUpdater {
             drained.signal()
         }
 
-        let deadline = DispatchTime.now() + timeout
-        guard exited.wait(timeout: deadline) == .success, drained.wait(timeout: deadline) == .success else {
+        // Draining gets its own grace period: a child that exits just before the deadline has not timed out.
+        guard exited.wait(timeout: .now() + timeout) == .success, drained.wait(timeout: .now() + 2) == .success else {
             if process.isRunning {
                 Darwin.kill(process.processIdentifier, SIGKILL)
                 _ = exited.wait(timeout: .now() + 2)

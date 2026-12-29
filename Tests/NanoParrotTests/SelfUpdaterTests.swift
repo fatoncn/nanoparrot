@@ -56,6 +56,7 @@ final class SelfUpdaterTests: XCTestCase {
         bundleID: String = SelfUpdater.expectedBundleIdentifier,
         shortVersion: String = "0.3.0",
         displayVersion: String? = nil,
+        executableName: String = "NanoParrot",
         markerText: String = "v0.3.0",
         addSymlink: Bool = false,
         sign: Bool = true,
@@ -78,7 +79,7 @@ final class SelfUpdaterTests: XCTestCase {
         var plistDict: [String: Any] = [
             "CFBundleName": "NanoParrot",
             "CFBundleIdentifier": bundleID,
-            "CFBundleExecutable": "NanoParrot",
+            "CFBundleExecutable": executableName,
             "CFBundlePackageType": "APPL",
             "CFBundleShortVersionString": shortVersion,
             "CFBundleVersion": shortVersion,
@@ -1228,10 +1229,40 @@ final class SelfUpdaterTests: XCTestCase {
         ]), 0)
         assertRejected(app, "get-task-allow")
 
+        // A universal header announcing more slices than it contains must be rejected, not partially checked.
+        let truncated = work.appendingPathComponent("truncated")
+        let words: [UInt32] = [0xCAFE_BABE, 2, 0x0100_0007, 3, 0x4000, 0x1000, 14]
+        try Data(words.flatMap { word in (0..<4).map { UInt8(truncatingIfNeeded: word >> (24 - 8 * $0)) } }).write(to: truncated)
+        XCTAssertThrowsError(try SelfUpdater.verifyHardenedRuntime(of: truncated)) { error in
+            XCTAssertEqual(
+                error as? SelfUpdater.Failure, .codesignVerificationFailed("truncated Mach-O header in truncated")
+            )
+        }
+
         // A non-Mach-O main executable has no slices to vouch for and must be rejected.
         let script = work.appendingPathComponent("NanoParrot")
         try Data("#!/bin/sh\n".utf8).write(to: script)
         XCTAssertThrowsError(try SelfUpdater.verifyHardenedRuntime(of: script))
+    }
+
+    func testBundleMetadataRequiresExpectedExecutableName() throws {
+        let app = try createMockAppBundle(in: try makeTempDir("executable"), executableName: "Other", sign: false)
+        XCTAssertThrowsError(try SelfUpdater.validateBundleMetadata(
+            at: app,
+            expectedVersion: SemVer(major: 0, minor: 3, patch: 0),
+            currentVersion: SemVer(major: 0, minor: 2, patch: 0)
+        )) { error in
+            XCTAssertEqual(error as? SelfUpdater.Failure, .invalidArchiveLayout("unexpected CFBundleExecutable: Other"))
+        }
+    }
+
+    func testRunProcessAllowsOutputToDrainAfterChildExitsBeforeDeadline() throws {
+        // The shell exits at once; its background child keeps the pipe open past the 1 s process deadline.
+        let result = try SelfUpdater.runProcess(
+            executablePath: "/bin/sh", arguments: ["-c", "(/bin/sleep 1.5; echo late) & echo early"], timeout: 1
+        )
+        XCTAssertEqual(result.status, 0)
+        XCTAssertEqual(result.output, "early\nlate")
     }
 
     func testRunProcessKillsHungChildAndCapturesLargeOutput() throws {
@@ -1277,6 +1308,15 @@ final class SelfUpdaterTests: XCTestCase {
         XCTAssertEqual(
             SelfUpdater.Failure.disallowedURL("https://cdn.example.com/a.zip?X-Amz-Signature=secret").localizedDescription,
             "下载地址未通过官方 HTTPS 域名白名单校验：https://cdn.example.com"
+        )
+        XCTAssertEqual(
+            SelfUpdater.Failure.downloadFailed(
+                "GET \"https://user:pass@cdn.example.com:8443/a.zip?X-Amz-Signature=secret\" via HTTPS://b.example.com?t=1 failed"
+            ).localizedDescription,
+            "下载更新包失败，请检查网络连接：GET \"https://cdn.example.com\" via HTTPS://b.example.com failed"
+        )
+        XCTAssertEqual(
+            SelfUpdater.Failure.unexpected("https:///a?sig=secret").localizedDescription, "自动更新失败：https://"
         )
         XCTAssertLessThan(SelfUpdater.Failure.extractFailed(String(repeating: "x", count: 5000)).localizedDescription.count, 400)
         XCTAssertEqual(SelfUpdater.Failure.invalidSignature.localizedDescription, "Ed25519 签名校验失败，已中止更新")
@@ -1386,8 +1426,7 @@ final class SelfUpdaterTests: XCTestCase {
         stuck.arguments = ["30"]
         try stuck.run()
         await SelfUpdater.waitForHandoffToSettle(stuck, timeout: 0.3)
-        for _ in 0..<50 where stuck.isRunning { try await Task.sleep(nanoseconds: 100_000_000) }
-        guard !stuck.isRunning else { return XCTFail("Stuck script must be killed") }
+        guard !stuck.isRunning else { return XCTFail("Stuck script must be killed and reaped on return") }
         XCTAssertEqual(stuck.terminationReason, .uncaughtSignal)
     }
 
