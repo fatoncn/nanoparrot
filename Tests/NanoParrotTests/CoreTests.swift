@@ -251,12 +251,21 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(memVerdict.alert, "内存")
         XCTAssertNil(memVerdict.culpritSiteID)
 
-        // 6. 大陆 healthy + 海外直连正常 + 仅 代理 断开 -> Warning "代理断" (outranks CPU)
+        // 6. 大陆 healthy + 海外直连正常 + 仅 代理 断开 -> Warning "代理断" (outranks non-throttled CPU)
         let singleProxyDown = NetworkVerdict(readings, system: .cpuSustained(96))
         XCTAssertEqual(singleProxyDown.severity, .warning)
         XCTAssertEqual(singleProxyDown.alert, "代理断")
         XCTAssertEqual(singleProxyDown.detail, "代理断开")
         XCTAssertEqual(singleProxyDown.culpritSiteID, px.id)
+
+        // 6b. 热降频 CPU 为严重级，优先于单站断开；多站断开仍排在它前面
+        let throttled = SystemAlert.cpuSustained(100, thermallyThrottled: true)
+        let throttledOverDown = NetworkVerdict(readings, system: throttled)
+        XCTAssertEqual(throttledOverDown.severity, .critical)
+        XCTAssertEqual(throttledOverDown.alert, "CPU")
+        XCTAssertEqual(throttledOverDown.badgeText, "CPU 满载降频 100%")
+        XCTAssertNil(throttledOverDown.culpritSiteID)
+        XCTAssertEqual(NetworkVerdict([ok(cn, 18), down(intl), down(px)], system: throttled).alert, "多路断")
 
         // 7. 大陆 healthy + 代理正常 + 仅 海外直连 断开 -> Warning "海外断"
         readings = [ok(cn, 18), down(intl), ok(px, 182)]

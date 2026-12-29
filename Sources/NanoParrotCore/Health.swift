@@ -440,19 +440,9 @@ public struct SystemAlertTracker: Sendable, Equatable {
         consecutiveAtOrAbove95 = clamped >= Self.threshold ? min(Self.longWindow, consecutiveAtOrAbove95 + 1) : 0
 
         guard cpuSamples.count == Self.longWindow,
-              consecutiveAtOrAbove95 >= Self.recentWindow,
-              recentAverage(Self.recentWindow) >= Self.threshold else { return nil }
-        let average = recentAverage(Self.longWindow)
+              consecutiveAtOrAbove95 >= Self.recentWindow else { return nil }
+        let average = cpuSamples.reduce(0, +) / Double(Self.longWindow)
         return average >= Self.threshold ? average : nil
-    }
-
-    /// 最近 `count` 个样本的均值，仅在缓冲写满后调用。
-    private func recentAverage(_ count: Int) -> Double {
-        var sum = 0.0
-        for offset in 1...count {
-            sum += cpuSamples[(nextCPUIndex - offset + Self.longWindow) % Self.longWindow]
-        }
-        return sum / Double(count)
     }
 
     private mutating func clearCPU() {
@@ -531,6 +521,17 @@ public struct NetworkVerdict: Sendable, Equatable {
             return
         }
 
+        // 热降频为严重级，须先于单站断开等警告级；普通满载仍排在单站断开之后。
+        if case .cpuSustained(let avg, thermallyThrottled: true) = system {
+            let percent = Int(avg.rounded())
+            severity = .critical
+            alert = "CPU"
+            detail = "CPU 持续满载 \(percent)%，并已触发系统热降频"
+            shortDetail = "CPU 满载降频 \(percent)%"
+            culpritSiteID = nil
+            return
+        }
+
         if downSites.count == 1, let singleDown = downSites.first {
             severity = .warning
             alert = "\(singleDown.site.compactName)断"
@@ -539,16 +540,10 @@ public struct NetworkVerdict: Sendable, Equatable {
             return
         }
 
-        if case .cpuSustained(let avg, let thermallyThrottled) = system {
-            let percent = Int(avg.rounded())
-            severity = thermallyThrottled ? .critical : .warning
+        if case .cpuSustained(let avg, thermallyThrottled: false) = system {
+            severity = .warning
             alert = "CPU"
-            if thermallyThrottled {
-                detail = "CPU 持续满载 \(percent)%，并已触发系统热降频"
-                shortDetail = "CPU 满载降频 \(percent)%"
-            } else {
-                detail = "CPU 持续满载 \(percent)%"
-            }
+            detail = "CPU 持续满载 \(Int(avg.rounded()))%"
             culpritSiteID = nil
             return
         }
