@@ -37,10 +37,17 @@ struct AppShortcut: Codable, Equatable, Identifiable {
 
 // MARK: - 切换
 
+extension URL {
+    /// 每次读磁盘：`Bundle` 会按路径缓存，应用被删除或换成别的应用后仍返回旧 ID。
+    var appBundleID: String? {
+        (CFBundleCopyInfoDictionaryForURL(self as CFURL) as? [String: Any])?["CFBundleIdentifier"] as? String
+    }
+}
+
 @MainActor
 protocol RunningAppControlling {
     var processIdentifier: pid_t { get }
-    var bundleIdentifier: String? { get }
+    var bundleURL: URL? { get }
     var isHidden: Bool { get }
     @discardableResult func hide() -> Bool
     @discardableResult func unhide() -> Bool
@@ -51,7 +58,8 @@ extension NSRunningApplication: RunningAppControlling {}
 @MainActor
 protocol WorkspaceControlling {
     var frontmostApp: RunningAppControlling? { get }
-    func runningApp(bundleID: String) -> RunningAppControlling?
+    func runningApps(bundleID: String) -> [RunningAppControlling]
+    func hasOnScreenStandardWindow(pid: pid_t) -> Bool
     func bundleID(at url: URL) -> String?
     func installedURLs(bundleID: String) -> [URL]
     func open(_ url: URL, completion: @escaping @MainActor (Error?) -> Void)
@@ -59,13 +67,10 @@ protocol WorkspaceControlling {
 
 struct SystemWorkspace: WorkspaceControlling {
     var frontmostApp: RunningAppControlling? { NSWorkspace.shared.frontmostApplication }
-    func runningApp(bundleID: String) -> RunningAppControlling? {
-        NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
+    func runningApps(bundleID: String) -> [RunningAppControlling] {
+        NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
     }
-    /// `Bundle` 会缓存已删除的应用，须先确认路径仍存在。
-    func bundleID(at url: URL) -> String? {
-        FileManager.default.fileExists(atPath: url.path) ? Bundle(url: url)?.bundleIdentifier : nil
-    }
+    func bundleID(at url: URL) -> String? { url.appBundleID }
     func installedURLs(bundleID: String) -> [URL] {
         NSWorkspace.shared.urlsForApplications(withBundleIdentifier: bundleID)
     }
@@ -77,14 +82,7 @@ struct SystemWorkspace: WorkspaceControlling {
             Task { @MainActor in completion(error) }
         }
     }
-}
 
-@MainActor
-protocol WindowVisibilityChecking {
-    func hasOnScreenStandardWindow(pid: pid_t) -> Bool
-}
-
-struct OnScreenWindowChecker: WindowVisibilityChecking {
     func hasOnScreenStandardWindow(pid: pid_t) -> Bool {
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
         return Self.containsStandardWindow(windows as? [[CFString: Any]] ?? [], pid: pid)
@@ -102,53 +100,42 @@ struct OnScreenWindowChecker: WindowVisibilityChecking {
     }
 }
 
-struct AppSwitchError: LocalizedError, Equatable {
-    let errorDescription: String?
-    static let notFound = AppSwitchError(errorDescription: "找不到该应用，请重新选择")
-    static let ambiguous = AppSwitchError(errorDescription: "找到多个同名副本，请重新选择")
-}
-
 @MainActor
 final class AppSwitcher {
     private let workspace: WorkspaceControlling
-    private let windows: WindowVisibilityChecking
     private var opening: Set<String> = []
 
-    init(workspace: WorkspaceControlling? = nil, windows: WindowVisibilityChecking? = nil) {
-        self.workspace = workspace ?? SystemWorkspace()
-        self.windows = windows ?? OnScreenWindowChecker()
-    }
+    init(workspace: WorkspaceControlling? = nil) { self.workspace = workspace ?? SystemWorkspace() }
 
     /// 只有「在最前且当前屏幕确有可见窗口」才隐藏。窗口全部最小化或在别的桌面时，系统仍可能把目标报告为最前，此时应当打开。
-    func toggle(_ shortcut: AppShortcut, completion: @escaping @MainActor (Error?) -> Void) {
-        let bundleID = shortcut.bundleID
-        let frontmost = workspace.frontmostApp.flatMap { $0.bundleIdentifier == bundleID ? $0 : nil }
-        if let frontmost, !frontmost.isHidden, windows.hasOnScreenStandardWindow(pid: frontmost.processIdentifier) {
-            frontmost.hide()
-            return completion(nil)
+    /// `completion` 收到失败原因，成功为 nil；隐藏与打开都只代表系统接受了请求。
+    func toggle(_ shortcut: AppShortcut, completion: @escaping @MainActor (String?) -> Void) {
+        guard let url = resolve(shortcut) else { return completion("找不到该应用或有多个副本，请重新选择") }
+        // 同一应用可能装有多个副本，只操作所选路径的那一份。
+        func isTarget(_ app: RunningAppControlling) -> Bool {
+            app.bundleURL?.resolvingSymlinksInPath().path == url.resolvingSymlinksInPath().path
         }
-        guard !opening.contains(bundleID) else { return }
-        switch resolve(shortcut) {
-        case .failure(let error):
-            completion(error)
-        case .success(let url):
-            opening.insert(bundleID)
-            if let running = frontmost ?? workspace.runningApp(bundleID: bundleID), running.isHidden { running.unhide() }
-            workspace.open(url) { [weak self] error in
-                self?.opening.remove(bundleID)
-                completion(error)
-            }
+        let frontmost = workspace.frontmostApp.flatMap { isTarget($0) ? $0 : nil }
+        if let frontmost, !frontmost.isHidden, workspace.hasOnScreenStandardWindow(pid: frontmost.processIdentifier) {
+            return completion(frontmost.hide() ? nil : "隐藏请求失败，请再按一次")
+        }
+        let bundleID = shortcut.bundleID
+        guard opening.insert(bundleID).inserted else { return }
+        if let running = frontmost ?? workspace.runningApps(bundleID: bundleID).first(where: isTarget), running.isHidden {
+            running.unhide()
+        }
+        workspace.open(url) { [weak self] error in
+            self?.opening.remove(bundleID)
+            completion(error.map { "打开失败：\($0.localizedDescription)" })
         }
     }
 
-    func resolve(_ shortcut: AppShortcut) -> Result<URL, AppSwitchError> {
-        if let path = shortcut.appURLPath {
-            let url = URL(fileURLWithPath: path)
-            if workspace.bundleID(at: url) == shortcut.bundleID { return .success(url) }
-        }
-        let candidates = workspace.installedURLs(bundleID: shortcut.bundleID)
-        guard let only = candidates.first else { return .failure(.notFound) }
-        return candidates.count == 1 ? .success(only) : .failure(.ambiguous)
+    /// 优先用所选路径；路径失效时只接受唯一的安装副本。
+    func resolve(_ shortcut: AppShortcut) -> URL? {
+        let bundleID = shortcut.bundleID
+        if let url = shortcut.appURLPath.map({ URL(fileURLWithPath: $0) }), workspace.bundleID(at: url) == bundleID { return url }
+        let candidates = workspace.installedURLs(bundleID: bundleID).filter { workspace.bundleID(at: $0) == bundleID }
+        return candidates.count == 1 ? candidates[0] : nil
     }
 }
 
@@ -173,12 +160,19 @@ final class AppShortcutManager: ObservableObject {
         shortcuts = []
         if let data = defaults.data(forKey: Self.defaultsKey) {
             do { shortcuts = try JSONDecoder().decode([AppShortcut].self, from: data).filter(\.isValid) }
-            catch { Self.log("load", error) }
+            catch { Self.log("load", String(describing: error)) }
         }
         self.hotKeys.onPress = { [weak self] in self?.trigger($0) }
     }
 
-    func start() { shortcuts.forEach { register($0) } }
+    func start() {
+        for shortcut in shortcuts {
+            guard let failure = register(shortcut) else { continue }
+            issues[shortcut.id] = failure
+            Self.log("register", failure)
+        }
+    }
+
     func stop() { hotKeys.removeAll() }
 
     func problem(with candidate: AppShortcut) -> String? {
@@ -190,7 +184,7 @@ final class AppShortcutManager: ObservableObject {
     /// 按 `id` 新增或替换。失败时返回原因，已有配置和快捷键保持不变。
     func save(_ candidate: AppShortcut) -> String? {
         if let problem = problem(with: candidate) { return problem }
-        if let failure = hotKeys.set(candidate.combo, for: candidate.id) { return Self.text(failure, candidate) }
+        if let failure = register(candidate) { return failure }
         if let index = shortcuts.firstIndex(where: { $0.id == candidate.id }) {
             shortcuts[index] = candidate
         } else {
@@ -208,40 +202,28 @@ final class AppShortcutManager: ObservableObject {
         persist()
     }
 
-    /// 注册失败或上次打开失败后，清除提示并重新注册；已注册的不受影响。
-    func retry(_ shortcut: AppShortcut) { register(shortcut) }
-
-    private func register(_ shortcut: AppShortcut) {
-        issues[shortcut.id] = nil
-        guard let failure = hotKeys.set(shortcut.combo, for: shortcut.id) else { return }
-        issues[shortcut.id] = Self.text(failure, shortcut)
-        Self.log("register", failure)
+    private func register(_ shortcut: AppShortcut) -> String? {
+        switch hotKeys.set(shortcut.combo, for: shortcut.id) {
+        case noErr: nil
+        case OSStatus(eventHotKeyExistsErr): "\(shortcut.label) 已被其他应用占用，请换一个组合"
+        case let status: "\(shortcut.label) 注册失败（OSStatus \(status)）"
+        }
     }
 
     private func trigger(_ id: UUID) {
         guard let shortcut = shortcuts.first(where: { $0.id == id }) else { return }
         switcher.toggle(shortcut) { [weak self] error in
             guard let self, self.shortcuts.contains(where: { $0.id == id }) else { return }
-            let text = error.map { ($0 as? AppSwitchError)?.errorDescription ?? "打开失败：\($0.localizedDescription)" }
-            if self.issues[id] != text { self.issues[id] = text }
-            if let error { Self.log("open", error) }
+            if self.issues[id] != error { self.issues[id] = error }
+            if let error { Self.log("switch", error) }
         }
     }
 
     private func persist() {
-        if shortcuts.isEmpty { return defaults.removeObject(forKey: Self.defaultsKey) }
-        do { defaults.set(try JSONEncoder().encode(shortcuts), forKey: Self.defaultsKey) }
-        catch { Self.log("save", error) }
+        defaults.set(shortcuts.isEmpty ? nil : try? JSONEncoder().encode(shortcuts), forKey: Self.defaultsKey)
     }
 
-    private static func text(_ failure: HotKeyFailure, _ shortcut: AppShortcut) -> String {
-        switch failure {
-        case .occupied: "\(shortcut.label) 已被其他应用占用，请换一个组合"
-        case .system(let status): "\(shortcut.label) 注册失败（OSStatus \(status)）"
-        }
-    }
-
-    private static func log(_ operation: String, _ error: Error) {
-        NSLog("module=NanoParrot component=app_shortcuts operation=%@ status=failed error=%@", operation, String(describing: error))
+    private static func log(_ operation: String, _ error: String) {
+        NSLog("module=NanoParrot component=app_shortcuts operation=%@ status=failed error=%@", operation, error)
     }
 }

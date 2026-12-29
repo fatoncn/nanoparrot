@@ -7,20 +7,12 @@ struct KeyCombo: Hashable {
     let carbonModifiers: UInt32
 }
 
-enum HotKeyFailure: Error, Equatable {
-    /// 另一个应用已独占该组合。
-    case occupied
-    case system(OSStatus)
-
-    init(_ status: OSStatus) { self = status == OSStatus(eventHotKeyExistsErr) ? .occupied : .system(status) }
-}
-
 @MainActor
 protocol CarbonHotKeyBackend: AnyObject {
     /// `onPress` 返回 false 表示该 ID 不归本注册表，事件继续传给其他 handler。
     func installHandler(_ onPress: @escaping @MainActor (UInt32) -> Bool) -> OSStatus
     func removeHandler() -> OSStatus
-    func register(_ combo: KeyCombo, id: UInt32) -> Result<EventHotKeyRef, HotKeyFailure>
+    func register(_ combo: KeyCombo, id: UInt32, ref: inout EventHotKeyRef?) -> OSStatus
     func unregister(_ ref: EventHotKeyRef)
 }
 
@@ -36,31 +28,29 @@ final class AppHotKeys {
     var onPress: (UUID) -> Void = { _ in }
     private let backend: CarbonHotKeyBackend
     private var entries: [UUID: Entry] = [:]
-    private var owners: [UInt32: UUID] = [:]
     private var lastEventID: UInt32 = 0
     private var handlerInstalled = false
 
     init(backend: CarbonHotKeyBackend? = nil) { self.backend = backend ?? SystemHotKeyBackend() }
 
     /// 新增或改键：先注册新组合，成功后才注销旧组合；失败时原有快捷键全部不变。
-    func set(_ combo: KeyCombo, for shortcutID: UUID) -> HotKeyFailure? {
-        guard entries[shortcutID]?.combo != combo else { return nil }
+    func set(_ combo: KeyCombo, for shortcutID: UUID) -> OSStatus {
+        guard entries[shortcutID]?.combo != combo else { return noErr }
         if !handlerInstalled {
             let status = backend.installHandler { [weak self] in self?.handle($0) ?? false }
-            guard status == noErr else { return .system(status) }
+            guard status == noErr else { return status }
             handlerInstalled = true
         }
         lastEventID += 1
-        switch backend.register(combo, id: lastEventID) {
-        case .failure(let failure):
+        var ref: EventHotKeyRef?
+        let status = backend.register(combo, id: lastEventID, ref: &ref)
+        guard status == noErr, let ref else {
             removeHandlerIfIdle()
-            return failure
-        case .success(let ref):
-            release(shortcutID)
-            entries[shortcutID] = Entry(eventID: lastEventID, combo: combo, ref: ref)
-            owners[lastEventID] = shortcutID
-            return nil
+            return status
         }
+        release(shortcutID)
+        entries[shortcutID] = Entry(eventID: lastEventID, combo: combo, ref: ref)
+        return noErr
     }
 
     func remove(_ shortcutID: UUID) {
@@ -74,14 +64,13 @@ final class AppHotKeys {
     }
 
     private func handle(_ eventID: UInt32) -> Bool {
-        guard let shortcutID = owners[eventID] else { return false }
+        guard let shortcutID = entries.first(where: { $0.value.eventID == eventID })?.key else { return false }
         onPress(shortcutID)
         return true
     }
 
     private func release(_ shortcutID: UUID) {
         guard let entry = entries.removeValue(forKey: shortcutID) else { return }
-        owners[entry.eventID] = nil
         backend.unregister(entry.ref)
     }
 
@@ -126,14 +115,11 @@ final class SystemHotKeyBackend: CarbonHotKeyBackend {
         return noErr
     }
 
-    func register(_ combo: KeyCombo, id: UInt32) -> Result<EventHotKeyRef, HotKeyFailure> {
-        var ref: EventHotKeyRef?
-        let status = RegisterEventHotKey(
+    func register(_ combo: KeyCombo, id: UInt32, ref: inout EventHotKeyRef?) -> OSStatus {
+        RegisterEventHotKey(
             combo.keyCode, combo.carbonModifiers, EventHotKeyID(signature: Self.signature, id: id),
             GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &ref
         )
-        guard status == noErr, let ref else { return .failure(HotKeyFailure(status)) }
-        return .success(ref)
     }
 
     func unregister(_ ref: EventHotKeyRef) { UnregisterEventHotKey(ref) }

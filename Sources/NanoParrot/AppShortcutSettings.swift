@@ -18,7 +18,7 @@ struct AppChoice: Hashable, Identifiable, Sendable {
         var byPath: [String: AppChoice] = [:]
         for url in running + top + nested where url.pathExtension == "app" {
             let path = url.resolvingSymlinksInPath().path
-            guard byPath[path] == nil, let bundleID = Bundle(url: url)?.bundleIdentifier,
+            guard byPath[path] == nil, let bundleID = url.appBundleID,
                   bundleID != Bundle.main.bundleIdentifier else { continue }
             let name = fm.displayName(atPath: path)
             byPath[path] = AppChoice(bundleID: bundleID, path: path, name: name.hasSuffix(".app") ? String(name.dropLast(4)) : name)
@@ -88,11 +88,8 @@ struct AppShortcutSettingsSection: View {
 
     private var editor: some View {
         let draft = draft
-        // 未选应用时也校验组合键本身。
-        let problem = manager.problem(with: draft ?? AppShortcut(
-            bundleID: "", displayName: "", keyCode: keyCode, modifiers: Array(modifiers)
-        ))
-        let replaces = draft.map { draft in manager.shortcuts.contains { $0.id == draft.id } } ?? false
+        let problem = draft.flatMap(manager.problem)
+        let canSave = draft != nil && problem == nil
         let message = problem ?? saveError
         return VStack(alignment: .leading, spacing: 5) {
             Picker("应用", selection: $selectedPath) {
@@ -109,7 +106,7 @@ struct AppShortcutSettingsSection: View {
                 .labelsHidden()
                 .frame(width: 62)
                 Spacer(minLength: 4)
-                InlineActionChip(title: replaces ? "更新" : "添加", enabled: draft != nil && problem == nil, prominent: draft != nil && problem == nil) {
+                InlineActionChip(title: "保存", enabled: canSave, prominent: canSave) {
                     guard let draft else { return }
                     saveError = manager.save(draft) ?? ""
                     if saveError.isEmpty { selectedPath = "" }
@@ -146,10 +143,6 @@ struct AppShortcutSettingsSection: View {
                 Text(shortcut.displayName).font(.caption).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 4)
                 Text(shortcut.label).font(.caption).foregroundStyle(Palette.secondaryText.color)
-                if manager.issues[shortcut.id] != nil {
-                    Button("重试") { manager.retry(shortcut) }
-                        .buttonStyle(.plain).font(.caption).foregroundStyle(Palette.blueText.color)
-                }
                 Button("删除") { manager.delete(shortcut.id) }
                     .buttonStyle(.plain).font(.caption).foregroundStyle(Palette.redText.color)
             }

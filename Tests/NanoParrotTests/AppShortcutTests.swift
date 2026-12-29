@@ -5,7 +5,7 @@ import XCTest
 @testable import NanoParrot
 @testable import NanoParrotCore
 
-/// 快捷键注册、应用切换与窗口查询全部走替身；偏好只写独立临时 `UserDefaults` 套间。
+/// 应用切换与窗口查询全部走替身；热键除一项真实 Carbon 后端用例外也走替身；偏好只写独立临时 `UserDefaults` 套间。
 @MainActor
 final class AppShortcutTests: XCTestCase {
     // MARK: - 替身
@@ -13,7 +13,7 @@ final class AppShortcutTests: XCTestCase {
     private final class FakeBackend: CarbonHotKeyBackend {
         var installStatus = noErr
         var removeStatus = noErr
-        var failures: [KeyCombo: HotKeyFailure] = [:]
+        var failures: [KeyCombo: OSStatus] = [:]
         private(set) var installs = 0
         private(set) var removals = 0
         private(set) var log: [String] = []
@@ -32,11 +32,12 @@ final class AppShortcutTests: XCTestCase {
             return removeStatus
         }
 
-        func register(_ combo: KeyCombo, id: UInt32) -> Result<EventHotKeyRef, HotKeyFailure> {
+        func register(_ combo: KeyCombo, id: UInt32, ref: inout EventHotKeyRef?) -> OSStatus {
             log.append("register \(combo.keyCode)")
-            if let failure = failures[combo] { return .failure(failure) }
+            if let failure = failures[combo] { return failure }
             active[id] = combo
-            return .success(OpaquePointer(bitPattern: UInt(id))!)
+            ref = OpaquePointer(bitPattern: UInt(id))
+            return noErr
         }
 
         func unregister(_ ref: EventHotKeyRef) {
@@ -54,23 +55,24 @@ final class AppShortcutTests: XCTestCase {
 
     private final class FakeApp: RunningAppControlling {
         let processIdentifier: pid_t = 4242
-        let bundleIdentifier: String?
+        let bundleURL: URL?
         var isHidden: Bool
+        var hideSucceeds = true
         private let record: (String) -> Void
 
-        init(_ bundleID: String, hidden: Bool, record: @escaping (String) -> Void) {
-            bundleIdentifier = bundleID
+        init(_ path: String, hidden: Bool = false, record: @escaping (String) -> Void) {
+            bundleURL = URL(fileURLWithPath: path)
             isHidden = hidden
             self.record = record
         }
 
-        func hide() -> Bool { record("hide"); return true }
+        func hide() -> Bool { record("hide"); return hideSucceeds }
         func unhide() -> Bool { record("unhide"); return true }
     }
 
-    private final class FakeWorkspace: WorkspaceControlling, WindowVisibilityChecking {
+    private final class FakeWorkspace: WorkspaceControlling {
         var frontmostApp: RunningAppControlling?
-        var running: RunningAppControlling?
+        var running: [RunningAppControlling] = []
         var hasWindow = false
         var bundles: [String: String] = ["/Apps/Target.app": "com.example.target"]
         var installed: [URL] = []
@@ -78,7 +80,7 @@ final class AppShortcutTests: XCTestCase {
         private(set) var pending: [@MainActor (Error?) -> Void] = []
 
         func record(_ call: String) { calls.append(call) }
-        func runningApp(bundleID: String) -> RunningAppControlling? { running?.bundleIdentifier == bundleID ? running : nil }
+        func runningApps(bundleID: String) -> [RunningAppControlling] { running }
         func bundleID(at url: URL) -> String? { bundles[url.path] }
         func installedURLs(bundleID: String) -> [URL] { installed }
         func hasOnScreenStandardWindow(pid: pid_t) -> Bool { pid == 4242 && hasWindow }
@@ -116,7 +118,7 @@ final class AppShortcutTests: XCTestCase {
         let workspace = workspace ?? FakeWorkspace()
         return AppShortcutManager(
             defaults: defaults, hotKeys: AppHotKeys(backend: backend),
-            switcher: AppSwitcher(workspace: workspace, windows: workspace)
+            switcher: AppSwitcher(workspace: workspace)
         )
     }
 
@@ -172,8 +174,8 @@ final class AppShortcutTests: XCTestCase {
         var pressed: [UUID] = []
         hotKeys.onPress = { pressed.append($0) }
         let (a, b) = (shortcut("A", key: kVK_ANSI_A), shortcut("B", key: kVK_ANSI_B))
-        XCTAssertNil(hotKeys.set(a.combo, for: a.id))
-        XCTAssertNil(hotKeys.set(b.combo, for: b.id))
+        XCTAssertEqual(noErr, hotKeys.set(a.combo, for: a.id))
+        XCTAssertEqual(noErr, hotKeys.set(b.combo, for: b.id))
         XCTAssertEqual(backend.installs, 1)
         XCTAssertTrue(backend.press(b.combo))
         XCTAssertTrue(backend.press(a.combo))
@@ -214,7 +216,7 @@ final class AppShortcutTests: XCTestCase {
 
         var edited = original
         edited.keyCode = UInt32(kVK_ANSI_R)
-        backend.failures = [edited.combo: .occupied]
+        backend.failures = [edited.combo: OSStatus(eventHotKeyExistsErr)]
         XCTAssertEqual(manager.save(edited), "⌃⌥R 已被其他应用占用，请换一个组合")
         XCTAssertEqual(manager.shortcuts, [original, other])
         XCTAssertEqual(defaults.data(forKey: AppShortcutManager.defaultsKey), stored)
@@ -245,9 +247,8 @@ final class AppShortcutTests: XCTestCase {
         XCTAssertEqual(manager.save(shortcut("Other")), "⌃⌥E 已用于「Target」")
         XCTAssertEqual(backend.log.count, 1, "本地重复不应触达系统注册")
 
-        XCTAssertEqual(HotKeyFailure(OSStatus(eventHotKeyExistsErr)), .occupied)
         let optionOnly = shortcut("Other", key: kVK_ANSI_X, modifiers: [.option])
-        backend.failures = [optionOnly.combo: HotKeyFailure(-9868)]
+        backend.failures = [optionOnly.combo: -9868]
         XCTAssertEqual(manager.save(optionOnly), "⌥X 注册失败（OSStatus -9868）")
         XCTAssertEqual(manager.shortcuts.count, 1)
     }
@@ -257,11 +258,11 @@ final class AppShortcutTests: XCTestCase {
         let hotKeys = AppHotKeys(backend: backend)
         let item = shortcut()
         backend.installStatus = -50
-        XCTAssertEqual(hotKeys.set(item.combo, for: item.id), .system(-50))
+        XCTAssertEqual(hotKeys.set(item.combo, for: item.id), -50)
         XCTAssertEqual(backend.removals, 0)
         backend.installStatus = noErr
-        backend.failures = [item.combo: .occupied]
-        XCTAssertEqual(hotKeys.set(item.combo, for: item.id), .occupied)
+        backend.failures = [item.combo: OSStatus(eventHotKeyExistsErr)]
+        XCTAssertEqual(hotKeys.set(item.combo, for: item.id), OSStatus(eventHotKeyExistsErr))
         XCTAssertEqual(backend.removals, 1)
     }
 
@@ -269,10 +270,10 @@ final class AppShortcutTests: XCTestCase {
         let backend = FakeBackend()
         let hotKeys = AppHotKeys(backend: backend)
         let item = shortcut()
-        XCTAssertNil(hotKeys.set(item.combo, for: item.id))
+        XCTAssertEqual(noErr, hotKeys.set(item.combo, for: item.id))
         backend.removeStatus = -50
         hotKeys.remove(item.id)
-        XCTAssertNil(hotKeys.set(item.combo, for: item.id))
+        XCTAssertEqual(noErr, hotKeys.set(item.combo, for: item.id))
         XCTAssertEqual(backend.installs, 1)
         XCTAssertTrue(backend.press(item.combo))
         backend.removeStatus = noErr
@@ -284,7 +285,7 @@ final class AppShortcutTests: XCTestCase {
     func testSystemBackendDetectsExclusiveConflictAndBalancesItsLifetime() throws {
         weak var released: SystemHotKeyBackend?
         try autoreleasepool {
-            var backend: SystemHotKeyBackend? = SystemHotKeyBackend()
+            let backend: SystemHotKeyBackend? = SystemHotKeyBackend()
             released = backend
             var received: [UInt32] = []
             XCTAssertEqual(backend?.installHandler { received.append($0); return $0 == 7 }, noErr)
@@ -310,17 +311,15 @@ final class AppShortcutTests: XCTestCase {
             XCTAssertEqual(received, [7, 8])
 
             let combo = KeyCombo(keyCode: UInt32(kVK_F19), carbonModifiers: UInt32(controlKey | optionKey | shiftKey | cmdKey))
-            let ref = try XCTUnwrap(backend).register(combo, id: 1).get()
-            let second = backend?.register(combo, id: 2)
-            backend?.unregister(ref)
-            if case .success(let extra)? = second { backend?.unregister(extra) }
-            XCTAssertEqual(second, .failure(.occupied))
-
-            let installed = try XCTUnwrap(backend)
-            backend = nil
-            XCTAssertNotNil(released, "handler 移除前上下文必须存活")
-            XCTAssertEqual(installed.removeHandler(), noErr)
-            XCTAssertEqual(installed.removeHandler(), noErr, "重复移除不得重复释放")
+            var (first, second): (EventHotKeyRef?, EventHotKeyRef?)
+            let statuses = [backend?.register(combo, id: 1, ref: &first), backend?.register(combo, id: 2, ref: &second)]
+            for ref in [first, second].compactMap({ $0 }) { backend?.unregister(ref) }
+            XCTAssertEqual(statuses, [noErr, OSStatus(eventHotKeyExistsErr)])
+        }
+        // 此处已无任何强引用，对象只由 Carbon 上下文持有。
+        XCTAssertNotNil(released, "handler 移除前上下文必须存活")
+        autoreleasepool {
+            XCTAssertEqual(released?.removeHandler(), noErr)
         }
         XCTAssertNil(released, "handler 移除后上下文必须释放")
     }
@@ -345,19 +344,62 @@ final class AppShortcutTests: XCTestCase {
         ]
         for item in cases {
             let workspace = FakeWorkspace()
-            let app = FakeApp("com.example.target", hidden: item.hidden) { [unowned workspace] in workspace.record($0) }
-            workspace.running = item.running ? app : nil
-            workspace.frontmostApp = item.frontmost ? app : FakeApp("com.example.front", hidden: false) { _ in XCTFail("不得操作其他应用") }
+            let app = FakeApp("/Apps/Target.app", hidden: item.hidden) { [unowned workspace] in workspace.record($0) }
+            workspace.running = item.running ? [app] : []
+            workspace.frontmostApp = item.frontmost ? app : FakeApp("/Apps/Front.app") { _ in XCTFail("不得操作其他应用") }
             workspace.hasWindow = item.window
-            AppSwitcher(workspace: workspace, windows: workspace).toggle(shortcut()) { XCTAssertNil($0) }
+            AppSwitcher(workspace: workspace).toggle(shortcut()) { XCTAssertNil($0) }
             XCTAssertEqual(workspace.calls, item.calls, item.name)
         }
+    }
+
+    /// 同一 bundle ID 装有 A、B 两份，快捷键指向 A。
+    func testOnlyTheSelectedCopyIsHiddenOrUnhidden() {
+        let (a, b) = ("/Apps/Target.app", "/Other/Target.app")
+        func run(selectedExists: Bool = true, front: String?, running: [String], hidden: Bool) -> (calls: [String], error: String?) {
+            let workspace = FakeWorkspace()
+            workspace.bundles = selectedExists ? [a: "com.example.target"] : ["/Copy/Target.app": "com.example.target"]
+            workspace.bundles[b] = "com.example.target"
+            workspace.installed = workspace.bundles.keys.map { URL(fileURLWithPath: $0) }
+            let apps = running.map { path in FakeApp(path, hidden: hidden) { [unowned workspace] in workspace.record("\($0) \(path)") } }
+            workspace.running = apps
+            workspace.frontmostApp = apps.first { $0.bundleURL?.path == front }
+            workspace.hasWindow = true
+            var result: String?
+            AppSwitcher(workspace: workspace).toggle(shortcut()) { result = $0 }
+            return (workspace.calls, result)
+        }
+        XCTAssertEqual(run(front: b, running: [b], hidden: false).calls, ["open \(a)"], "B 在最前时打开 A，不隐藏 B")
+        XCTAssertEqual(run(front: nil, running: [b], hidden: true).calls, ["open \(a)"], "不唤醒已隐藏的 B")
+        XCTAssertEqual(run(front: nil, running: [b, a], hidden: true).calls, ["unhide \(a)", "open \(a)"])
+        XCTAssertEqual(run(front: a, running: [b, a], hidden: false).calls, ["hide \(a)"])
+        let ambiguous = run(selectedExists: false, front: b, running: [b], hidden: false)
+        XCTAssertEqual(ambiguous.calls, [])
+        XCTAssertEqual(ambiguous.error, "找不到该应用或有多个副本，请重新选择")
+    }
+
+    func testRejectedHideIsReportedInsteadOfClearingTheIssue() {
+        let backend = FakeBackend()
+        let workspace = FakeWorkspace()
+        let manager = manager(makeDefaults(), backend, workspace)
+        let item = shortcut()
+        XCTAssertNil(manager.save(item))
+        let app = FakeApp("/Apps/Target.app") { [unowned workspace] in workspace.record($0) }
+        workspace.frontmostApp = app
+        workspace.hasWindow = true
+        app.hideSucceeds = false
+        XCTAssertTrue(backend.press(item.combo))
+        XCTAssertEqual(manager.issues[item.id], "隐藏请求失败，请再按一次")
+        app.hideSucceeds = true
+        XCTAssertTrue(backend.press(item.combo))
+        XCTAssertNil(manager.issues[item.id])
+        XCTAssertEqual(workspace.calls, ["hide", "hide"])
     }
 
     func testInFlightOpenRequestsAreMergedAndClearedOnSuccessAndFailure() {
         let workspace = FakeWorkspace()
         workspace.bundles["/Apps/Other.app"] = "com.example.other"
-        let switcher = AppSwitcher(workspace: workspace, windows: workspace)
+        let switcher = AppSwitcher(workspace: workspace)
         var results: [Bool] = []
         func press(_ item: AppShortcut) { switcher.toggle(item) { results.append($0 == nil) } }
         press(shortcut())
@@ -380,7 +422,7 @@ final class AppShortcutTests: XCTestCase {
             [kCGWindowOwnerPID: pid, kCGWindowLayer: layer, kCGWindowAlpha: alpha,
              kCGWindowBounds: ["X": 0.0, "Y": 0.0, "Width": width, "Height": height]]
         }
-        func visible(_ windows: [CFString: Any]...) -> Bool { OnScreenWindowChecker.containsStandardWindow(windows, pid: 7) }
+        func visible(_ windows: [CFString: Any]...) -> Bool { SystemWorkspace.containsStandardWindow(windows, pid: 7) }
         XCTAssertFalse(visible())
         XCTAssertFalse(visible(window(pid: 8)))
         XCTAssertFalse(visible(window(layer: 25)))
@@ -390,7 +432,7 @@ final class AppShortcutTests: XCTestCase {
         XCTAssertFalse(visible([kCGWindowOwnerPID: 7, kCGWindowLayer: 0]))
         XCTAssertTrue(visible(window(width: 40, height: 40)))
         XCTAssertTrue(visible(window(layer: 25), window()))
-        XCTAssertFalse(OnScreenWindowChecker().hasOnScreenStandardWindow(pid: -1))
+        XCTAssertFalse(SystemWorkspace().hasOnScreenStandardWindow(pid: -1))
     }
 
     // MARK: - 持久化与解析
@@ -427,20 +469,20 @@ final class AppShortcutTests: XCTestCase {
         XCTAssertEqual(manager(defaults, FakeBackend()).shortcuts, [valid])
     }
 
-    func testStartupConflictKeepsConfigurationAndCanBeRetried() {
+    func testStartupConflictKeepsConfigurationAndRecoversOnSave() {
         let defaults = makeDefaults()
         let items = [shortcut(), shortcut("Other", key: kVK_ANSI_O)]
         let seed = manager(defaults, FakeBackend())
         items.forEach { XCTAssertNil(seed.save($0)) }
         let backend = FakeBackend()
-        backend.failures = [items[0].combo: .occupied]
+        backend.failures = [items[0].combo: OSStatus(eventHotKeyExistsErr)]
         let manager = manager(defaults, backend)
         manager.start()
         XCTAssertEqual(manager.issues, [items[0].id: "⌃⌥E 已被其他应用占用，请换一个组合"])
         XCTAssertEqual(manager.shortcuts, items)
         XCTAssertEqual(Array(backend.active.values), [items[1].combo])
         backend.failures = [:]
-        manager.retry(items[0])
+        XCTAssertNil(manager.save(items[0]))
         XCTAssertTrue(manager.issues.isEmpty)
         XCTAssertEqual(backend.active.count, 2)
     }
@@ -449,24 +491,50 @@ final class AppShortcutTests: XCTestCase {
         let workspace = FakeWorkspace()
         let backend = FakeBackend()
         let manager = manager(makeDefaults(), backend, workspace)
-        let switcher = AppSwitcher(workspace: workspace, windows: workspace)
+        let switcher = AppSwitcher(workspace: workspace)
         let item = shortcut()
         XCTAssertNil(manager.save(item))
         let (one, two) = (URL(fileURLWithPath: "/One/Target.app"), URL(fileURLWithPath: "/Two/Target.app"))
         workspace.installed = [one, two]
-        XCTAssertEqual(switcher.resolve(item), .success(URL(fileURLWithPath: "/Apps/Target.app")))
-        workspace.bundles = ["/Apps/Target.app": "com.example.replaced"]
-        XCTAssertEqual(switcher.resolve(item), .failure(.ambiguous))
+        XCTAssertEqual(switcher.resolve(item), URL(fileURLWithPath: "/Apps/Target.app"))
+        workspace.bundles = ["/Apps/Target.app": "com.example.replaced", one.path: item.bundleID, two.path: item.bundleID]
+        XCTAssertNil(switcher.resolve(item), "多个副本不得猜测")
         XCTAssertTrue(backend.press(item.combo))
-        XCTAssertEqual(manager.issues[item.id], "找到多个同名副本，请重新选择")
+        XCTAssertEqual(manager.issues[item.id], "找不到该应用或有多个副本，请重新选择")
         workspace.installed = []
-        XCTAssertEqual(switcher.resolve(item), .failure(.notFound))
+        XCTAssertNil(switcher.resolve(item))
         XCTAssertTrue(workspace.calls.isEmpty)
-        workspace.installed = [one]
-        XCTAssertEqual(switcher.resolve(item), .success(one))
+        workspace.installed = [one, URL(fileURLWithPath: "/Stale/Target.app")]
+        XCTAssertEqual(switcher.resolve(item), one, "回退候选也须核对磁盘上的身份")
         XCTAssertTrue(backend.press(item.combo))
         workspace.finish()
         XCTAssertNil(manager.issues[item.id], "成功打开后清除旧提示")
+        XCTAssertTrue(backend.press(item.combo))
+        workspace.finish(CocoaError(.fileNoSuchFile))
+        XCTAssertEqual(manager.issues[item.id]?.hasPrefix("打开失败："), true)
+    }
+
+    /// 真实 `.app` 目录：移走后读不到，同路径换成别的应用后读到新 ID。
+    func testBundleIdentityIsReadFromDiskEveryTime() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("nanoparrot-shortcut-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let url = root.appendingPathComponent("Target.app", isDirectory: true)
+        func install(_ bundleID: String) throws {
+            try fm.createDirectory(at: url.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+            let info = ["CFBundleIdentifier": bundleID, "CFBundlePackageType": "APPL"]
+            try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+                .write(to: url.appendingPathComponent("Contents/Info.plist"))
+        }
+        let workspace = SystemWorkspace()
+        try install("com.example.old")
+        XCTAssertEqual(workspace.bundleID(at: url), "com.example.old")
+        XCTAssertEqual(AppChoice.installed(running: [url]).first { $0.name == "Target" }?.bundleID, "com.example.old")
+        try fm.moveItem(at: url, to: root.appendingPathComponent("Moved.app"))
+        XCTAssertNil(workspace.bundleID(at: url))
+        try install("com.example.new")
+        XCTAssertEqual(workspace.bundleID(at: url), "com.example.new")
+        XCTAssertEqual(AppChoice.installed(running: [url]).first { $0.name == "Target" }?.bundleID, "com.example.new")
     }
 
     // MARK: - 设置区
@@ -478,7 +546,7 @@ final class AppShortcutTests: XCTestCase {
             + AppShortcut.keys.prefix(extra).enumerated().map { shortcut("App\($0.offset)", key: Int($0.element.code), modifiers: [.command]) }
         let seed = manager(defaults, FakeBackend())
         items.forEach { XCTAssertNil(seed.save($0)) }
-        backend.failures = [items[1].combo: .occupied]
+        backend.failures = [items[1].combo: OSStatus(eventHotKeyExistsErr)]
         let result = manager(defaults, backend)
         result.start()
         return result
@@ -559,6 +627,18 @@ final class AppShortcutTests: XCTestCase {
         XCTAssertEqual(popover.contentSize.height, collapsedHeight, accuracy: 0.5)
     }
 
+    /// 保存成功后表单保留刚用过的组合；未选应用时不得把它提示为重复。
+    func testNoDuplicateWarningUntilAnAppIsSelected() {
+        func height(savedKey: Int) -> CGFloat {
+            let manager = manager(makeDefaults(), FakeBackend())
+            XCTAssertNil(manager.save(shortcut(key: savedKey)))
+            manager.isExpanded = true
+            return host(AppShortcutSettingsSection(manager: manager).frame(width: 310)).fittingSize.height
+        }
+        // 表单默认组合是 ⌃⌥A；提示会多占一行。
+        XCTAssertEqual(height(savedKey: kVK_ANSI_A), height(savedKey: kVK_ANSI_E), accuracy: 0.5)
+    }
+
     func testExpandedSectionContrast() throws {
         for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
             let manager = sampleManager(makeDefaults())
@@ -586,7 +666,7 @@ final class AppShortcutTests: XCTestCase {
             // 入口 10…27，第一行 33…50，第二行 55…72，冲突提示 74 起；单位 pt。
             let regions: [(String, Range<Int>, Range<Int>)] = [
                 ("入口", 24..<90, 12..<26), ("应用名", 34..<70, 35..<49), ("组合键", 255..<290, 35..<49),
-                ("删除", 295..<319, 35..<49), ("重试", 266..<290, 57..<71), ("冲突提示", 12..<200, 75..<86)
+                ("删除", 295..<319, 35..<49), ("冲突提示", 12..<200, 75..<86)
             ]
             for (label, xs, ys) in regions {
                 var counts: [[Int]: Int] = [:]
