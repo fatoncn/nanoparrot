@@ -1509,13 +1509,21 @@ final class ProbeSitesTests: XCTestCase {
             monitor1.stop()
         }
 
+        // CI 虚拟机的定时器调度有抖动：按截止时间轮询，不用固定等待。
+        func waitForTicks(atLeast target: Int, timeout: TimeInterval) async throws {
+            let deadline = Date().addingTimeInterval(timeout)
+            while externalTicks < target && Date() < deadline {
+                try await Task.sleep(nanoseconds: 40_000_000)
+            }
+        }
+
         monitor1.start()
-        try await Task.sleep(nanoseconds: 240_000_000)
+        try await waitForTicks(atLeast: 3, timeout: 1.5)
         let ticksWhileStarted = externalTicks
         XCTAssertGreaterThanOrEqual(ticksWhileStarted, 3, "monitor.start() must NEVER invalidate pre-registered repeatEvery timers")
 
         monitor1.stop()
-        try await Task.sleep(nanoseconds: 160_000_000)
+        try await waitForTicks(atLeast: ticksWhileStarted + 1, timeout: 1.0)
         XCTAssertGreaterThan(externalTicks, ticksWhileStarted, "monitor.stop() must only invalidate Monitor-owned probe/prune timers")
 
         // ② 复审 #8：同帧连续调用 monitor.refresh() + monitor.stop()，等待 150ms 后必须零新任务、零有效测量读数
