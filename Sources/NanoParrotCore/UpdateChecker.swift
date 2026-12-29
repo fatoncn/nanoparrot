@@ -44,7 +44,7 @@ public enum UpdateCheckOutcome: Equatable, Sendable {
 }
 
 public enum UpdateChecker {
-    public static let fallbackVersion = SemVer(major: 0, minor: 2, patch: 3)
+    public static let fallbackVersion = SemVer(major: 0, minor: 2, patch: 4)
     public static let lastPromptAtKey = "NanoParrotLastUpdatePromptAt"
     public static let promptCooldown: TimeInterval = 30 * 24 * 3600
     public static let latestReleaseAPI = URL(string: "https://api.github.com/repos/fatoncn/nanoparrot/releases/latest")!
