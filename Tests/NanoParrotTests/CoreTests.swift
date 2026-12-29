@@ -156,9 +156,13 @@ final class CoreTests: XCTestCase {
 
     func testPriorityAndTitles() {
         let sites = ProbeSite.defaultSites
-        let cn = sites[0]     // cn-direct (.direct)
-        let gh = sites[1]     // global-dev (.proxy, GitHub)
-        let gg = sites[2]     // proxy-exit (.proxy, Google)
+        let cn = sites[0]     // cn-direct (.direct, 大陆)
+        let intl = sites[1]   // global-direct (.direct, 海外)
+        let px = sites[2]     // proxy-exit (.proxy, 代理)
+        let px2 = ProbeSite(
+            id: "custom-proxy-2", storageSlot: 4, name: "备用代理",
+            url: "https://example.com/generate_204", routePolicy: .proxy
+        )
 
         func ok(_ site: ProbeSite, _ ms: Double) -> SiteReading {
             SiteReading(site: site, target: site.url, measurement: Measurement(avg: ms, loss: 0, disconnected: false, severity: .healthy))
@@ -171,71 +175,90 @@ final class CoreTests: XCTestCase {
         }
 
         // 1. All enabled sites down -> Critical "断网" (outranks memoryCritical)
-        var readings = [down(cn), down(gh), down(gg)]
+        var readings = [down(cn), down(intl), down(px)]
         let allDownVerdict = NetworkVerdict(readings, system: .memoryCritical)
         XCTAssertEqual(allDownVerdict.severity, .critical)
         XCTAssertEqual(allDownVerdict.alert, "断网")
         XCTAssertEqual(allDownVerdict.culpritSiteID, cn.id)
         XCTAssertEqual(DisplayMode.iconOnlyAlertOnIssue.title(readings, download: 0, system: .memoryCritical), "断网")
 
-        // 2. Two proxy sites down while direct is healthy -> Critical "代理断"
-        readings = [ok(cn, 18), down(gh), down(gg)]
-        let proxyDown = NetworkVerdict(readings, system: .memoryCritical)
-        XCTAssertEqual(proxyDown.severity, .critical)
-        XCTAssertEqual(proxyDown.alert, "代理断")
-        XCTAssertEqual(proxyDown.culpritSiteID, gh.id)
+        // 2. Domestic base direct (大陆 cn-direct) down -> Critical "断网" even when others are still up
+        readings = [down(cn), ok(intl, 198), ok(px, 182)]
+        let cnDownVerdict = NetworkVerdict(readings, system: .memoryCritical)
+        XCTAssertEqual(cnDownVerdict.severity, .critical)
+        XCTAssertEqual(cnDownVerdict.alert, "断网")
+        XCTAssertEqual(cnDownVerdict.detail, "大陆断开")
+        XCTAssertEqual(cnDownVerdict.culpritSiteID, cn.id)
 
-        // 3. Direct + 1 proxy down while 1 proxy healthy -> Critical "多路断"
-        readings = [down(cn), down(gh), ok(gg, 180)]
-        let multiDown = NetworkVerdict(readings)
+        // 3. 大陆 healthy, 海外 (.direct) + 代理 (.proxy) both down -> Critical "多路断"
+        readings = [ok(cn, 18), down(intl), down(px)]
+        let multiDown = NetworkVerdict(readings, system: .memoryCritical)
         XCTAssertEqual(multiDown.severity, .critical)
         XCTAssertEqual(multiDown.alert, "多路断")
-        XCTAssertEqual(multiDown.culpritSiteID, cn.id)
+        XCTAssertEqual(multiDown.culpritSiteID, intl.id)
 
-        // 4. All direct sites down and zero healthy sites (others warning) -> Critical "断网"
-        readings = [down(cn), warn(gh, 210, loss: 13), warn(gg, 560)]
-        let directDownNoHealthy = NetworkVerdict(readings)
-        XCTAssertEqual(directDownNoHealthy.severity, .critical)
-        XCTAssertEqual(directDownNoHealthy.alert, "断网")
-        XCTAssertEqual(directDownNoHealthy.culpritSiteID, cn.id)
+        // 4. 大陆 + 海外 healthy, two .proxy sites (代理 + 自定义代理2) both down -> Critical "代理断"
+        readings = [ok(cn, 18), ok(intl, 198), down(px), down(px2)]
+        let dualProxyDown = NetworkVerdict(readings, system: .memoryCritical)
+        XCTAssertEqual(dualProxyDown.severity, .critical)
+        XCTAssertEqual(dualProxyDown.alert, "代理断")
+        XCTAssertEqual(dualProxyDown.culpritSiteID, px.id)
 
-        // 5. memoryCritical outranks single-site down / warning
-        readings = [ok(cn, 18), down(gh), ok(gg, 180)]
+        // 5. memoryCritical outranks single non-base site down / warning
+        readings = [ok(cn, 18), ok(intl, 198), down(px)]
         let memVerdict = NetworkVerdict(readings, system: .memoryCritical)
         XCTAssertEqual(memVerdict.severity, .critical)
         XCTAssertEqual(memVerdict.alert, "内存")
         XCTAssertNil(memVerdict.culpritSiteID)
 
-        // 6. Single enabled site down while others work -> Warning "<compactName>断" (outranks CPU)
-        let singleDown = NetworkVerdict(readings, system: .cpuSustained(96))
-        XCTAssertEqual(singleDown.severity, .warning)
-        XCTAssertEqual(singleDown.alert, "GitHub断")
-        XCTAssertEqual(singleDown.detail, "GitHub断开")
-        XCTAssertEqual(singleDown.culpritSiteID, gh.id)
+        // 6. 大陆 healthy + 海外直连正常 + 仅 代理 断开 -> Warning "代理断" (outranks CPU)
+        let singleProxyDown = NetworkVerdict(readings, system: .cpuSustained(96))
+        XCTAssertEqual(singleProxyDown.severity, .warning)
+        XCTAssertEqual(singleProxyDown.alert, "代理断")
+        XCTAssertEqual(singleProxyDown.detail, "代理断开")
+        XCTAssertEqual(singleProxyDown.culpritSiteID, px.id)
 
-        // 7. cpuSustained outranks site-level warning
-        readings = [ok(cn, 18), warn(gh, 200, loss: 11.1), ok(gg, 180)]
+        // 7. 大陆 healthy + 代理正常 + 仅 海外直连 断开 -> Warning "海外断"
+        readings = [ok(cn, 18), down(intl), ok(px, 182)]
+        let singleIntlDown = NetworkVerdict(readings)
+        XCTAssertEqual(singleIntlDown.severity, .warning)
+        XCTAssertEqual(singleIntlDown.alert, "海外断")
+        XCTAssertEqual(singleIntlDown.detail, "海外断开")
+        XCTAssertEqual(singleIntlDown.culpritSiteID, intl.id)
+
+        // 8. cpuSustained outranks site-level warning
+        readings = [ok(cn, 18), warn(intl, 205, loss: 11.1), ok(px, 182)]
         let cpuVerdict = NetworkVerdict(readings, system: .cpuSustained(95.6))
         XCTAssertEqual(cpuVerdict.severity, .warning)
         XCTAssertEqual(cpuVerdict.alert, "CPU")
         XCTAssertEqual(cpuVerdict.detail, "CPU 持续满载 96%")
         XCTAssertNil(cpuVerdict.culpritSiteID)
 
-        // 8. Single or multiple site-level warning never masked by healthy sites
-        let ghWarn = NetworkVerdict(readings)
-        XCTAssertEqual(ghWarn.severity, .warning)
-        XCTAssertEqual(ghWarn.alert, "GitHub")
-        XCTAssertEqual(ghWarn.detail, "GitHub丢包 11%")
-        XCTAssertEqual(ghWarn.culpritSiteID, gh.id)
+        // 9. Single or multiple site-level warning never masked by healthy sites
+        let intlWarn = NetworkVerdict(readings)
+        XCTAssertEqual(intlWarn.severity, .warning)
+        XCTAssertEqual(intlWarn.alert, "海外")
+        XCTAssertEqual(intlWarn.detail, "海外丢包 11%")
+        XCTAssertEqual(intlWarn.culpritSiteID, intl.id)
 
-        // 9. All healthy -> empty alert on iconOnly, compact latencies on iconAndLatency / iconLatencyAndSpeed
-        readings = [ok(cn, 14), ok(gh, 215), ok(gg, 182)]
+        // 10. If cn-direct is disabled/deleted, remaining .direct sites act as base direct fallback
+        var disabledCN = cn
+        disabledCN.isEnabled = false
+        let fallbackOnlyProxyDown = NetworkVerdict([ok(disabledCN, 14), ok(intl, 198), down(px)])
+        XCTAssertEqual(fallbackOnlyProxyDown.severity, .warning)
+        XCTAssertEqual(fallbackOnlyProxyDown.alert, "代理断")
+        let fallbackAllDirectDown = NetworkVerdict([ok(disabledCN, 14), down(intl), ok(px, 182)])
+        XCTAssertEqual(fallbackAllDirectDown.severity, .critical)
+        XCTAssertEqual(fallbackAllDirectDown.alert, "断网")
+
+        // 11. All healthy -> empty alert on iconOnly, compact latencies on iconAndLatency / iconLatencyAndSpeed
+        readings = [ok(cn, 14), ok(intl, 198), ok(px, 182)]
         let healthy = NetworkVerdict(readings)
         XCTAssertEqual(healthy.severity, .healthy)
         XCTAssertEqual(healthy.alert, "")
         XCTAssertNil(healthy.culpritSiteID)
-        XCTAssertEqual(DisplayMode.iconAndLatency.title(readings, download: 0), "14/215/182ms")
-        XCTAssertEqual(DisplayMode.iconLatencyAndSpeed.title(readings, download: 1_200_000), "14/215/182ms ↓1.2M")
+        XCTAssertEqual(DisplayMode.iconAndLatency.title(readings, download: 0), "14/198/182ms")
+        XCTAssertEqual(DisplayMode.iconLatencyAndSpeed.title(readings, download: 1_200_000), "14/198/182ms ↓1.2M")
     }
 
     func testSystemAlertTracker() {

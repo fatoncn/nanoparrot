@@ -261,22 +261,30 @@ final class ProbeSitesTests: XCTestCase {
     func testDefaultSitesCRUDMonotonicSlotsAndValidation() throws {
         let defaults = try makeIsolatedDefaults()
 
-        // 默认预置三类公网站点及固定 storageSlot (1, 3, 2)
+        // 默认预置三类公网站点及固定 storageSlot (1, 3, 2)：大陆直连、海外直连（排除 github.com）、代理出口
         let initial = ProbeSiteStore.loadSites(defaults: defaults)
         XCTAssertEqual(initial.count, 3)
-        XCTAssertEqual(initial.map(\.id), ["cn-direct", "global-dev", "proxy-exit"])
+        XCTAssertEqual(initial.map(\.id), ["cn-direct", "global-direct", "proxy-exit"])
         XCTAssertEqual(initial.map(\.storageSlot), [1, 3, 2])
-        XCTAssertEqual(initial.map(\.name), ["大陆", "GitHub", "Google"])
-        XCTAssertEqual(initial.map(\.routePolicy), [.direct, .proxy, .proxy])
+        XCTAssertEqual(initial.map(\.name), ["大陆", "海外", "代理"])
+        XCTAssertEqual(initial.map(\.url), [
+            "https://connect.rom.miui.com/generate_204",
+            "https://detectportal.firefox.com/success.txt",
+            "https://www.gstatic.com/generate_204"
+        ])
+        XCTAssertEqual(initial.map(\.routePolicy), [.direct, .direct, .proxy])
+        XCTAssertEqual(initial.map(\.latencyLimitMs), [300.0, 500.0, 500.0])
+        XCTAssertEqual(initial.map(\.chartMinScale), [100.0, 400.0, 400.0])
         XCTAssertEqual(ProbeSiteStore.nextSlot(defaults: defaults), 4)
 
-        // 新增 3 个自定义站点（槽位 4, 5, 6），达上限 6 个后拒绝第 7 个
+        // 新增 3 个自定义站点（槽位 4, 5, 6），自定义 .direct/.proxy 站点均使用 500ms 高延迟阈值，达上限 6 个后拒绝第 7 个
         let s4 = try ProbeSiteStore.addSite(
             name: "  Cloudflare ", url: "https://1.1.1.1/cdn-cgi/trace", routePolicy: .direct, defaults: defaults
         ).get()
         XCTAssertEqual(s4.last?.storageSlot, 4)
         XCTAssertEqual(s4.last?.name, "Cloudflare")
         XCTAssertEqual(s4.last?.compactName, "Cloudf")
+        XCTAssertEqual(s4.last?.latencyLimitMs, 500.0)
 
         let s5 = try ProbeSiteStore.addSite(
             name: "海外开发测试站", url: "https://[::1]:8443/health", routePolicy: .proxy, defaults: defaults
@@ -331,7 +339,7 @@ final class ProbeSitesTests: XCTestCase {
         // 强约束：至少保留 1 个启用站点、至少保留 1 个站点
         _ = ProbeSiteStore.resetToDefaults(defaults: defaults)
         _ = try ProbeSiteStore.setSiteEnabled(id: "cn-direct", isEnabled: false, defaults: defaults).get()
-        _ = try ProbeSiteStore.setSiteEnabled(id: "global-dev", isEnabled: false, defaults: defaults).get()
+        _ = try ProbeSiteStore.setSiteEnabled(id: "global-direct", isEnabled: false, defaults: defaults).get()
         // 停用最后一个启用站点 -> 拒绝
         XCTAssertEqual(
             ProbeSiteStore.setSiteEnabled(id: "proxy-exit", isEnabled: false, defaults: defaults),
@@ -344,7 +352,7 @@ final class ProbeSitesTests: XCTestCase {
         )
         // 删除已停用站点至只剩唯一站点，再删最后一个 -> 拒绝
         _ = try ProbeSiteStore.deleteSite(id: "cn-direct", defaults: defaults).get()
-        _ = try ProbeSiteStore.deleteSite(id: "global-dev", defaults: defaults).get()
+        _ = try ProbeSiteStore.deleteSite(id: "global-direct", defaults: defaults).get()
         XCTAssertEqual(
             ProbeSiteStore.deleteSite(id: "proxy-exit", defaults: defaults),
             .failure(.cannotDeleteLastSite)
@@ -384,27 +392,30 @@ final class ProbeSitesTests: XCTestCase {
     // MARK: - 2. 直连显式禁代理、故障代理不回退直连、HEAD 405->GET Range、重定向与全链路 RTT
 
     func testProbeRoutingProxyFailureNoFallbackAndHTTPBehaviors() async throws {
-        let directSite = ProbeSite.defaultSites[0]
-        let proxySite = ProbeSite.defaultSites[1]
+        let directSite = ProbeSite.defaultSites[0]         // cn-direct (.direct)
+        let overseasDirectSite = ProbeSite.defaultSites[1] // global-direct (.direct)
+        let proxySite = ProbeSite.defaultSites[2]          // proxy-exit (.proxy)
         let systemProxies: [String: Any] = [
             "HTTPSEnable": 1, "HTTPSProxy": "127.0.0.1", "HTTPSPort": 8080,
             "HTTPEnable": 1, "HTTPProxy": "127.0.0.1", "HTTPPort": 8080
         ]
 
-        // .direct 显式注入全 0 禁代理字典，无视系统代理或手动代理
-        let directPlanAuto = NetworkProber.buildProbePlan(
-            for: directSite, proxyMode: .systemAuto, systemProxies: systemProxies
-        )
-        let directDict = try XCTUnwrap(directPlanAuto.proxyDictionary)
-        XCTAssertEqual(directDict["HTTPEnable"] as? Int, 0)
-        XCTAssertEqual(directDict["HTTPSEnable"] as? Int, 0)
-        XCTAssertEqual(directDict["SOCKSEnable"] as? Int, 0)
-        XCTAssertEqual(directDict["ProxyAutoConfigEnable"] as? Int, 0)
+        // 大陆直连与海外直连（global-direct）均显式注入全 0 禁代理字典，无视系统代理或手动代理
+        for site in [directSite, overseasDirectSite] {
+            let directPlanAuto = NetworkProber.buildProbePlan(
+                for: site, proxyMode: .systemAuto, systemProxies: systemProxies
+            )
+            let directDict = try XCTUnwrap(directPlanAuto.proxyDictionary)
+            XCTAssertEqual(directDict["HTTPEnable"] as? Int, 0)
+            XCTAssertEqual(directDict["HTTPSEnable"] as? Int, 0)
+            XCTAssertEqual(directDict["SOCKSEnable"] as? Int, 0)
+            XCTAssertEqual(directDict["ProxyAutoConfigEnable"] as? Int, 0)
 
-        let directPlanManual = NetworkProber.buildProbePlan(
-            for: directSite, proxyMode: .manual("127.0.0.1", 8080), systemProxies: systemProxies
-        )
-        XCTAssertEqual(directPlanManual.proxyConfiguration, .direct)
+            let directPlanManual = NetworkProber.buildProbePlan(
+                for: site, proxyMode: .manual("127.0.0.1", 8080), systemProxies: systemProxies
+            )
+            XCTAssertEqual(directPlanManual.proxyConfiguration, .direct)
+        }
 
         // 手动代理非法时，.proxy 站点直接判失败且不发起网络回退直连
         let invalidManualPlan = NetworkProber.buildProbePlan(
@@ -814,7 +825,7 @@ final class ProbeSitesTests: XCTestCase {
         let defaults = try makeIsolatedDefaults()
         let model = Monitor(defaults: defaults)
         let sites = ProbeSite.defaultSites
-        model.selectedSiteID = sites[1].id // GitHub (.proxy)
+        model.selectedSiteID = sites[2].id // 代理 (.proxy)
 
         let anchorWindow = NSWindow(
             contentRect: NSRect(x: -4000, y: -4000, width: 240, height: 60),
@@ -846,11 +857,11 @@ final class ProbeSitesTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         let initialEmptyHeight = popover.contentSize.height
 
-        // 注入含代理地址与非零丢包（渲染「127.0.0.1:8080 · github.com」与「±119ms 近1分丢包 13%」）及历史分桶
+        // 注入含代理地址与非零丢包（渲染「127.0.0.1:8080 · www.gstatic.com」与「±119ms 近1分丢包 13%」）及历史分桶
         model.readings = [
             SiteReading(site: sites[0], target: "直连 · connect.rom.miui.com", measurement: Measurement(avg: 14, jitter: 1.5, loss: 0, disconnected: false, severity: .healthy)),
-            SiteReading(site: sites[1], target: "127.0.0.1:8080 · github.com", measurement: Measurement(avg: 215, jitter: 119, loss: 13.3, disconnected: false, severity: .warning)),
-            SiteReading(site: sites[2], target: "127.0.0.1:8080 · www.gstatic.com", measurement: Measurement(avg: 182, jitter: 12, loss: 0, disconnected: false, severity: .healthy))
+            SiteReading(site: sites[1], target: "直连 · detectportal.firefox.com", measurement: Measurement(avg: 198, jitter: 14, loss: 0, disconnected: false, severity: .healthy)),
+            SiteReading(site: sites[2], target: "127.0.0.1:8080 · www.gstatic.com", measurement: Measurement(avg: 215, jitter: 119, loss: 13.3, disconnected: false, severity: .warning))
         ]
         let end = Date(timeIntervalSince1970: 1_798_528_592)
         model.end = end

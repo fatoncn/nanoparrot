@@ -721,11 +721,11 @@ public actor NetworkProber {
                 contexts[site.id] = sig
                 trackers[site.id] = SiteHealthTracker(
                     capacity: 30,
-                    latencyLimitMs: site.routePolicy.latencyLimitMs
+                    latencyLimitMs: site.latencyLimitMs
                 )
                 intervals[site.id] = IntervalBuffer()
             } else {
-                trackers[site.id]?.latencyLimitMs = site.routePolicy.latencyLimitMs
+                trackers[site.id]?.latencyLimitMs = site.latencyLimitMs
             }
         }
 
@@ -756,7 +756,7 @@ public actor NetworkProber {
             let rtt = sampledRTTs[site.id] ?? nil
             var tracker = trackers[site.id] ?? SiteHealthTracker(
                 capacity: 30,
-                latencyLimitMs: site.routePolicy.latencyLimitMs
+                latencyLimitMs: site.latencyLimitMs
             )
             let measurement = tracker.append([rtt])
             trackers[site.id] = tracker

@@ -436,12 +436,12 @@ struct TrendsChart: View {
         let start = model.end.addingTimeInterval(-span)
         let xTicks = [0.18, 0.50, 0.82].map { start.addingTimeInterval(span * $0) }
         let site = model.selectedSite
-        let warningLimit = site.routePolicy.latencyLimitMs
+        let warningLimit = site.latencyLimitMs
         let peakLatency = max(
             model.buckets.compactMap(\.maximum).max() ?? 0,
             model.buckets.compactMap(\.average).max() ?? 0
         )
-        let scale = ChartScale.niceUpperBound(peak: peakLatency, minScale: site.routePolicy.chartMinScale)
+        let scale = ChartScale.niceUpperBound(peak: peakLatency, minScale: site.chartMinScale)
         let yTicks = ChartScale.yAxisValues(scale: scale)
 
         return Chart {

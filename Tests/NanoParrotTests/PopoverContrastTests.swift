@@ -85,10 +85,10 @@ final class PopoverContrastTests: XCTestCase {
 
         let sites = ProbeSite.defaultSites
         let model = Monitor(metrics: LiveMetrics(current: system), defaults: prefs)
-        model.selectedSiteID = sites[1].id // 选中中间分段 GitHub
+        model.selectedSiteID = sites[1].id // 选中中间分段 海外
         model.readings = [
             SiteReading(site: sites[0], target: "直连 · connect.rom.miui.com", measurement: Measurement(avg: 14, jitter: 1.8, loss: 0, disconnected: false, severity: .healthy)),
-            SiteReading(site: sites[1], target: "proxy.example.org:8080 · github.com", measurement: Measurement(avg: 215, jitter: 16, loss: 0, disconnected: false, severity: .healthy)),
+            SiteReading(site: sites[1], target: "直连 · detectportal.firefox.com", measurement: Measurement(avg: 198, jitter: 12, loss: 0, disconnected: false, severity: .healthy)),
             SiteReading(site: sites[2], target: "proxy.example.org:8080 · www.gstatic.com", measurement: Measurement(avg: 182, jitter: 12, loss: 0, disconnected: false, severity: .healthy))
         ]
         let end = Date(timeIntervalSince1970: 1_798_467_000)

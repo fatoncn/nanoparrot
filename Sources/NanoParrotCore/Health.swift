@@ -56,11 +56,20 @@ public struct ProbeSite: Codable, Equatable, Identifiable, Sendable {
     public static let defaultSites: [ProbeSite] = [
         ProbeSite(id: "cn-direct", storageSlot: 1, name: "大陆",
                   url: "https://connect.rom.miui.com/generate_204", routePolicy: .direct, isBuiltIn: true),
-        ProbeSite(id: "global-dev", storageSlot: 3, name: "GitHub",
-                  url: "https://github.com", routePolicy: .proxy, isBuiltIn: true),
-        ProbeSite(id: "proxy-exit", storageSlot: 2, name: "Google",
+        ProbeSite(id: "global-direct", storageSlot: 3, name: "海外",
+                  url: "https://detectportal.firefox.com/success.txt", routePolicy: .direct, isBuiltIn: true),
+        ProbeSite(id: "proxy-exit", storageSlot: 2, name: "代理",
                   url: "https://www.gstatic.com/generate_204", routePolicy: .proxy, isBuiltIn: true)
     ]
+
+    /// 国内基础直连站点 300ms，海外直连、代理出口及自定义站点统一 500ms。
+    public var latencyLimitMs: Double {
+        id == "cn-direct" ? 300.0 : 500.0
+    }
+
+    public var chartMinScale: Double {
+        id == "cn-direct" ? 100.0 : 400.0
+    }
 
     public var compactName: String {
         Self.makeCompactName(name)
@@ -454,6 +463,17 @@ public struct NetworkVerdict: Sendable, Equatable {
             return
         }
 
+        // 基础国内直连（cn-direct；若用户删/停了 cn-direct 则回退为全部已启用 .direct 站点）断开即判 Critical「断网」
+        let cnDirectSites = enabled.filter { $0.site.id == "cn-direct" }
+        let baseDirectSites = cnDirectSites.isEmpty ? enabledDirect : cnDirectSites
+        if !baseDirectSites.isEmpty && baseDirectSites.allSatisfy({ $0.severity == .critical }) {
+            severity = .critical
+            alert = "断网"
+            detail = baseDirectSites.count == 1 ? "\(baseDirectSites[0].site.name)断开" : "直连站点均断开"
+            culpritSiteID = baseDirectSites.first?.site.id
+            return
+        }
+
         if downSites.count >= 2 {
             let allProxyDown = downSites.allSatisfy { $0.site.routePolicy == .proxy }
             let hasHealthyDirect = healthySites.contains { $0.site.routePolicy == .direct }
@@ -466,16 +486,6 @@ public struct NetworkVerdict: Sendable, Equatable {
                 detail = "多路站点断开（\(downSites.map(\.site.name).joined(separator: "/"))）"
             }
             culpritSiteID = downSites.first?.site.id
-            return
-        }
-
-        if !enabledDirect.isEmpty
-            && enabledDirect.allSatisfy({ $0.severity == .critical })
-            && healthySites.isEmpty {
-            severity = .critical
-            alert = "断网"
-            detail = "直连断开且无正常站点"
-            culpritSiteID = enabledDirect.first?.site.id ?? downSites.first?.site.id
             return
         }
 
@@ -531,7 +541,7 @@ public struct NetworkVerdict: Sendable, Equatable {
 
     private static func warningScore(for reading: SiteReading) -> Double {
         guard let m = reading.measurement else { return 0 }
-        let limit = reading.site.routePolicy.latencyLimitMs
+        let limit = reading.site.latencyLimitMs
         let lossRatio = m.loss >= 6.5 ? (1.0 + m.loss / 6.5) : 0
         let avgRatio = (m.avgLatencyMs ?? 0) / limit
         let peakRatio = (m.maxLatencyMs ?? 0) / (limit * 1.5)
@@ -540,7 +550,7 @@ public struct NetworkVerdict: Sendable, Equatable {
 
     private static func warningDetail(for reading: SiteReading) -> String {
         guard let m = reading.measurement else { return "\(reading.site.name)波动" }
-        let limit = reading.site.routePolicy.latencyLimitMs
+        let limit = reading.site.latencyLimitMs
         if m.loss >= 6.5 || (m.loss > 0 && (m.avgLatencyMs ?? 0) <= limit && (m.maxLatencyMs ?? 0) < limit * 1.5) {
             return "\(reading.site.name)丢包 \(Int(m.loss.rounded()))%"
         }
