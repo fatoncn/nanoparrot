@@ -300,14 +300,15 @@ public enum ProbeSiteStore {
         let slotFloor = max(initialCustomSlot, highestHistorySlot + 1)
         if defaults.integer(forKey: nextSlotKey) < slotFloor { defaults.set(slotFloor, forKey: nextSlotKey) }
 
-        guard !defaults.bool(forKey: migrationKey) else { return false }
-        defer { defaults.set(true, forKey: migrationKey) }
-        if hasUnreadableSites(defaults: defaults) {
-            // 只固定默认站点的槽位，避免每次启动换槽；不改写原配置。
+        // 配置可能在迁移之后才损坏，要在标记早退之前处理：只固定一次默认站点的槽位，避免每次启动换槽；不改写原配置。
+        if !hasReservedDefaultSlots(defaults: defaults), hasUnreadableSites(defaults: defaults) {
             NSLog("module=NanoParrot component=probe_sites operation=migrate status=fallback reason=unreadable_config")
             reserveSlots(for: resolvedDefaultSites(defaults: defaults), defaults: defaults)
-            return false
         }
+
+        guard !defaults.bool(forKey: migrationKey) else { return false }
+        defer { defaults.set(true, forKey: migrationKey) }
+        if hasUnreadableSites(defaults: defaults) { return false }
         if let stored = storedSites(defaults: defaults), stored != ProbeSite.legacyDefaultSites { return false }
         persistDefaults(resolvedDefaultSites(defaults: defaults), defaults: defaults)
         return true
@@ -316,6 +317,11 @@ public enum ProbeSiteStore {
     private static func persistDefaults(_ sites: [ProbeSite], defaults: UserDefaults) {
         reserveSlots(for: sites, defaults: defaults)
         saveSites(sites, defaults: defaults)
+    }
+
+    private static func hasReservedDefaultSlots(defaults: UserDefaults) -> Bool {
+        let assigned = defaults.dictionary(forKey: defaultSlotsKey) as? [String: Int] ?? [:]
+        return [ProbeSite.cloudflareID, ProbeSite.githubID].allSatisfy { (assigned[$0] ?? 0) >= initialCustomSlot }
     }
 
     private static func reserveSlots(for sites: [ProbeSite], defaults: UserDefaults) {

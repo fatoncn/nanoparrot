@@ -293,6 +293,34 @@ final class ThreeLayerTests: XCTestCase {
         XCTAssertEqual(defaults.data(forKey: ProbeSiteStore.sitesKey), data)
     }
 
+    /// 自定义配置迁移时没有给默认代理站分配槽位；之后才损坏时，多次重启也必须沿用同一组槽位。
+    func testConfigurationDamagedAfterMigrationKeepsDefaultSlots() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("np-layers-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let path = directory.appendingPathComponent("history.sqlite3").path
+        try await HistoryStore(path: path).record(slots: [(6, Measurement(avg: 90, loss: 0))])
+
+        let defaults = try makeDefaults()
+        var sites = ProbeSite.legacyDefaultSites
+        sites[0].isEnabled = false
+        try store(sites, in: defaults)
+        XCTAssertFalse(ProbeSiteStore.migrateIfNeeded(defaults: defaults, highestHistorySlot: try HistoryStore(path: path).highestSlotAtOpen))
+        XCTAssertEqual(ProbeSiteStore.loadSites(defaults: defaults), sites)
+
+        defaults.set("{broken", forKey: ProbeSiteStore.sitesKey)
+        for extraSlot in [8, 10, 20] {
+            let history = try HistoryStore(path: path)
+            for _ in 0..<2 {
+                XCTAssertFalse(ProbeSiteStore.migrateIfNeeded(defaults: defaults, highestHistorySlot: history.highestSlotAtOpen))
+                XCTAssertEqual(ProbeSiteStore.loadSites(defaults: defaults).map(\.storageSlot), [1, 3, 2, 7, 8])
+                XCTAssertEqual(defaults.string(forKey: ProbeSiteStore.sitesKey), "{broken")
+            }
+            try await history.record(slots: [(7, Measurement(avg: 90, loss: 0)), (extraSlot, Measurement(avg: 90, loss: 0))])
+        }
+        XCTAssertEqual(ProbeSiteStore.resetToDefaults(defaults: defaults).map(\.storageSlot), [1, 3, 2, 7, 8])
+    }
+
     @MainActor
     func testUnreadableConfigurationShowsNoticeInSettings() throws {
         func settingsHeight(_ defaults: UserDefaults) -> CGFloat {
@@ -408,7 +436,16 @@ final class ThreeLayerTests: XCTestCase {
             XCTAssertFalse(backoff.isActive(at: now.addingTimeInterval(172_802)), header)
         }
         XCTAssertEqual(delay(1, 7 * 86_400, 0), 7 * 86_400, accuracy: 0.01)
-        XCTAssertEqual(delay(1, RateLimitBackoff.retryAfterSeconds("1e300", now: now), 0), 7 * 86_400, accuracy: 0.01)
+        XCTAssertEqual(delay(1, 604_800, 1), 604_800, accuracy: 0.01, "正抖动也不得超过 7 天")
+        XCTAssertEqual(delay(1, 604_790, 1), 604_800, accuracy: 0.01)
+        for header in [String(repeating: "9", count: 400), "+" + String(repeating: "9", count: 400), "604801", "1e300"] {
+            let parsed = RateLimitBackoff.retryAfterSeconds(header, now: now)
+            XCTAssertEqual(delay(1, parsed, 0), 604_800, accuracy: 0.01, String(header.prefix(8)))
+        }
+        XCTAssertEqual(RateLimitBackoff.retryAfterSeconds("+30", now: now), 30)
+        for invalid in ["+", "+0", String(repeating: "0", count: 400), "-" + String(repeating: "9", count: 400), "٣٠"] {
+            XCTAssertNil(RateLimitBackoff.retryAfterSeconds(invalid, now: now), String(invalid.prefix(8)))
+        }
     }
 
     func testRateLimitedSiteBacksOffWithoutCountingAsDown() async throws {
@@ -613,6 +650,46 @@ final class ThreeLayerTests: XCTestCase {
             XCTAssertNil(monitor.series.first?.p95)
             XCTAssertEqual(monitor.series.first?.buckets.isEmpty, true)
         }
+    }
+
+    /// 每次查询完成都会发布一次 `end`，以此计数。
+    @MainActor
+    func testQuickReopenDoesNotRepeatQueuedChartQuery() async throws {
+        let start = Date()
+        let clock = Box(start)
+        let monitor = Monitor(
+            defaults: try makeDefaults(), prober: NetworkProber(proxySettingsReader: { [:] }, executor: { _ in nil }),
+            gatewayProber: GatewayProber(fetchRoute: { "not in table" }, pingOne: { _ in nil }),
+            history: try HistoryStore(path: ":memory:"), chartNow: { clock.value }
+        )
+        defer { monitor.stop() }
+        monitor.selectedLayer = .gateway
+        monitor.visible = true
+        monitor.loadChart()
+        try await waitUntil { monitor.end == start }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        var queries: [Date] = []
+        let observer = monitor.$end.dropFirst().sink { queries.append($0) }
+        defer { observer.cancel() }
+
+        clock.value = start.addingTimeInterval(16)
+        monitor.refresh()
+        monitor.visible = false
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let reopened = start.addingTimeInterval(16.05)
+        clock.value = reopened
+        monitor.visible = true
+        monitor.loadChart()
+        try await waitUntil { !queries.isEmpty }
+        clock.value = start.addingTimeInterval(16.25)
+        try await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertEqual(queries, [reopened])
+
+        // 取消后仍能正常排队下一次刷新
+        clock.value = start.addingTimeInterval(40)
+        monitor.refresh()
+        try await waitUntil { queries.count == 2 }
+        XCTAssertEqual(queries.last, clock.value)
     }
 
     // MARK: - 分层界面

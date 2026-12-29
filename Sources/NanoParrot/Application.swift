@@ -230,7 +230,14 @@ final class Monitor: ObservableObject {
         }
     }
     @Published var updateState: UpdateUIState = .idle
-    var visible = false
+    var visible = false {
+        didSet {
+            guard !visible else { return }
+            // 隐藏即取消已排队的刷新，否则快速重开时会在重新加载之后再查一次。
+            chartReloadTask?.cancel()
+            chartReloadTask = nil
+        }
+    }
     var measuredContentHeight: CGFloat = 0
     var onUpdate: (() -> Void)?
     var onContentSizeChange: ((CGSize) -> Void)?
@@ -768,7 +775,6 @@ final class Monitor: ObservableObject {
             try? await Task.sleep(nanoseconds: 250_000_000)
             guard let self, !Task.isCancelled else { return }
             self.chartReloadTask = nil
-            guard self.visible else { return }
             self.loadChart()
         }
     }

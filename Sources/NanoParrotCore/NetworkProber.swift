@@ -358,13 +358,13 @@ struct RateLimitBackoff: Sendable, Equatable {
     let startedAt: Date
     let until: Date
 
-    /// `jitter` 取 0...1。上限以内的 `Retry-After` 只会延后，不会提前。
+    /// `jitter` 取 0...1。上限以内的 `Retry-After` 只会延后，不会提前；加上抖动后也不超过上限。
     init(context: SiteContextKey, strikes: Int, retryAfter: Double?, now: Date, jitter: Double) {
         self.context = context
         self.strikes = strikes
         startedAt = now
         let delay: TimeInterval = if let retryAfter, retryAfter > 0 {
-            min(retryAfter, Self.maxRetryAfter) + min(retryAfter * 0.1, 30) * jitter
+            min(retryAfter + min(retryAfter * 0.1, 30) * jitter, Self.maxRetryAfter)
         } else {
             min(Self.maxDelay, Self.baseDelay * pow(2, Double(min(strikes, 16) - 1))) * (0.75 + 0.5 * jitter)
         }
@@ -376,6 +376,12 @@ struct RateLimitBackoff: Sendable, Equatable {
 
     static func retryAfterSeconds(_ header: String?, now: Date = Date()) -> Double? {
         guard let raw = header?.trimmingCharacters(in: .whitespaces), !raw.isEmpty else { return nil }
+        let digits = raw.hasPrefix("+") ? raw.dropFirst() : raw[...]
+        if !digits.isEmpty, digits.allSatisfy({ ("0"..."9").contains($0) }) {
+            // 位数过多会超出 Double 范围，同样按上限处理，不能当成无效值提前重试。
+            let seconds = min(Double(digits) ?? .infinity, maxRetryAfter)
+            return seconds > 0 ? seconds : nil
+        }
         if let seconds = Double(raw) { return seconds.isFinite && seconds > 0 ? seconds : nil }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
