@@ -1436,6 +1436,57 @@ final class ProbeSitesTests: XCTestCase {
         XCTAssertEqual(NetworkVerdict(monitor.readings).severity, .healthy)
     }
 
+    @MainActor
+    func testMonitorPreservesPreStartExternalTimersAndFencesStopBeforePrepareTick() async throws {
+        // ① 复审 #1：严格按 AppDelegate 顺序（先 monitor.repeatEvery 再 monitor.start()），验证外部定时器在 start()/stop() 后持续触发
+        let defaults1 = try makeIsolatedDefaults()
+        let history1 = try HistoryStore(path: ":memory:")
+        let fastProber = NetworkProber(proxySettingsReader: { [:] }, executor: { _ in 18.0 })
+        let monitor1 = Monitor(defaults: defaults1, prober: fastProber, history: history1)
+        var externalTicks = 0
+        let externalTimer = monitor1.repeatEvery(0.05) {
+            externalTicks += 1
+        }
+        defer {
+            externalTimer.invalidate()
+            monitor1.stop()
+        }
+
+        monitor1.start()
+        try await Task.sleep(nanoseconds: 240_000_000)
+        let ticksWhileStarted = externalTicks
+        XCTAssertGreaterThanOrEqual(ticksWhileStarted, 3, "monitor.start() must NEVER invalidate pre-registered repeatEvery timers")
+
+        monitor1.stop()
+        try await Task.sleep(nanoseconds: 160_000_000)
+        XCTAssertGreaterThan(externalTicks, ticksWhileStarted, "monitor.stop() must only invalidate Monitor-owned probe/prune timers")
+
+        // ② 复审 #8：同帧连续调用 monitor.refresh() + monitor.stop()，等待 150ms 后必须零新任务、零有效测量读数
+        let defaults2 = try makeIsolatedDefaults()
+        let history2 = try HistoryStore(path: ":memory:")
+        final class CallCounter: @unchecked Sendable {
+            let lock = NSLock()
+            var count = 0
+            func inc() { lock.withLock { count += 1 } }
+            func get() -> Int { lock.withLock { count } }
+        }
+        let counter = CallCounter()
+        let fencedProber = NetworkProber(
+            proxySettingsReader: { [:] },
+            executor: { _ in
+                counter.inc()
+                return 25.0
+            }
+        )
+        let monitor2 = Monitor(defaults: defaults2, prober: fencedProber, history: history2)
+        monitor2.refresh()
+        monitor2.stop()
+        try await Task.sleep(nanoseconds: 160_000_000)
+        XCTAssertEqual(counter.get(), 0, "stop() must fence in-flight prepareTick so zero probe tasks spawn")
+        XCTAssertTrue(monitor2.readings.allSatisfy { $0.measurement == nil }, "stop() must prevent any late reading mutation")
+        XCTAssertFalse(monitor2.busy)
+    }
+
     func testProxyProtocolSwitchBootstrapPendingAndNetworkCulpritUnderSystemAlert() async {
         // R6：相同 host:port 在 HTTP 与 SOCKS 系统代理之间切换时，SiteContextKey 必须区分协议并重置旧失败窗口
         final class ProxySwitchMock: @unchecked Sendable {

@@ -226,7 +226,11 @@ final class Monitor: ObservableObject {
     private var history: HistoryStore?
     private var isStarted = false
     private var hasTriggeredProbe = false
-    private var timers: [Timer] = []
+    private var probeTimer: Timer?
+    private var pruneTimer: Timer?
+    private var scheduleEpoch = 0
+    private var nextScheduleID = 0
+    private var scheduleTasks: [Int: Task<Void, Never>] = [:]
     private var chartRequest = 0
     private var nextTaskToken = 0
     private var pendingForceWake = false
@@ -368,8 +372,8 @@ final class Monitor: ObservableObject {
         }
         do { _ = try ensureHistory() } catch { historyFailure("open", error) }
         refresh()
-        repeatEvery(NetworkProber.probeIntervalSeconds) { self.refresh() }
-        repeatEvery(3600) {
+        probeTimer = repeatEvery(NetworkProber.probeIntervalSeconds) { self.refresh() }
+        pruneTimer = repeatEvery(3600) {
             Task {
                 do { try await self.history?.prune() } catch { self.historyFailure("prune", error) }
             }
@@ -378,10 +382,16 @@ final class Monitor: ObservableObject {
 
     func stop() {
         isStarted = false
-        for timer in timers {
-            timer.invalidate()
+        hasTriggeredProbe = false
+        scheduleEpoch &+= 1
+        probeTimer?.invalidate()
+        probeTimer = nil
+        pruneTimer?.invalidate()
+        pruneTimer = nil
+        for (_, task) in scheduleTasks {
+            task.cancel()
         }
-        timers.removeAll()
+        scheduleTasks.removeAll()
         for (_, entry) in inFlightTasks {
             entry.task.cancel()
         }
@@ -402,14 +412,15 @@ final class Monitor: ObservableObject {
         return store
     }
 
-    func repeatEvery(_ interval: Double, action: @escaping @MainActor () -> Void) {
+    @discardableResult
+    func repeatEvery(_ interval: Double, action: @escaping @MainActor () -> Void) -> Timer {
         let timer = Timer(timeInterval: interval, repeats: true) { _ in
             Task { @MainActor in action() }
         }
         timer.fireDate = Date().addingTimeInterval(interval)
         timer.tolerance = interval * 0.05
         RunLoop.main.add(timer, forMode: .common)
-        timers.append(timer)
+        return timer
     }
 
     func refresh(manual: Bool = false, wake: Bool = false) {
@@ -450,14 +461,23 @@ final class Monitor: ObservableObject {
         pruneReadingsToMatch(sites: activeSites)
         busy = !inFlightTasks.isEmpty
 
-        Task { @MainActor [weak self] in
+        let capturedScheduleEpoch = scheduleEpoch
+        nextScheduleID &+= 1
+        let schedID = nextScheduleID
+        let prepTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            guard !Task.isCancelled, self.scheduleEpoch == capturedScheduleEpoch else {
+                self.scheduleTasks.removeValue(forKey: schedID)
+                return
+            }
             let prepared = await self.prober.prepareTick(
                 sites: activeSites,
                 proxy: proxy,
                 forceRestartAll: manual || effectiveWake,
                 wake: effectiveWake
             )
+            self.scheduleTasks.removeValue(forKey: schedID)
+            guard !Task.isCancelled, self.scheduleEpoch == capturedScheduleEpoch else { return }
             if prepared.didResetForWakeOrGap {
                 for (_, entry) in self.inFlightTasks {
                     entry.task.cancel()
@@ -509,7 +529,7 @@ final class Monitor: ObservableObject {
                 let siteTask = Task { @MainActor [weak self] in
                     guard let self else { return }
                     let report = await self.prober.runSingleProbe(dispatch)
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, self.scheduleEpoch == capturedScheduleEpoch else { return }
                     guard self.inFlightTasks[dispatch.site.id]?.token == token,
                           self.currentProxyMode() == proxy,
                           let activeSite = self.sites.first(where: { $0.id == dispatch.site.id && $0.isEnabled }),
@@ -543,7 +563,7 @@ final class Monitor: ObservableObject {
                         self.inFlightTasks.removeValue(forKey: dispatch.site.id)
                         self.busy = !self.inFlightTasks.isEmpty
                     }
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, self.scheduleEpoch == capturedScheduleEpoch else { return }
 
                     switch commitResult {
                     case .interruptedBySleep:
@@ -593,6 +613,7 @@ final class Monitor: ObservableObject {
             }
             self.busy = !self.inFlightTasks.isEmpty
         }
+        scheduleTasks[schedID] = prepTask
     }
 
     private func historyFailure(_ operation: String, _ error: Error) {
