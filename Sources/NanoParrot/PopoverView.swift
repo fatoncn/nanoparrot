@@ -419,7 +419,7 @@ struct VerdictBadge: View {
             case .critical: .critical
             }
         }
-        let label = pending ? "探测中" : (verdict.detail.isEmpty ? "网络正常" : verdict.detail)
+        let label = pending ? "探测中" : (verdict.badgeText.isEmpty ? "网络正常" : verdict.badgeText)
         Text(label)
             .fontWeight(.semibold)
             .padding(.vertical, 5)
@@ -429,6 +429,7 @@ struct VerdictBadge: View {
                 Capsule().fill(style.border.color)
                 Capsule().inset(by: 1).fill(style.fill.color)
             }
+            .help(verdict.detail)
     }
 }
 

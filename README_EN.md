@@ -122,7 +122,7 @@ A site counts as down after `3` consecutive failures (or when every probe in the
 | **2** | **Multiple Sites Down** | At least `2` sites are down; shown as `代理断` when only proxy sites are down and a direct site is healthy | Fewer than `2` sites down | Red spiky-crest | `多路断` / `代理断` |
 | **3** | **Critical Memory Pressure** | Kernel `kern.memorystatus_vm_pressure_level >= 4` for `5` consecutive 1s samples (~5s) | Kernel pressure drops below `4` | Red spiky-crest | `内存` |
 | **4** | **Single Site Down** | Exactly `1` site is down | That site recovers | Orange spiky-crest | Site name plus `断`, e.g. `海外断` / `代理断` |
-| **5** | **Sustained CPU Saturation** | `30s` average `>= 92%` **and** `5s` average `>= 85%` | `30s` average `< 85%` **or** `5s` average `< 75%` | Orange spiky-crest | `CPU` |
+| **5** | **Sustained CPU Saturation** | `5min` average `>= 95%` **and** every sample in the last `20s` `>= 95%` | Clears on the first sample `< 95%` | Orange spiky-crest; red while the system is also thermally throttling | `CPU` |
 | **6** | **Network Degraded** | At least `2` failures in the window and loss `>= 6.5%`; or the average of the last `5` successful samples exceeds the threshold with at least `2` of them above it; or at least `2` of the last `10` probes reach `1.5×` the threshold | Loss: `10` consecutive successes below the threshold; latency: `3` consecutive samples below `90%` of the threshold | Orange spiky-crest | Site name, e.g. `大陆` / `海外` / `代理` |
 
 ## Architecture, Release Workflow & Layout

@@ -384,55 +384,81 @@ public struct SiteReading: Sendable, Equatable, Identifiable {
 
 public enum SystemAlert: Sendable, Equatable {
     case memoryCritical
-    case cpuSustained(Double)
+    case cpuSustained(Double, thermallyThrottled: Bool = false)
 }
 
 public struct SystemAlertTracker: Sendable, Equatable {
-    private var criticalMemoryStreak = 0
+    /// 按每秒一次采样，约 5 分钟。
+    private static let longWindow = 300
+    /// 掉下阈值后约 20 秒内不重新告警，防止来回闪烁。
+    private static let recentWindow = 20
+    private static let threshold = 95.0
+
+    private var memoryCriticalStreak = 0
+    /// 环形缓冲：未满时追加，写满后从 `nextCPUIndex` 起覆盖最旧样本。
     private var cpuSamples: [Double] = []
-    private var cpuAlertActive = false
+    private var nextCPUIndex = 0
+    private var consecutiveAtOrAbove95 = 0
 
     public init() {}
 
     public mutating func reset() {
-        criticalMemoryStreak = 0
-        cpuSamples.removeAll(keepingCapacity: true)
-        cpuAlertActive = false
+        memoryCriticalStreak = 0
+        clearCPU()
     }
 
     @discardableResult
-    public mutating func update(cpu: Double?, memoryPressure: Int) -> SystemAlert? {
-        if memoryPressure >= 4 {
-            criticalMemoryStreak += 1
-        } else {
-            criticalMemoryStreak = 0
-        }
-
-        if let cpu {
-            cpuSamples.append(min(100, max(0, cpu)))
-            if cpuSamples.count > 30 {
-                cpuSamples.removeFirst(cpuSamples.count - 30)
-            }
-            let avg30 = cpuSamples.reduce(0, +) / Double(cpuSamples.count)
-            let recent5 = cpuSamples.suffix(5)
-            let avg5 = recent5.reduce(0, +) / Double(recent5.count)
-            if !cpuAlertActive {
-                if cpuSamples.count == 30 && avg30 >= 92 && recent5.count == 5 && avg5 >= 85 {
-                    cpuAlertActive = true
-                }
-            } else if avg30 < 85 || (recent5.count == 5 && avg5 < 75) {
-                cpuAlertActive = false
-            }
-        }
-
-        if criticalMemoryStreak >= 5 {
+    public mutating func record(
+        cpu: Double?,
+        memoryPressureLevel: Int,
+        thermalState: ProcessInfo.ThermalState = .nominal
+    ) -> SystemAlert? {
+        memoryCriticalStreak = memoryPressureLevel >= 4 ? memoryCriticalStreak + 1 : 0
+        // CPU 窗口在内存告警期间也要照常推进。
+        let sustained = recordCPU(cpu)
+        if memoryCriticalStreak >= 5 {
             return .memoryCritical
         }
-        if cpuAlertActive, !cpuSamples.isEmpty {
-            let avg30 = cpuSamples.reduce(0, +) / Double(cpuSamples.count)
-            return .cpuSustained(avg30)
+        guard let sustained else { return nil }
+        let throttled = thermalState == .serious || thermalState == .critical
+        return .cpuSustained(sustained, thermallyThrottled: throttled)
+    }
+
+    /// 返回应展示的长窗均值；触发与保持用同一组未取整条件，任一不满足即为 nil。
+    private mutating func recordCPU(_ cpu: Double?) -> Double? {
+        guard let cpu, cpu.isFinite else {
+            clearCPU()
+            return nil
         }
-        return nil
+        let clamped = min(100, max(0, cpu))
+        if cpuSamples.count < Self.longWindow {
+            cpuSamples.append(clamped)
+        } else {
+            cpuSamples[nextCPUIndex] = clamped
+        }
+        nextCPUIndex = (nextCPUIndex + 1) % Self.longWindow
+        consecutiveAtOrAbove95 = clamped >= Self.threshold ? min(Self.longWindow, consecutiveAtOrAbove95 + 1) : 0
+
+        guard cpuSamples.count == Self.longWindow,
+              consecutiveAtOrAbove95 >= Self.recentWindow,
+              recentAverage(Self.recentWindow) >= Self.threshold else { return nil }
+        let average = recentAverage(Self.longWindow)
+        return average >= Self.threshold ? average : nil
+    }
+
+    /// 最近 `count` 个样本的均值，仅在缓冲写满后调用。
+    private func recentAverage(_ count: Int) -> Double {
+        var sum = 0.0
+        for offset in 1...count {
+            sum += cpuSamples[(nextCPUIndex - offset + Self.longWindow) % Self.longWindow]
+        }
+        return sum / Double(count)
+    }
+
+    private mutating func clearCPU() {
+        cpuSamples.removeAll(keepingCapacity: true)
+        nextCPUIndex = 0
+        consecutiveAtOrAbove95 = 0
     }
 }
 
@@ -441,6 +467,10 @@ public struct NetworkVerdict: Sendable, Equatable {
     public let alert: String
     public let detail: String
     public let culpritSiteID: String?
+    private var shortDetail: String?
+
+    /// 弹窗徽章文案：默认与 `detail` 相同，`detail` 放不下时用短句。
+    public var badgeText: String { shortDetail ?? detail }
 
     public init(_ readingsByID: [String: SiteReading], system: SystemAlert? = nil) {
         self.init(readingsByID.keys.sorted().compactMap { readingsByID[$0] }, system: system)
@@ -509,10 +539,16 @@ public struct NetworkVerdict: Sendable, Equatable {
             return
         }
 
-        if case .cpuSustained(let avg) = system {
-            severity = .warning
+        if case .cpuSustained(let avg, let thermallyThrottled) = system {
+            let percent = Int(avg.rounded())
+            severity = thermallyThrottled ? .critical : .warning
             alert = "CPU"
-            detail = "CPU 持续满载 \(Int(avg.rounded()))%"
+            if thermallyThrottled {
+                detail = "CPU 持续满载 \(percent)%，并已触发系统热降频"
+                shortDetail = "CPU 满载降频 \(percent)%"
+            } else {
+                detail = "CPU 持续满载 \(percent)%"
+            }
             culpritSiteID = nil
             return
         }

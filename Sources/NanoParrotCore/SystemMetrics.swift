@@ -283,7 +283,11 @@ public struct SystemMetrics {
         memoryPressure = pressureReader()
         memoryPressurePercent = Self.readMemoryPressurePercent(fallbackLevel: memoryPressure)
         if recordAlert {
-            systemAlert = alertTracker.update(cpu: hasCPUDiff ? cpu : nil, memoryPressure: memoryPressure)
+            systemAlert = alertTracker.record(
+                cpu: hasCPUDiff ? cpu : nil,
+                memoryPressureLevel: memoryPressure,
+                thermalState: ProcessInfo.processInfo.thermalState
+            )
         }
 
         var list: UnsafeMutablePointer<ifaddrs>?

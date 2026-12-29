@@ -54,6 +54,10 @@ final class PopoverContrastTests: XCTestCase {
 
     // MARK: - 样本
 
+    private func processes(_ rows: [(name: String, value: String)]) -> [ProcessUsage] {
+        rows.enumerated().map { ProcessUsage(pid: Int32($0.offset + 1), name: $0.element.name, value: $0.element.value) }
+    }
+
     private func sampleModel(defaults: UserDefaults? = nil) -> Monitor {
         let prefs = defaults ?? makeDefaults()
         let gib = 1_073_741_824.0
@@ -63,8 +67,7 @@ final class PopoverContrastTests: XCTestCase {
         system.cpuSystem = 24
         system.cpuIdle = 5
         system.loadAverage = (14.2, 12.8, 10.6)
-        system.topCPUProcesses = [("python3.12", "31.4%"), ("python3.12", "28.9%"), ("python3.12", "22.7%")]
-            .enumerated().map { ProcessUsage(pid: Int32($0.offset + 1), name: $0.element.0, value: $0.element.1) }
+        system.topCPUProcesses = processes([("python3.12", "31.4%"), ("python3.12", "28.9%"), ("python3.12", "22.7%")])
         system.cpuProcessesReady = true
         system.memoryTotal = UInt64(48 * gib)
         system.memoryUsed = UInt64(31.6 * gib)
@@ -77,8 +80,7 @@ final class PopoverContrastTests: XCTestCase {
         let vmName = SystemMetrics.processDisplayName(
             bundleIdentifier: "com.apple.Virtualization.VirtualMachine", localizedName: "limactl的"
         )
-        system.topMemoryProcesses = [(vmName, "8.0G"), ("python3.12", "3.1G"), ("Safari", "1.9G")]
-            .enumerated().map { ProcessUsage(pid: Int32($0.offset + 1), name: $0.element.0, value: $0.element.1) }
+        system.topMemoryProcesses = processes([(vmName, "8.0G"), ("python3.12", "3.1G"), ("Safari", "1.9G")])
         system.applyDisk(DiskSnapshot(
             used: 850_000_000_000, available: 150_000_000_000, strictAvailable: 110_000_000_000,
             total: 1_000_000_000_000, externalVolumes: []
@@ -97,9 +99,10 @@ final class PopoverContrastTests: XCTestCase {
         ]
         let end = Date(timeIntervalSince1970: 1_798_467_000)
         model.end = end
-        model.buckets = (0..<60).map { index in
-            let average = 180 + 20 * sin(Double(index) / 4) + (index == 41 ? 110 : 0)
-            let peak = index == 41 ? 878 : average + 18
+        model.buckets = (0..<60).map { (index: Int) -> Bucket in
+            let spike: Double = index == 41 ? 110 : 0
+            let average: Double = 180 + 20 * sin(Double(index) / 4) + spike
+            let peak: Double = index == 41 ? 878 : average + 18
             return Bucket(
                 date: end.addingTimeInterval(Double(index - 60) * 15), average: average, maximum: peak,
                 loss: index == 41 ? 40 : 0, samples: 5, responses: index == 41 ? 3 : 5
@@ -267,6 +270,8 @@ final class PopoverContrastTests: XCTestCase {
     func testRenderedBadgeContrast() throws {
         var warning = SystemMetrics()
         warning.systemAlert = .cpuSustained(98)
+        var throttled = SystemMetrics()
+        throttled.systemAlert = .cpuSustained(98, thermallyThrottled: true)
         let sites = ProbeSite.defaultSites
         let healthy: [SiteReading] = [
             SiteReading(site: sites[0], target: sites[0].url, measurement: Measurement(avg: 14, jitter: 1, loss: 0, disconnected: false, severity: .healthy)),
@@ -287,10 +292,17 @@ final class PopoverContrastTests: XCTestCase {
             ("healthy", healthy, SystemMetrics(), .healthy),
             ("warning", healthy, warning, .warning),
             ("critical", allDown, SystemMetrics(), .critical),
+            ("cpu-throttled", healthy, throttled, .critical),
             ("pending", [], SystemMetrics(), .pending),
             ("pending-first-tick-failed", firstTickAllFailed, SystemMetrics(), .pending)
         ]
         for scheme in Self.schemes {
+            // 热降频文案与普通满载等宽，不会挤占弹窗头部。
+            let widths = [warning, throttled].map { system in
+                host(VerdictBadge(readings: healthy, metrics: LiveMetrics(current: system)), scheme.appearance)
+                    .fittingSize.width
+            }
+            XCTAssertEqual(widths[0], widths[1], accuracy: 1, "\(scheme.name) CPU 徽章宽度")
             for (name, readings, system, style) in cases {
                 let badge = VerdictBadge(readings: readings, metrics: LiveMetrics(current: system))
                 let bitmap = try render(badge.background { PopoverBackdrop() }, scheme.appearance)

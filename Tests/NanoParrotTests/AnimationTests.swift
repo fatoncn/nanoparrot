@@ -3,7 +3,12 @@ import XCTest
 
 final class AnimationTests: XCTestCase {
     func testBusyAlertsKeepNoddingAndPreempt() {
-        for (alert, expected) in [(SystemAlert.cpuSustained(97), Severity.warning), (.memoryCritical, .critical)] {
+        let cases: [(SystemAlert, Severity)] = [
+            (.cpuSustained(97), .warning),
+            (.cpuSustained(97, thermallyThrottled: true), .critical),
+            (.memoryCritical, .critical)
+        ]
+        for (alert, expected) in cases {
             var animator = NodAnimator(now: 100)
             XCTAssertTrue(animator.setSeverity(.healthy))
             _ = animator.advance(now: 100, cpu: 0)
