@@ -172,12 +172,21 @@ enum PopoverSizeSync {
         controller.view.layoutSubtreeIfNeeded()
         let fitting = controller.view.fittingSize
         let candidate = preferredSize ?? fitting
-        let target = (candidate.width > 0 && candidate.height > 0) ? candidate : fitting
-        guard target.width > 0, target.height > 0 else { return }
-        if controller.preferredContentSize != target {
+        let rawTarget = (candidate.width > 0 && candidate.height > 0) ? candidate : fitting
+        guard rawTarget.width > 0, rawTarget.height > 0 else { return }
+        let target = CGSize(
+            width: rawTarget.width,
+            height: min(rawTarget.height, PopoverView.maxPopoverHeight)
+        )
+        if abs(controller.preferredContentSize.width - target.width) > 0.5
+            || abs(controller.preferredContentSize.height - target.height) > 0.5 {
             controller.preferredContentSize = target
         }
-        if popover.contentSize != target {
+        if abs(popover.contentSize.width - target.width) > 0.5
+            || abs(popover.contentSize.height - target.height) > 0.5 {
+            let wasAnimating = popover.animates
+            popover.animates = false
+            defer { popover.animates = wasAnimating }
             popover.contentSize = target
         }
     }
@@ -217,6 +226,7 @@ final class Monitor: ObservableObject {
     }
     @Published var updateState: UpdateUIState = .idle
     var visible = false
+    var measuredContentHeight: CGFloat = 0
     var onUpdate: (() -> Void)?
     var onContentSizeChange: ((CGSize) -> Void)?
     var onCheckForUpdates: (() -> Void)?
@@ -1042,12 +1052,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func syncPopoverSize(preferred: CGSize? = nil) {
         guard let controller = popover.contentViewController else { return }
         PopoverSizeSync.sync(controller: controller, popover: popover, preferredSize: preferred)
-        if popover.isShown {
-            DispatchQueue.main.async { [weak self, weak controller] in
-                guard let self, let controller, self.popover.isShown else { return }
-                PopoverSizeSync.sync(controller: controller, popover: self.popover)
-            }
-        }
     }
 
     private func removePopoverMonitors() {

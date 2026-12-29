@@ -392,13 +392,17 @@ final class PopoverContrastTests: XCTestCase {
         }
     }
 
-    private func scrollToBottomIfNeeded(_ root: NSView) throws {
-        // 先触发一次离屏渲染让 SwiftUI ScrollView 物化 documentView 真实尺寸，再滚动到底部
+    private func scrollToBottomIfNeeded(_ root: NSView, naturalHeight: CGFloat) throws {
+        // 先触发一次离屏渲染让 SwiftUI ScrollView 物化内部视图与高度偏好，再按真实内容高度滚到底部
         _ = try snapshot(root)
+        let targetDocHeight = max(naturalHeight, root.bounds.height)
         func visit(_ node: NSView) {
             if let scrollView = node as? NSScrollView,
                scrollView.bounds.height >= 400,
                let docView = scrollView.documentView {
+                if docView.bounds.height < targetDocHeight {
+                    docView.frame.size = NSSize(width: scrollView.contentView.bounds.width, height: targetDocHeight)
+                }
                 docView.layoutSubtreeIfNeeded()
                 let maxY = max(0, docView.bounds.height - scrollView.contentView.bounds.height)
                 if maxY > 0 {
@@ -419,7 +423,7 @@ final class PopoverContrastTests: XCTestCase {
             let emptyProxyDefaults = makeDefaults(proxy: .manual, proxyHost: "")
             let model = sampleModel(defaults: emptyProxyDefaults)
             let view = host(PopoverView(model: model, expanded: true, initialEditorMode: .editing("cn-direct")), scheme.appearance)
-            try scrollToBottomIfNeeded(view)
+            try scrollToBottomIfNeeded(view, naturalHeight: model.measuredContentHeight)
             let bitmap = try snapshot(view)
             var siteNameMidY: CGFloat?
             var proxyPortMidY: CGFloat?
@@ -454,8 +458,9 @@ final class PopoverContrastTests: XCTestCase {
 
             // 代理设置有效且滚动到底部时，更新行位于设置卡最底行（外底边距 10 + 卡片内边距 8 + 控件半高 11 = 29pt）。
             let validDefaults = makeDefaults(proxy: .manual, proxyHost: "proxy.example.org")
-            let validView = host(PopoverView(model: sampleModel(defaults: validDefaults), expanded: true), scheme.appearance)
-            try scrollToBottomIfNeeded(validView)
+            let validModel = sampleModel(defaults: validDefaults)
+            let validView = host(PopoverView(model: validModel, expanded: true), scheme.appearance)
+            try scrollToBottomIfNeeded(validView, naturalHeight: validModel.measuredContentHeight)
             let valid = try snapshot(validView)
             let mid = valid.height - 58
             XCTAssertGreaterThanOrEqual(

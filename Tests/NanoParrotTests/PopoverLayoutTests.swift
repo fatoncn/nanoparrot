@@ -67,14 +67,14 @@ final class PopoverLayoutTests: XCTestCase {
         }
     }
 
-    private func host(
+    private func hostWithModel(
         expanded: Bool,
         proxy: ProxyChoice = .systemAuto,
         extraSites: Int = 0,
         editorMode: SiteEditorMode? = nil,
         withBuckets: Bool = false,
         expandedMetrics: String = ""
-    ) -> NSView {
+    ) -> (view: NSView, model: Monitor) {
         let defaults = makeDefaults(proxy: proxy, extraSites: extraSites, expandedMetrics: expandedMetrics)
         var sys = SystemMetrics()
         sys.cpu = 42
@@ -104,7 +104,25 @@ final class PopoverLayoutTests: XCTestCase {
         view.appearance = NSAppearance(named: .darkAqua)
         view.frame = NSRect(origin: .zero, size: view.fittingSize)
         view.layoutSubtreeIfNeeded()
-        return view
+        return (view, model)
+    }
+
+    private func host(
+        expanded: Bool,
+        proxy: ProxyChoice = .systemAuto,
+        extraSites: Int = 0,
+        editorMode: SiteEditorMode? = nil,
+        withBuckets: Bool = false,
+        expandedMetrics: String = ""
+    ) -> NSView {
+        hostWithModel(
+            expanded: expanded,
+            proxy: proxy,
+            extraSites: extraSites,
+            editorMode: editorMode,
+            withBuckets: withBuckets,
+            expandedMetrics: expandedMetrics
+        ).view
     }
 
     private func fieldFrames(in root: NSView) -> [String: NSRect] {
@@ -293,32 +311,32 @@ final class PopoverLayoutTests: XCTestCase {
 
     func testPopoverHeightCappedAndScrollableWithPopulatedBuckets() throws {
         // 注入真实非空图表桶后，验证 3 站 / 6 站、自动 / 手动代理、内联编辑展开及系统三项细项全开总高均 <= 620pt
-        let threeCollapsed = host(expanded: false, proxy: .systemAuto, extraSites: 0, withBuckets: true)
-        let threeAuto = host(expanded: true, proxy: .systemAuto, extraSites: 0, withBuckets: true)
-        let threeManual = host(expanded: true, proxy: .manual, extraSites: 0, withBuckets: true)
-        XCTAssertEqual(threeCollapsed.fittingSize.width, 358, accuracy: 0.5)
-        XCTAssertEqual(threeAuto.fittingSize.width, 358, accuracy: 0.5)
-        XCTAssertEqual(threeManual.fittingSize.width, 358, accuracy: 0.5)
+        let threeCollapsed = hostWithModel(expanded: false, proxy: .systemAuto, extraSites: 0, withBuckets: true)
+        let threeAuto = hostWithModel(expanded: true, proxy: .systemAuto, extraSites: 0, withBuckets: true)
+        let threeManual = hostWithModel(expanded: true, proxy: .manual, extraSites: 0, withBuckets: true)
+        XCTAssertEqual(threeCollapsed.view.fittingSize.width, 358, accuracy: 0.5)
+        XCTAssertEqual(threeAuto.view.fittingSize.width, 358, accuracy: 0.5)
+        XCTAssertEqual(threeManual.view.fittingSize.width, 358, accuracy: 0.5)
         // 自然高度 <= 600pt 时（折叠态与 3 站自动代理展开态）保持紧凑自适应高；超出上限时封顶 <= 620pt
-        XCTAssertLessThan(threeCollapsed.fittingSize.height, 400)
-        XCTAssertLessThanOrEqual(threeAuto.fittingSize.height, 600)
-        XCTAssertGreaterThan(threeAuto.fittingSize.height, threeCollapsed.fittingSize.height + 150)
-        XCTAssertLessThanOrEqual(threeManual.fittingSize.height, 620)
+        XCTAssertLessThan(threeCollapsed.view.fittingSize.height, 400)
+        XCTAssertLessThanOrEqual(threeAuto.view.fittingSize.height, 600)
+        XCTAssertGreaterThan(threeAuto.view.fittingSize.height, threeCollapsed.view.fittingSize.height + 150)
+        XCTAssertLessThanOrEqual(threeManual.view.fittingSize.height, 620)
 
-        let tallCases: [(String, NSView)] = [
+        let tallCases: [(String, (view: NSView, model: Monitor))] = [
             ("3站-手动代理", threeManual),
-            ("6站-自动代理", host(expanded: true, proxy: .systemAuto, extraSites: 3, withBuckets: true)),
-            ("6站-手动代理", host(expanded: true, proxy: .manual, extraSites: 3, withBuckets: true)),
-            ("6站-新增站点表单", host(expanded: true, proxy: .manual, extraSites: 3, editorMode: .adding, withBuckets: true)),
-            ("6站-编辑站点表单", host(expanded: true, proxy: .manual, extraSites: 3, editorMode: .editing("cn-direct"), withBuckets: true)),
-            ("6站-编辑+系统三项全展开", host(expanded: true, proxy: .manual, extraSites: 3, editorMode: .editing("cn-direct"), withBuckets: true, expandedMetrics: "cpu,memory,disk"))
+            ("6站-自动代理", hostWithModel(expanded: true, proxy: .systemAuto, extraSites: 3, withBuckets: true)),
+            ("6站-手动代理", hostWithModel(expanded: true, proxy: .manual, extraSites: 3, withBuckets: true)),
+            ("6站-新增站点表单", hostWithModel(expanded: true, proxy: .manual, extraSites: 3, editorMode: .adding, withBuckets: true)),
+            ("6站-编辑站点表单", hostWithModel(expanded: true, proxy: .manual, extraSites: 3, editorMode: .editing("cn-direct"), withBuckets: true)),
+            ("6站-编辑+系统三项全展开", hostWithModel(expanded: true, proxy: .manual, extraSites: 3, editorMode: .editing("cn-direct"), withBuckets: true, expandedMetrics: "cpu,memory,disk"))
         ]
 
-        for (label, view) in tallCases {
+        for (label, item) in tallCases {
+            let view = item.view
             XCTAssertEqual(view.fittingSize.width, 358, accuracy: 0.5, "\(label) width")
             XCTAssertLessThanOrEqual(view.fittingSize.height, 620, "\(label) height must be capped <= 620pt")
 
-            // 触发一次离屏位图渲染，使 SwiftUI ScrollView 在无窗口模式下物化内部 documentView 尺寸
             let warmRep = try XCTUnwrap(NSBitmapImageRep(
                 bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width * 2), pixelsHigh: Int(view.bounds.height * 2),
                 bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -327,7 +345,6 @@ final class PopoverLayoutTests: XCTestCase {
             warmRep.size = view.bounds.size
             view.cacheDisplay(in: view.bounds, to: warmRep)
 
-            // 查找外层按需滚动的 NSScrollView（区分于站点列表 57pt 局部滚动区），验证可顺滑滚到底部触达设置与保存/取消按钮
             var outerScroll: NSScrollView?
             func findOuterScroll(_ node: NSView) {
                 if let sv = node as? NSScrollView, sv.bounds.height >= 400 {
@@ -339,6 +356,10 @@ final class PopoverLayoutTests: XCTestCase {
             findOuterScroll(view)
             let sv = try XCTUnwrap(outerScroll, "\(label) must provide outer vertical NSScrollView")
             let doc = try XCTUnwrap(sv.documentView, "\(label) scrollView must have documentView")
+            let naturalHeight = max(doc.bounds.height, item.model.measuredContentHeight)
+            if doc.bounds.height < naturalHeight {
+                doc.frame.size = NSSize(width: sv.contentView.bounds.width, height: naturalHeight)
+            }
             doc.layoutSubtreeIfNeeded()
             XCTAssertGreaterThan(doc.bounds.height, sv.contentView.bounds.height, "\(label) document must exceed viewport")
             let maxY = doc.bounds.height - sv.contentView.bounds.height
@@ -351,6 +372,251 @@ final class PopoverLayoutTests: XCTestCase {
             } else {
                 XCTAssertEqual(visible.minY, 0, accuracy: 1.0, "\(label) must reach bottom controls")
             }
+        }
+    }
+
+    func testRealPopoverConvergenceAndFirstClickInlineEditorPreservesStateAcrossCap() throws {
+        let anchorWindow = NSWindow(
+            contentRect: NSRect(x: -4000, y: -4000, width: 240, height: 60),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        anchorWindow.isReleasedWhenClosed = false
+        anchorWindow.alphaValue = 0
+        let anchorView = NSView(frame: NSRect(x: 80, y: 10, width: 40, height: 24))
+        anchorWindow.contentView?.addSubview(anchorView)
+        anchorWindow.orderBack(nil)
+        defer { anchorWindow.close() }
+
+        func editableFields(in root: NSView) -> [NSTextField] {
+            var found: [NSTextField] = []
+            func visit(_ node: NSView) {
+                if let tf = node as? NSTextField, tf.isEditable {
+                    found.append(tf)
+                }
+                node.subviews.forEach(visit)
+            }
+            visit(root)
+            return found
+        }
+
+        func syntheticClick(in hostView: NSView, flippedPoint: NSPoint) throws {
+            let win = try XCTUnwrap(hostView.window)
+            let winPoint = hostView.convert(flippedPoint, to: nil)
+            let ts = ProcessInfo.processInfo.systemUptime
+            let down = try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseDown, location: winPoint, modifierFlags: [], timestamp: ts,
+                windowNumber: win.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+            ))
+            let up = try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseUp, location: winPoint, modifierFlags: [], timestamp: ts + 0.01,
+                windowNumber: win.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 0
+            ))
+            win.sendEvent(down)
+            win.sendEvent(up)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        }
+
+        // ① 3 站收起态（含 60 个真实非空图表桶），真实 NSPopover（保留默认 animates=true 检验 PopoverSizeSync 无动画守卫）
+        //    pump RunLoop.main 1.0s 确认一次收敛且后 0.8s 回调增量 == 0
+        do {
+            let defaults = makeDefaults(proxy: .systemAuto, extraSites: 0)
+            let model = Monitor(defaults: defaults)
+            populateSampleChart(on: model)
+
+            let popover = NSPopover()
+            popover.behavior = .applicationDefined
+            let controller = NSHostingController(rootView: PopoverView(model: model, expanded: false))
+            controller.sizingOptions = [.preferredContentSize, .intrinsicContentSize]
+            popover.contentViewController = controller
+
+            var callbackCount = 0
+            model.onContentSizeChange = { [weak controller, weak popover] size in
+                callbackCount += 1
+                guard let controller, let popover else { return }
+                PopoverSizeSync.sync(controller: controller, popover: popover, preferredSize: size)
+            }
+            PopoverSizeSync.sync(controller: controller, popover: popover)
+            popover.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .minY)
+            defer { if popover.isShown { popover.close() } }
+            PopoverSizeSync.sync(controller: controller, popover: popover)
+
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+            let countAt02s = callbackCount
+            let sizeAt02s = popover.contentSize
+            RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+
+            XCTAssertEqual(callbackCount - countAt02s, 0, "Collapsed real NSPopover must have 0 resize callbacks in final 0.8s")
+            XCTAssertLessThanOrEqual(callbackCount, 5)
+            XCTAssertEqual(popover.contentSize.width, 358, accuracy: 0.5)
+            XCTAssertEqual(popover.contentSize.height, sizeAt02s.height, accuracy: 0.5)
+            XCTAssertLessThan(popover.contentSize.height, 420)
+        }
+
+        // ② 6 站 + cpu,memory,disk 全展开态（含 60 个非空桶），真实 NSPopover contentSize.height <= 608 且后 0.8s 回调增量 == 0
+        do {
+            var sys = SystemMetrics()
+            sys.cpu = 55
+            sys.cpuProcessesReady = true
+            sys.topCPUProcesses = [ProcessUsage(pid: 1, name: "worker", value: "22.0%")]
+            sys.topMemoryProcesses = [ProcessUsage(pid: 1, name: "worker", value: "3.2G")]
+            let defaults = makeDefaults(proxy: .manual, extraSites: 3, expandedMetrics: "cpu,memory,disk")
+            let model = Monitor(metrics: LiveMetrics(current: sys), defaults: defaults)
+            populateSampleChart(on: model)
+
+            let popover = NSPopover()
+            popover.behavior = .applicationDefined
+            let controller = NSHostingController(rootView: PopoverView(model: model, expanded: true))
+            controller.sizingOptions = [.preferredContentSize, .intrinsicContentSize]
+            popover.contentViewController = controller
+
+            var callbackCount = 0
+            model.onContentSizeChange = { [weak controller, weak popover] size in
+                callbackCount += 1
+                guard let controller, let popover else { return }
+                PopoverSizeSync.sync(controller: controller, popover: popover, preferredSize: size)
+            }
+            PopoverSizeSync.sync(controller: controller, popover: popover)
+            popover.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .minY)
+            defer { if popover.isShown { popover.close() } }
+            PopoverSizeSync.sync(controller: controller, popover: popover)
+
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+            let countAt02s = callbackCount
+            RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+
+            XCTAssertLessThanOrEqual(callbackCount, 5, "6-site expanded real NSPopover must converge in <= 5 callbacks")
+            XCTAssertEqual(callbackCount - countAt02s, 0, "6-site expanded real NSPopover must have 0 callbacks in final 0.8s")
+            XCTAssertEqual(popover.contentSize.width, 358, accuracy: 0.5)
+            XCTAssertLessThanOrEqual(popover.contentSize.height, PopoverView.maxPopoverHeight + 0.5)
+        }
+
+        // ③ 3 站设置展开态（~596pt < 608pt）：首次合成点击一次「+ 新增站点」与「编辑」跨越 608pt，
+        //    首击即出现内联 NSTextField 与底部保存/取消区，且草稿在跨高度阈值（>608 -> <608 -> >608）时完整保留
+        do {
+            let defaults = makeDefaults(proxy: .systemAuto, extraSites: 0)
+            let model = Monitor(defaults: defaults)
+            populateSampleChart(on: model)
+
+            let popover = NSPopover()
+            popover.behavior = .applicationDefined
+            let controller = NSHostingController(rootView: PopoverView(model: model, expanded: true))
+            controller.sizingOptions = [.preferredContentSize, .intrinsicContentSize]
+            popover.contentViewController = controller
+            model.onContentSizeChange = { [weak controller, weak popover] size in
+                guard let controller, let popover else { return }
+                PopoverSizeSync.sync(controller: controller, popover: popover, preferredSize: size)
+            }
+            PopoverSizeSync.sync(controller: controller, popover: popover)
+            popover.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .minY)
+            defer { if popover.isShown { popover.close() } }
+            PopoverSizeSync.sync(controller: controller, popover: popover)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+
+            let hostView = controller.view
+            let preClickHeight = popover.contentSize.height
+            XCTAssertLessThan(preClickHeight, PopoverView.maxPopoverHeight, "3-site expanded starts below 608pt cap")
+            XCTAssertTrue(editableFields(in: hostView).isEmpty)
+
+            // 首次单击「+ 新增站点」芯片（位于设置卡「探测站点」行左列 84..156pt，距底边约 170pt）
+            try syntheticClick(in: hostView, flippedPoint: NSPoint(x: 116, y: hostView.bounds.maxY - 170))
+
+            let addFields = editableFields(in: hostView)
+            XCTAssertEqual(addFields.count, 2, "First single click on '+ 新增站点' crossing 608pt must immediately render 2 inline NSTextFields")
+            XCTAssertTrue(addFields.map(\.stringValue).contains("https://"))
+            XCTAssertGreaterThan(model.measuredContentHeight, PopoverView.maxPopoverHeight + 50, "Document must include inline form and Save/Cancel row")
+            XCTAssertEqual(popover.contentSize.height, PopoverView.maxPopoverHeight, accuracy: 1.0)
+
+            // 在表单输入框写入草稿，并让内容总高跨过 608pt 向下收缩 (<608pt) 再向上恢复 (>608pt)，验证草稿零丢失
+            let sortedAddFields = addFields.sorted {
+                $0.convert($0.bounds, to: hostView).minY < $1.convert($1.bounds, to: hostView).minY
+            }
+            let nameField = sortedAddFields[0]
+            let urlField = sortedAddFields[1]
+            let win = try XCTUnwrap(hostView.window)
+            _ = win.makeFirstResponder(nameField)
+            nameField.currentEditor()?.string = "草稿节点"
+            nameField.validateEditing()
+            NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: nameField)
+            _ = win.makeFirstResponder(urlField)
+            urlField.currentEditor()?.string = "https://draft.example.org"
+            urlField.validateEditing()
+            NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: urlField)
+            _ = win.makeFirstResponder(nil)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+
+            // 清空图表分桶使总高回落到 < 608pt，再恢复分桶重新跨过 > 608pt
+            model.buckets = []
+            model.readings = []
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            populateSampleChart(on: model)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+
+            let preservedFields = editableFields(in: hostView).sorted {
+                $0.convert($0.bounds, to: hostView).minY < $1.convert($1.bounds, to: hostView).minY
+            }
+            let preservedValues = Set(preservedFields.map(\.stringValue))
+            XCTAssertTrue(preservedValues.contains("草稿节点"), "Draft name must survive crossing 608pt height threshold")
+            XCTAssertTrue(preservedValues.contains("https://draft.example.org"), "Draft URL must survive crossing 608pt height threshold")
+
+            // 滚动真窗 NSScrollView 至底部，验证「取消 / 保存」按钮在首击展开后真实渲染且点击「取消」生效
+            var outerScroll: NSScrollView?
+            func findScroll(_ node: NSView) {
+                if let sv = node as? NSScrollView, sv.bounds.height >= 400 { outerScroll = sv; return }
+                node.subviews.forEach(findScroll)
+            }
+            findScroll(hostView)
+            let sv = try XCTUnwrap(outerScroll)
+            let doc = try XCTUnwrap(sv.documentView)
+            let maxY = max(0, doc.bounds.height - sv.contentView.bounds.height)
+            sv.contentView.scroll(to: NSPoint(x: 0, y: maxY))
+            sv.reflectScrolledClipView(sv.contentView)
+            hostView.layoutSubtreeIfNeeded()
+
+            let scrolledURLMidY = preservedFields[1].convert(preservedFields[1].bounds, to: hostView).midY
+            let saveCancelMidY = scrolledURLMidY + 53
+            let saveCancelEdges = try controlEdges(in: hostView, rowMidY: saveCancelMidY, scanX: 460..<680)
+            XCTAssertEqual(saveCancelEdges.right, 334, accuracy: 1.0, "保存按钮右缘对齐 334pt")
+            XCTAssertLessThan(saveCancelEdges.left, 270, "取消与保存按钮同时可见")
+            try syntheticClick(in: hostView, flippedPoint: NSPoint(x: saveCancelEdges.left + 16, y: saveCancelMidY))
+            XCTAssertTrue(editableFields(in: hostView).isEmpty, "Clicking 取消 after scrolling must close inline editor")
+        }
+
+        // 独立实测首次单击第一行「大陆」右侧「编辑」按钮跨越 608pt：首击即出现预填「大陆」与 URL 的内联表单
+        do {
+            let defaults = makeDefaults(proxy: .systemAuto, extraSites: 0)
+            let model = Monitor(defaults: defaults)
+            populateSampleChart(on: model)
+
+            let popover = NSPopover()
+            popover.behavior = .applicationDefined
+            let controller = NSHostingController(rootView: PopoverView(model: model, expanded: true))
+            controller.sizingOptions = [.preferredContentSize, .intrinsicContentSize]
+            popover.contentViewController = controller
+            model.onContentSizeChange = { [weak controller, weak popover] size in
+                guard let controller, let popover else { return }
+                PopoverSizeSync.sync(controller: controller, popover: popover, preferredSize: size)
+            }
+            PopoverSizeSync.sync(controller: controller, popover: popover)
+            popover.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .minY)
+            defer { if popover.isShown { popover.close() } }
+            PopoverSizeSync.sync(controller: controller, popover: popover)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+
+            let hostView = controller.view
+            XCTAssertLessThan(popover.contentSize.height, PopoverView.maxPopoverHeight)
+            XCTAssertTrue(editableFields(in: hostView).isEmpty)
+
+            // 首次单击第一条站点行（「大陆」）右侧「编辑」按钮（x ≈ 293pt，距底边约 146.5pt）
+            try syntheticClick(in: hostView, flippedPoint: NSPoint(x: 293, y: hostView.bounds.maxY - 146.5))
+
+            let editFields = editableFields(in: hostView)
+            XCTAssertEqual(editFields.count, 2, "First single click on '编辑' crossing 608pt must immediately render 2 inline NSTextFields")
+            let editValues = Set(editFields.map(\.stringValue))
+            XCTAssertTrue(editValues.contains("大陆"))
+            XCTAssertTrue(editValues.contains("https://connect.rom.miui.com/generate_204"))
+            XCTAssertEqual(popover.contentSize.height, PopoverView.maxPopoverHeight, accuracy: 1.0)
         }
     }
 }

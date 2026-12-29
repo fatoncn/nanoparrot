@@ -8,11 +8,11 @@ private func ms(_ value: Double?) -> String {
     return String(format: value < 10 ? "%.1fms" : "%.0fms", value)
 }
 
-private struct PopoverSizePreferenceKey: PreferenceKey {
-    static let defaultValue: CGSize = .zero
-    static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
+private struct PopoverContentHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         let next = nextValue()
-        if next != .zero { value = next }
+        if next > 0 { value = next }
     }
 }
 
@@ -36,6 +36,8 @@ struct PopoverView: View {
 
     @ObservedObject var model: Monitor
     @State private var expanded: Bool
+    @State private var contentHeight: CGFloat = 0
+    @State private var lastReportedHeight: CGFloat = 0
     private let initialEditorMode: SiteEditorMode?
 
     init(model: Monitor, expanded: Bool = false, initialEditorMode: SiteEditorMode? = nil) {
@@ -45,24 +47,35 @@ struct PopoverView: View {
     }
 
     var body: some View {
-        ViewThatFits(in: .vertical) {
+        let isOverflowing = contentHeight > Self.maxPopoverHeight + 0.5
+        let clampedFrameHeight: CGFloat? = contentHeight > 0
+            ? min(max(contentHeight, 1), Self.maxPopoverHeight)
+            : nil
+
+        ScrollView(.vertical, showsIndicators: isOverflowing) {
             popoverContent
-            VerticalPopoverScrollView(width: Self.popoverWidth, maxHeight: Self.maxPopoverHeight) {
-                popoverContent
-            }
-            .frame(width: Self.popoverWidth, height: Self.maxPopoverHeight)
+                .background {
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: PopoverContentHeightKey.self, value: proxy.size.height)
+                    }
+                }
         }
-        .frame(width: Self.popoverWidth)
+        .scrollDisabled(!isOverflowing)
+        .scrollContentBackground(.hidden)
+        .frame(width: Self.popoverWidth, height: clampedFrameHeight)
         .frame(maxHeight: Self.maxPopoverHeight)
-        .background {
-            PopoverBackdrop()
-            GeometryReader { proxy in
-                Color.clear.preference(key: PopoverSizePreferenceKey.self, value: proxy.size)
+        .background { PopoverBackdrop() }
+        .onPreferenceChange(PopoverContentHeightKey.self) { measured in
+            guard measured > 0 else { return }
+            model.measuredContentHeight = measured
+            if abs(contentHeight - measured) > 0.5 {
+                contentHeight = measured
             }
-        }
-        .onPreferenceChange(PopoverSizePreferenceKey.self) { size in
-            guard size.width > 0, size.height > 0 else { return }
-            model.onContentSizeChange?(size)
+            let clamped = min(max(measured, 1), Self.maxPopoverHeight)
+            if abs(lastReportedHeight - clamped) > 0.5 {
+                lastReportedHeight = clamped
+                model.onContentSizeChange?(CGSize(width: Self.popoverWidth, height: clamped))
+            }
         }
     }
 
@@ -99,77 +112,6 @@ struct PopoverView: View {
         .padding(.vertical, 10)
         .frame(width: Self.popoverWidth)
         .fixedSize(horizontal: false, vertical: true)
-    }
-}
-
-private final class AutoSizingHostingView<Content: View>: NSHostingView<Content> {
-    var fixedWidth: CGFloat = PopoverView.popoverWidth
-    var minViewportHeight: CGFloat = PopoverView.maxPopoverHeight
-    private var isSyncingFrame = false
-
-    override func invalidateIntrinsicContentSize() {
-        super.invalidateIntrinsicContentSize()
-        syncDocumentFrame()
-    }
-
-    override func layout() {
-        super.layout()
-        syncDocumentFrame()
-    }
-
-    func syncDocumentFrame() {
-        guard !isSyncingFrame else { return }
-        isSyncingFrame = true
-        defer { isSyncingFrame = false }
-        let fit = fittingSize
-        guard fit.height > 0 else { return }
-        let target = NSSize(width: fixedWidth, height: max(fit.height, minViewportHeight))
-        if abs(frame.width - target.width) > 0.5 || abs(frame.height - target.height) > 0.5 {
-            frame.size = target
-            if let clipView = superview as? NSClipView,
-               let scrollView = clipView.superview as? NSScrollView {
-                let maxOffsetY = max(0, target.height - clipView.bounds.height)
-                if clipView.bounds.origin.y > maxOffsetY {
-                    clipView.scroll(to: NSPoint(x: 0, y: maxOffsetY))
-                }
-                scrollView.reflectScrolledClipView(clipView)
-            }
-        }
-    }
-}
-
-private struct VerticalPopoverScrollView<Content: View>: NSViewRepresentable {
-    let width: CGFloat
-    let maxHeight: CGFloat
-    @ViewBuilder let content: () -> Content
-
-    func makeNSView(context: Context) -> NSScrollView {
-        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: width, height: maxHeight))
-        scrollView.drawsBackground = false
-        scrollView.borderType = .noBorder
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = false
-        scrollView.autohidesScrollers = true
-        scrollView.scrollerStyle = .overlay
-
-        let hosting = AutoSizingHostingView(rootView: content())
-        hosting.fixedWidth = width
-        hosting.minViewportHeight = maxHeight
-        let fit = hosting.fittingSize
-        hosting.frame = NSRect(x: 0, y: 0, width: width, height: max(fit.height, maxHeight))
-        scrollView.documentView = hosting
-        hosting.layoutSubtreeIfNeeded()
-        hosting.syncDocumentFrame()
-        return scrollView
-    }
-
-    func updateNSView(_ scrollView: NSScrollView, context: Context) {
-        guard let hosting = scrollView.documentView as? AutoSizingHostingView<Content> else { return }
-        hosting.fixedWidth = width
-        hosting.minViewportHeight = maxHeight
-        hosting.rootView = content()
-        hosting.layoutSubtreeIfNeeded()
-        hosting.syncDocumentFrame()
     }
 }
 
