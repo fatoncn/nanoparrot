@@ -459,7 +459,6 @@ private final class SingleAttemptDelegate: NSObject, URLSessionDataDelegate, @un
         completionHandler(shouldCancel ? .cancel : .allow)
         if shouldCancel {
             dataTask.cancel()
-            resumeIfPending(response: response, error: URLError(.cancelled))
         }
     }
 
@@ -544,10 +543,7 @@ public actor NetworkProber {
         self.proxySettingsReader = proxySettingsReader
         self.detailedExecutor = { plan in
             let rtt = await executor(plan)
-            return HTTPProbeReport(
-                rttMs: rtt,
-                isProxyConnection: plan.proxyConfiguration != .direct && plan.proxyConfiguration != .systemDefault
-            )
+            return HTTPProbeReport(rttMs: rtt, isProxyConnection: false)
         }
     }
 
@@ -807,24 +803,15 @@ public actor NetworkProber {
         maxRedirects: Int,
         protocolClasses: [AnyClass]
     ) async -> SingleRequestOutcome {
-        if !protocolClasses.isEmpty {
-            return await performSingleDataTaskRequest(
-                url: url,
-                method: "GET",
-                extraHeaders: ["Range": "bytes=0-0"],
-                cancelBodyOnHeaders: true,
-                proxyConfiguration: proxyConfiguration,
-                timeoutSeconds: timeoutSeconds,
-                maxRedirects: maxRedirects,
-                protocolClasses: protocolClasses
-            )
-        }
-        return await performStreamHeaderGET(
+        await performSingleDataTaskRequest(
             url: url,
+            method: "GET",
             extraHeaders: ["Range": "bytes=0-0"],
+            cancelBodyOnHeaders: true,
             proxyConfiguration: proxyConfiguration,
             timeoutSeconds: timeoutSeconds,
-            maxRedirects: maxRedirects
+            maxRedirects: maxRedirects,
+            protocolClasses: protocolClasses
         )
     }
 
@@ -943,290 +930,6 @@ public actor NetworkProber {
             let usedProxy = delegate.snapshot().timings.contains(where: \.isProxyConnection)
             return .failed(isProxyConnection: usedProxy)
         }
-    }
-
-    /// 基于 `URLSessionStreamTask` 的只读响应头 `GET` 探测：一旦收到 `\r\n\r\n` 立即关闭连接，不等待首字节正文。
-    private static func performStreamHeaderGET(
-        url: URL,
-        extraHeaders: [String: String],
-        proxyConfiguration: ProbeProxyConfiguration,
-        timeoutSeconds: TimeInterval,
-        maxRedirects: Int
-    ) async -> SingleRequestOutcome {
-        guard proxyConfiguration != .invalidManual else {
-            return .failed(isProxyConnection: false)
-        }
-        let overallStartUptime = ProcessInfo.processInfo.systemUptime
-        let deadlineUptime = overallStartUptime + max(0.05, timeoutSeconds)
-        var currentURL = url
-        var redirectsUsed = 0
-        var collectedTimings: [ProbeTransactionTiming] = []
-        var anyProxy = false
-
-        while true {
-            let remaining = deadlineUptime - ProcessInfo.processInfo.systemUptime
-            guard remaining > 0.03,
-                  let scheme = currentURL.scheme?.lowercased(),
-                  (scheme == "http" || scheme == "https"),
-                  let rawHost = currentURL.host, !rawHost.isEmpty,
-                  currentURL.user == nil,
-                  currentURL.password == nil else {
-                return .failed(isProxyConnection: anyProxy)
-            }
-            let isHTTPS = scheme == "https"
-            let defaultPort = isHTTPS ? 443 : 80
-            let targetPort = currentURL.port ?? defaultPort
-
-            let connectHost: String
-            let connectPort: Int
-            let proxyDictionary: [AnyHashable: Any]?
-            let requestTarget: String
-            let useTLS: Bool
-            let hopUsesProxy: Bool
-
-            let originTarget: String = {
-                let path = currentURL.path.isEmpty ? "/" : currentURL.path
-                if let query = currentURL.query {
-                    return "\(path)?\(query)"
-                }
-                return path
-            }()
-
-            switch proxyConfiguration {
-            case .direct:
-                connectHost = rawHost
-                connectPort = targetPort
-                proxyDictionary = directProxyDictionary
-                requestTarget = originTarget
-                useTLS = isHTTPS
-                hopUsesProxy = false
-            case .systemDefault:
-                connectHost = rawHost
-                connectPort = targetPort
-                proxyDictionary = nil
-                requestTarget = originTarget
-                useTLS = isHTTPS
-                hopUsesProxy = false
-            case .socksProxy(let pHost, let pPort):
-                connectHost = rawHost
-                connectPort = targetPort
-                proxyDictionary = Endpoint(host: pHost, port: pPort, socks: true).dictionary
-                requestTarget = originTarget
-                useTLS = isHTTPS
-                hopUsesProxy = true
-            case .httpProxy(let pHost, let pPort):
-                if isHTTPS {
-                    connectHost = rawHost
-                    connectPort = targetPort
-                    proxyDictionary = Endpoint(host: pHost, port: pPort, socks: false).dictionary
-                    requestTarget = originTarget
-                    useTLS = true
-                } else {
-                    connectHost = pHost
-                    connectPort = pPort
-                    proxyDictionary = directProxyDictionary
-                    requestTarget = currentURL.absoluteString
-                    useTLS = false
-                }
-                hopUsesProxy = true
-            case .invalidManual:
-                return .failed(isProxyConnection: anyProxy)
-            }
-
-            let hostLiteral = (rawHost.contains(":") && !rawHost.hasPrefix("[")) ? "[\(rawHost)]" : rawHost
-            let hostHeader = (targetPort == defaultPort) ? hostLiteral : "\(hostLiteral):\(targetPort)"
-            var requestLines = [
-                "GET \(requestTarget) HTTP/1.1",
-                "Host: \(hostHeader)",
-                "User-Agent: NanoParrot",
-                "Accept: */*",
-                "Connection: close",
-                "Cache-Control: no-cache"
-            ]
-            for (header, value) in extraHeaders {
-                requestLines.append("\(header): \(value)")
-            }
-            let requestData = Data((requestLines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
-
-            let hopOutcome = await executeSingleStreamHop(
-                connectHost: connectHost,
-                connectPort: connectPort,
-                useTLS: useTLS,
-                proxyDictionary: proxyDictionary,
-                requestData: requestData,
-                hopUsesProxy: hopUsesProxy,
-                timeoutSeconds: remaining
-            )
-
-            guard let (statusCode, location, timing) = hopOutcome else {
-                return .failed(isProxyConnection: anyProxy || hopUsesProxy)
-            }
-            collectedTimings.append(timing)
-            anyProxy = anyProxy || hopUsesProxy
-
-            if [301, 302, 303, 307, 308].contains(statusCode), let location {
-                guard let nextURL = URL(string: location, relativeTo: currentURL)?.absoluteURL,
-                      let nextScheme = nextURL.scheme?.lowercased(),
-                      (nextScheme == "http" || nextScheme == "https"),
-                      nextURL.host != nil,
-                      nextURL.user == nil,
-                      nextURL.password == nil else {
-                    return .failed(isProxyConnection: anyProxy)
-                }
-                if isHTTPS && nextScheme == "http" {
-                    return .failed(isProxyConnection: anyProxy)
-                }
-                guard redirectsUsed < maxRedirects else {
-                    return .failed(isProxyConnection: anyProxy)
-                }
-                redirectsUsed += 1
-                currentURL = nextURL
-                continue
-            }
-
-            let wallMs = (ProcessInfo.processInfo.systemUptime - overallStartUptime) * 1000.0
-            let calibrated = calibrateTimings(
-                collectedTimings,
-                isHTTPS: url.scheme?.lowercased() == "https",
-                cancelledAfterHeaders: true,
-                fallback: wallMs
-            )
-            return .succeeded(
-                statusCode: statusCode,
-                rttMs: calibrated.rttMs,
-                excessHandshakeMs: calibrated.excessHandshakeMs,
-                redirectCount: redirectsUsed,
-                isProxyConnection: anyProxy,
-                timings: collectedTimings
-            )
-        }
-    }
-
-    private static func executeSingleStreamHop(
-        connectHost: String,
-        connectPort: Int,
-        useTLS: Bool,
-        proxyDictionary: [AnyHashable: Any]?,
-        requestData: Data,
-        hopUsesProxy: Bool,
-        timeoutSeconds: TimeInterval
-    ) async -> (statusCode: Int, location: String?, timing: ProbeTransactionTiming)? {
-        let config = URLSessionConfiguration.ephemeral
-        if let proxyDictionary {
-            config.connectionProxyDictionary = proxyDictionary
-        }
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.urlCache = nil
-        config.httpCookieStorage = nil
-        config.httpCookieAcceptPolicy = .never
-        config.httpShouldSetCookies = false
-        config.urlCredentialStorage = nil
-        config.timeoutIntervalForRequest = timeoutSeconds
-        config.timeoutIntervalForResource = timeoutSeconds
-
-        let session = URLSession(configuration: config)
-        defer { session.invalidateAndCancel() }
-        let stream = session.streamTask(withHostName: connectHost, port: connectPort)
-        if useTLS {
-            stream.startSecureConnection()
-        }
-        let fetchStart = Date()
-        stream.resume()
-        let guardrailNs = UInt64(max(0.03, timeoutSeconds) * 1_000_000_000)
-
-        return await withTaskGroup(of: (Int, String?, ProbeTransactionTiming)?.self) { group in
-            group.addTask {
-                await withTaskCancellationHandler {
-                    let writeError = await withCheckedContinuation { (cont: CheckedContinuation<Error?, Never>) in
-                        stream.write(requestData, timeout: timeoutSeconds) { err in
-                            cont.resume(returning: err)
-                        }
-                    }
-                    guard writeError == nil else {
-                        stream.cancel()
-                        return nil
-                    }
-                    let requestStart = Date()
-                    var buffer = Data()
-                    let crlfcrlf = Data("\r\n\r\n".utf8)
-                    let lflf = Data("\n\n".utf8)
-
-                    while buffer.count < 32_768 {
-                        let (chunk, eof, readError) = await withCheckedContinuation {
-                            (cont: CheckedContinuation<(Data?, Bool, Error?), Never>) in
-                            stream.readData(ofMinLength: 1, maxLength: 8192, timeout: timeoutSeconds) { data, atEOF, err in
-                                cont.resume(returning: (data, atEOF, err))
-                            }
-                        }
-                        if let chunk, !chunk.isEmpty {
-                            buffer.append(chunk)
-                            if let endRange = buffer.range(of: crlfcrlf) ?? buffer.range(of: lflf) {
-                                let responseStart = Date()
-                                stream.closeRead()
-                                stream.closeWrite()
-                                stream.cancel()
-                                guard let parsed = parseHTTPResponseHeaders(buffer[..<endRange.lowerBound]) else {
-                                    return nil
-                                }
-                                let timing = ProbeTransactionTiming(
-                                    fetchStart: fetchStart,
-                                    requestStart: requestStart,
-                                    responseStart: responseStart,
-                                    responseEnd: nil,
-                                    isProxyConnection: hopUsesProxy
-                                )
-                                return (parsed.statusCode, parsed.location, timing)
-                            }
-                        }
-                        if readError != nil || eof {
-                            break
-                        }
-                    }
-                    stream.cancel()
-                    return nil
-                } onCancel: {
-                    stream.cancel()
-                    session.invalidateAndCancel()
-                }
-            }
-
-            group.addTask {
-                try? await Task.sleep(nanoseconds: guardrailNs)
-                return nil
-            }
-
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            stream.cancel()
-            session.invalidateAndCancel()
-            return first
-        }
-    }
-
-    private static func parseHTTPResponseHeaders(_ headerBytes: Data.SubSequence) -> (statusCode: Int, location: String?)? {
-        let raw = String(decoding: headerBytes, as: UTF8.self)
-        let lines = raw.split(whereSeparator: \.isNewline)
-        guard let statusLine = lines.first else { return nil }
-        let parts = statusLine.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
-        guard parts.count >= 2,
-              parts[0].uppercased().hasPrefix("HTTP/"),
-              let code = Int(parts[1]),
-              (100...599).contains(code) else {
-            return nil
-        }
-        var location: String?
-        for line in lines.dropFirst() {
-            guard let colon = line.firstIndex(of: ":") else { continue }
-            let name = line[..<colon].trimmingCharacters(in: .whitespaces)
-            if name.caseInsensitiveCompare("Location") == .orderedSame {
-                let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                if !value.isEmpty {
-                    location = value
-                    break
-                }
-            }
-        }
-        return (code, location)
     }
 
     public func discardPendingInterval() {

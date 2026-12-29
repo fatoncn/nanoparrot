@@ -16,6 +16,8 @@ private final class LoopbackHTTPServer: @unchecked Sendable {
         case status(Int, extraHeaders: [String: String] = [:], delayMs: Int = 0)
         case head405ThenGetRange(bodyBytes: Int, slowTailDelayMs: Int)
         case head405ThenGetDelayedFirstBodyByte(firstByteDelayMs: Int)
+        case head405Then103EarlyHints200
+        case httpForwardProxy(originPort: Int)
         case headRedirectThen405ThenGetRedirects(headHops: Int, getHops: Int, finalStatus: Int)
         case redirectChain(hops: Int, finalStatus: Int, downgradeToHTTPFromHTTPS: Bool = false)
     }
@@ -227,6 +229,69 @@ private final class LoopbackHTTPServer: @unchecked Sendable {
                 }
                 Darwin.close(fd)
             }
+
+        case .head405Then103EarlyHints200:
+            if method == "HEAD" {
+                let resp = "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                _ = writeAll(resp)
+            } else {
+                let payload =
+                    "HTTP/1.1 103 Early Hints\r\nLink: </app.css>; rel=preload; as=style\r\n\r\n" +
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
+                _ = writeAll(payload)
+            }
+            Darwin.close(fd)
+
+        case .httpForwardProxy(let originPort):
+            let upstreamFD = socket(AF_INET, SOCK_STREAM, 0)
+            guard upstreamFD >= 0 else {
+                Darwin.close(fd)
+                return
+            }
+            var upNoSigPipe: Int32 = 1
+            _ = setsockopt(upstreamFD, SOL_SOCKET, SO_NOSIGPIPE, &upNoSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            var upAddr = sockaddr_in()
+            upAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            upAddr.sin_family = sa_family_t(AF_INET)
+            upAddr.sin_port = UInt16(originPort).bigEndian
+            upAddr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+            let connRC = withUnsafePointer(to: &upAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.connect(upstreamFD, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard connRC == 0 else {
+                Darwin.close(upstreamFD)
+                Darwin.close(fd)
+                return
+            }
+            // 将 HTTP 代理 absolute-form 请求行转发为源站 origin-form，原样保留编码路径与查询串
+            var originPath = path
+            if let schemeSep = path.range(of: "://") {
+                let afterScheme = path[schemeSep.upperBound...]
+                if let slash = afterScheme.firstIndex(of: "/") {
+                    originPath = String(afterScheme[slash...])
+                } else {
+                    originPath = "/"
+                }
+            }
+            let rawLines = rawRequest.components(separatedBy: "\r\n")
+            var forwardedLines = ["\(method) \(originPath) HTTP/1.1"]
+            if rawLines.count > 1 {
+                forwardedLines.append(contentsOf: rawLines.dropFirst())
+            }
+            let forwardedBytes = Array(forwardedLines.joined(separator: "\r\n").utf8)
+            _ = forwardedBytes.withUnsafeBytes { buf in
+                Darwin.write(upstreamFD, buf.baseAddress!, forwardedBytes.count)
+            }
+            var relayBuf = [UInt8](repeating: 0, count: 8192)
+            while true {
+                let r = Darwin.read(upstreamFD, &relayBuf, relayBuf.count)
+                if r <= 0 { break }
+                _ = Darwin.write(fd, &relayBuf, r)
+            }
+            Darwin.close(upstreamFD)
+            Darwin.close(fd)
 
         case .headRedirectThen405ThenGetRedirects(let headHops, let getHops, let finalStatus):
             var currentStep = 0
@@ -602,7 +667,7 @@ final class ProbeSitesTests: XCTestCase {
         let fbRTT = try XCTUnwrap(rawFbRTT)
         let fbWall = ProcessInfo.processInfo.systemUptime - fbStart
         XCTAssertGreaterThanOrEqual(fbRTT, 0)
-        XCTAssertLessThan(fbWall, 0.8, "GET fallback must cancel body transfer immediately on response headers")
+        XCTAssertLessThan(fbWall, 0.2, "GET fallback must cancel slow tail immediately (<200ms) once headers and first byte arrive")
         let fbRequests = head405Server.stats().requests
         XCTAssertEqual(fbRequests.count, 2)
         XCTAssertTrue(fbRequests[0].hasPrefix("HEAD "))
@@ -716,7 +781,9 @@ final class ProbeSitesTests: XCTestCase {
         )
         XCTAssertEqual(upstreamHighRTT, 680.0, accuracy: 0.01)
 
-        // h) R3 专项：① 响应头立即返回但首字节延迟 3.5s 不发 -> 收到响应头第一时间截断返回，绝不拖到 3.0s 超时
+        // h) R3 & 复审 #5/#6/#7 专项：
+        // ① CFNetwork URLSessionDataTask 真实边界：当服务器声明 Content-Length > 0 却扣住首字节超过 3.0s 时，
+        //    CFNetwork 不会提前下发 didReceive response，异步超时护栏如实在 3.0s 截止返回 nil 不挂起
         let delayedFirstByteServer = try LoopbackHTTPServer(behavior: .head405ThenGetDelayedFirstBodyByte(firstByteDelayMs: 3500))
         defer { delayedFirstByteServer.stop() }
         let delayedFirstByteSite = ProbeSite(
@@ -728,15 +795,75 @@ final class ProbeSitesTests: XCTestCase {
             isEnabled: true
         )
         let delayedPlan = NetworkProber.buildProbePlan(
-            for: delayedFirstByteSite, proxyMode: .disabled, systemProxies: [:], timeoutSeconds: 1.5
+            for: delayedFirstByteSite, proxyMode: .disabled, systemProxies: [:], timeoutSeconds: 3.0
         )
         let delayedStart = ProcessInfo.processInfo.systemUptime
         let delayedReport = await NetworkProber.executeHTTPProbeDetailed(delayedPlan)
         let delayedElapsed = ProcessInfo.processInfo.systemUptime - delayedStart
-        XCTAssertNotNil(delayedReport.rttMs, "Immediate headers with 3.5s delayed first body byte must succeed without timing out")
-        XCTAssertTrue(delayedReport.usedGETFallback)
+        XCTAssertNil(delayedReport.rttMs, "CFNetwork withholds didReceive when Content-Length > 0 and 0 body bytes arrive; 3.0s guardrail must time out cleanly to nil")
         XCTAssertEqual(delayedReport.isProxyConnection, false)
-        XCTAssertLessThan(delayedElapsed, 0.8, "Must cut off immediately upon response headers without waiting for first body byte")
+        XCTAssertGreaterThanOrEqual(delayedElapsed, 2.8)
+        XCTAssertLessThan(delayedElapsed, 3.6, "Async timeout guardrail must bound withheld first-byte stall around 3.0s")
+
+        // ② 真实 loopback HTTP 代理 + 源站双计数、百分号编码/尾斜杠保留与 #fragment 剥离（HEAD 与 GET Range 请求目标严格等价）
+        let encodedOrigin = try LoopbackHTTPServer(behavior: .head405ThenGetRange(bodyBytes: 32, slowTailDelayMs: 0))
+        defer { encodedOrigin.stop() }
+        let forwardingProxy = try LoopbackHTTPServer(behavior: .httpForwardProxy(originPort: encodedOrigin.port))
+        defer { forwardingProxy.stop() }
+        let encodedURL = "http://example.org/encoded%20test/a%2Fb/?q=hello%20there#local"
+        let encodedSite = ProbeSite(
+            id: "encoded-proxy-get",
+            storageSlot: 12,
+            name: "编码代理",
+            url: encodedURL,
+            routePolicy: .proxy,
+            isEnabled: true
+        )
+        let encodedPlan = NetworkProber.buildProbePlan(
+            for: encodedSite,
+            proxyMode: .manual("127.0.0.1", forwardingProxy.port),
+            systemProxies: [:]
+        )
+        let encodedReport = await NetworkProber.executeHTTPProbeDetailed(encodedPlan)
+        XCTAssertNotNil(encodedReport.rttMs)
+        XCTAssertEqual(encodedReport.statusCode, 206)
+        XCTAssertTrue(encodedReport.usedGETFallback)
+        // 明文 HTTP 转发代理下 CFNetwork transactionMetrics.isProxyConnection 真实值为 false（绝不由配置常量伪造为 true；HTTPS CONNECT 真实代理见 live 测试为 true）
+        XCTAssertFalse(encodedReport.isProxyConnection)
+
+        let proxyStats = forwardingProxy.stats()
+        let encodedOriginStats = encodedOrigin.stats()
+        XCTAssertEqual(proxyStats.accepted, 2, "Both HEAD and GET fallback must traverse the HTTP proxy stub")
+        XCTAssertEqual(encodedOriginStats.accepted, 2, "Both HEAD and GET fallback must reach the origin server via proxy")
+        let proxyFirstLines = proxyStats.requests.map { $0.components(separatedBy: "\r\n").first ?? "" }
+        let originFirstLines = encodedOriginStats.requests.map { $0.components(separatedBy: "\r\n").first ?? "" }
+        XCTAssertEqual(proxyFirstLines, [
+            "HEAD http://example.org/encoded%20test/a%2Fb/?q=hello%20there HTTP/1.1",
+            "GET http://example.org/encoded%20test/a%2Fb/?q=hello%20there HTTP/1.1"
+        ], "Proxy request lines must preserve %20/%2F/trailing slash and strip #fragment identically for HEAD and GET")
+        XCTAssertEqual(originFirstLines, [
+            "HEAD /encoded%20test/a%2Fb/?q=hello%20there HTTP/1.1",
+            "GET /encoded%20test/a%2Fb/?q=hello%20there HTTP/1.1"
+        ])
+
+        // ③ HEAD 405 后服务器同包先写 103 Early Hints 再写最终 200 OK：URLSession 原生跳过 103 并按 200 计 RTT 成功
+        let earlyHintsServer = try LoopbackHTTPServer(behavior: .head405Then103EarlyHints200)
+        defer { earlyHintsServer.stop() }
+        let earlyHintsSite = ProbeSite(
+            id: "early-hints-103",
+            storageSlot: 13,
+            name: "早期提示",
+            url: "http://127.0.0.1:\(earlyHintsServer.port)/hints",
+            routePolicy: .direct,
+            isEnabled: true
+        )
+        let earlyHintsPlan = NetworkProber.buildProbePlan(
+            for: earlyHintsSite, proxyMode: .disabled, systemProxies: [:]
+        )
+        let earlyHintsReport = await NetworkProber.executeHTTPProbeDetailed(earlyHintsPlan)
+        XCTAssertNotNil(earlyHintsReport.rttMs, "103 Early Hints before 200 OK must be skipped rather than treated as failure")
+        XCTAssertEqual(earlyHintsReport.statusCode, 200)
+        XCTAssertTrue(earlyHintsReport.usedGETFallback)
 
         // ② 记忆 405/501 站点：首拍 HEAD(405)+GET，第二拍直接发 GET Range（不再重复发失败 HEAD），配置变更后重置
         let memory405Server = try LoopbackHTTPServer(behavior: .head405ThenGetRange(bodyBytes: 128, slowTailDelayMs: 0))
