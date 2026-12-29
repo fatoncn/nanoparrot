@@ -575,22 +575,44 @@ final class PopoverLayoutTests: XCTestCase {
             }
             findScroll(hostView)
             let sv = try XCTUnwrap(outerScroll)
-            // 常驻滚动条会占用内容宽度；右缘断言按叠加滚动条校准，故只固定被测滚动视图，不依赖系统偏好。
-            sv.scrollerStyle = .overlay
-            hostView.layoutSubtreeIfNeeded()
             let doc = try XCTUnwrap(sv.documentView)
-            let maxY = max(0, doc.bounds.height - sv.contentView.bounds.height)
-            sv.contentView.scroll(to: NSPoint(x: 0, y: maxY))
-            sv.reflectScrolledClipView(sv.contentView)
-            hostView.layoutSubtreeIfNeeded()
+            let clip = sv.contentView
+            clip.postsBoundsChangedNotifications = true
+            // 程序化滚动只保证像素更新；macOS 15 还需滚动通知与主循环，SwiftUI 才会刷新点击命中坐标。
+            // 主循环期间 SwiftUI 可能还原滚动条样式或位置，故重复到两者稳定后再取坐标。
+            func isPinnedAtBottom() -> Bool {
+                sv.scrollerStyle == .overlay
+                    && abs(clip.bounds.minY - max(0, doc.bounds.height - clip.bounds.height)) <= 0.5
+            }
+            let scrollDeadline = Date().addingTimeInterval(1.5)
+            repeat {
+                // 常驻滚动条会占用内容宽度；右缘断言按叠加滚动条校准，故只固定被测滚动视图，不依赖系统偏好。
+                sv.scrollerStyle = .overlay
+                hostView.layoutSubtreeIfNeeded()
+                NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: sv)
+                clip.scroll(to: NSPoint(x: 0, y: max(0, doc.bounds.height - clip.bounds.height)))
+                sv.reflectScrolledClipView(clip)
+                NotificationCenter.default.post(name: NSView.boundsDidChangeNotification, object: clip)
+                NotificationCenter.default.post(name: NSScrollView.didLiveScrollNotification, object: sv)
+                NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: sv)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+                hostView.layoutSubtreeIfNeeded()
+            } while !isPinnedAtBottom() && Date() < scrollDeadline
+            XCTAssertTrue(isPinnedAtBottom(), "Scroll view must settle at the bottom with overlay scrollers")
 
             let scrolledURLMidY = preservedFields[1].convert(preservedFields[1].bounds, to: hostView).midY
             let saveCancelMidY = scrolledURLMidY + 53
             let saveCancelEdges = try controlEdges(in: hostView, rowMidY: saveCancelMidY, scanX: 460..<680)
             XCTAssertEqual(saveCancelEdges.right, 334, accuracy: 1.0, "保存按钮右缘对齐 334pt")
             XCTAssertLessThan(saveCancelEdges.left, 270, "取消与保存按钮同时可见")
-            try syntheticClick(in: hostView, flippedPoint: NSPoint(x: saveCancelEdges.left + 16, y: saveCancelMidY))
-            XCTAssertTrue(editableFields(in: hostView).isEmpty, "Clicking 取消 after scrolling must close inline editor")
+            let cancelPoint = NSPoint(x: saveCancelEdges.left + 16, y: saveCancelMidY)
+            let clickContext = "point=\(cancelPoint) edges=\(saveCancelEdges) clip=\(clip.bounds) doc=\(doc.frame) "
+                + "hit=\(hostView.hitTest(hostView.convert(cancelPoint, to: hostView.superview)).map { String(describing: type(of: $0)) } ?? "nil")"
+            try syntheticClick(in: hostView, flippedPoint: cancelPoint)
+            XCTAssertTrue(
+                editableFields(in: hostView).isEmpty,
+                "Clicking 取消 after scrolling must close inline editor [\(clickContext)]"
+            )
             XCTAssertEqual(popover.contentSize.height, preClickHeight, accuracy: 1.0, "Popover height must shrink back to ~596pt after cancelling editor")
         }
 
