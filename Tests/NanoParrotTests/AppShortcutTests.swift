@@ -266,6 +266,17 @@ final class AppShortcutTests: XCTestCase {
         XCTAssertEqual(backend.removals, 1)
     }
 
+    func testSuccessStatusWithoutReferenceIsNotTreatedAsRegistered() {
+        let backend = FakeBackend()
+        let manager = manager(makeDefaults(), backend)
+        let item = shortcut()
+        backend.failures = [item.combo: noErr]
+        XCTAssertEqual(manager.save(item), "⌃⌥E 注册失败（OSStatus \(paramErr)）")
+        XCTAssertTrue(manager.shortcuts.isEmpty)
+        XCTAssertFalse(backend.press(item.combo))
+        XCTAssertEqual(backend.removals, 1)
+    }
+
     func testFailedHandlerRemovalIsReusedInsteadOfInstalledTwice() {
         let backend = FakeBackend()
         let hotKeys = AppHotKeys(backend: backend)
@@ -315,11 +326,14 @@ final class AppShortcutTests: XCTestCase {
             let statuses = [backend?.register(combo, id: 1, ref: &first), backend?.register(combo, id: 2, ref: &second)]
             for ref in [first, second].compactMap({ $0 }) { backend?.unregister(ref) }
             XCTAssertEqual(statuses, [noErr, OSStatus(eventHotKeyExistsErr)])
+            XCTAssertNotNil(first)
         }
         // 此处已无任何强引用，对象只由 Carbon 上下文持有。
         XCTAssertNotNil(released, "handler 移除前上下文必须存活")
-        autoreleasepool {
-            XCTAssertEqual(released?.removeHandler(), noErr)
+        try autoreleasepool {
+            let installed = try XCTUnwrap(released)
+            XCTAssertEqual(installed.removeHandler(), noErr)
+            XCTAssertEqual(installed.removeHandler(), noErr, "重复移除不得重复释放")
         }
         XCTAssertNil(released, "handler 移除后上下文必须释放")
     }
@@ -394,6 +408,40 @@ final class AppShortcutTests: XCTestCase {
         XCTAssertTrue(backend.press(item.combo))
         XCTAssertNil(manager.issues[item.id])
         XCTAssertEqual(workspace.calls, ["hide", "hide"])
+    }
+
+    func testStaleOpenResultDoesNotOverwriteNewerFailure() {
+        let backend = FakeBackend()
+        let workspace = FakeWorkspace()
+        let manager = manager(makeDefaults(), backend, workspace)
+        let item = shortcut()
+        XCTAssertNil(manager.save(item))
+        XCTAssertTrue(backend.press(item.combo))
+
+        // 窗口已出现，但打开回调还没到；此时隐藏被拒。
+        let app = FakeApp("/Apps/Target.app") { [unowned workspace] in workspace.record($0) }
+        app.hideSucceeds = false
+        workspace.frontmostApp = app
+        workspace.hasWindow = true
+        XCTAssertTrue(backend.press(item.combo))
+        XCTAssertEqual(manager.issues[item.id], "隐藏请求失败，请再按一次")
+        workspace.finish()
+        XCTAssertEqual(manager.issues[item.id], "隐藏请求失败，请再按一次")
+
+        // 作废的回调仍须清除在途状态；纯重复按键不作废原回调。
+        workspace.hasWindow = false
+        XCTAssertTrue(backend.press(item.combo))
+        XCTAssertTrue(backend.press(item.combo))
+        XCTAssertEqual(workspace.calls, ["open /Apps/Target.app", "hide", "open /Apps/Target.app"])
+        workspace.finish()
+        XCTAssertNil(manager.issues[item.id])
+
+        // 打开在途时应用失效，同样保留较新的提示。
+        XCTAssertTrue(backend.press(item.combo))
+        workspace.bundles = [:]
+        XCTAssertTrue(backend.press(item.combo))
+        workspace.finish()
+        XCTAssertEqual(manager.issues[item.id], "找不到该应用或有多个副本，请重新选择")
     }
 
     func testInFlightOpenRequestsAreMergedAndClearedOnSuccessAndFailure() {
@@ -684,13 +732,26 @@ final class AppShortcutTests: XCTestCase {
         }
     }
 
+    private func linearChannel(_ value: Int) -> Double {
+        let scaled: Double = Double(value) / 255
+        if scaled <= 0.04045 { return scaled / 12.92 }
+        let base: Double = (scaled + 0.055) / 1.055
+        return pow(base, 2.4)
+    }
+
+    private func luminance(_ pixel: [Int]) -> Double {
+        let red: Double = 0.2126 * linearChannel(pixel[0])
+        let green: Double = 0.7152 * linearChannel(pixel[1])
+        let blue: Double = 0.0722 * linearChannel(pixel[2])
+        return red + green + blue
+    }
+
     private func contrast(_ a: [Int], _ b: [Int]) -> Double {
-        func luminance(_ pixel: [Int]) -> Double {
-            let linear = pixel.prefix(3).map { Double($0) / 255 }.map { $0 <= 0.04045 ? $0 / 12.92 : pow(($0 + 0.055) / 1.055, 2.4) }
-            return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
-        }
-        let (x, y) = (luminance(a), luminance(b))
-        return (max(x, y) + 0.05) / (min(x, y) + 0.05)
+        let x: Double = luminance(a)
+        let y: Double = luminance(b)
+        let lighter: Double = max(x, y) + 0.05
+        let darker: Double = min(x, y) + 0.05
+        return lighter / darker
     }
 
     func testInstalledAppListIsUniqueSortedAndReadable() {

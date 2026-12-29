@@ -46,7 +46,8 @@ final class AppHotKeys {
         let status = backend.register(combo, id: lastEventID, ref: &ref)
         guard status == noErr, let ref else {
             removeHandlerIfIdle()
-            return status
+            // 没有引用就无法注销，不能当作成功。
+            return status == noErr ? OSStatus(paramErr) : status
         }
         release(shortcutID)
         entries[shortcutID] = Entry(eventID: lastEventID, combo: combo, ref: ref)

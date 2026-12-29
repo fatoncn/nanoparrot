@@ -104,30 +104,46 @@ struct SystemWorkspace: WorkspaceControlling {
 final class AppSwitcher {
     private let workspace: WorkspaceControlling
     private var opening: Set<String> = []
+    /// 每个快捷键最近一次实际动作的序号；较早的打开回调据此作废，不覆盖更新的结果。
+    private var generations: [UUID: UInt64] = [:]
 
     init(workspace: WorkspaceControlling? = nil) { self.workspace = workspace ?? SystemWorkspace() }
 
     /// 只有「在最前且当前屏幕确有可见窗口」才隐藏。窗口全部最小化或在别的桌面时，系统仍可能把目标报告为最前，此时应当打开。
     /// `completion` 收到失败原因，成功为 nil；隐藏与打开都只代表系统接受了请求。
     func toggle(_ shortcut: AppShortcut, completion: @escaping @MainActor (String?) -> Void) {
-        guard let url = resolve(shortcut) else { return completion("找不到该应用或有多个副本，请重新选择") }
+        guard let url = resolve(shortcut) else {
+            beginAction(shortcut.id)
+            return completion("找不到该应用或有多个副本，请重新选择")
+        }
         // 同一应用可能装有多个副本，只操作所选路径的那一份。
         func isTarget(_ app: RunningAppControlling) -> Bool {
             app.bundleURL?.resolvingSymlinksInPath().path == url.resolvingSymlinksInPath().path
         }
         let frontmost = workspace.frontmostApp.flatMap { isTarget($0) ? $0 : nil }
         if let frontmost, !frontmost.isHidden, workspace.hasOnScreenStandardWindow(pid: frontmost.processIdentifier) {
+            beginAction(shortcut.id)
             return completion(frontmost.hide() ? nil : "隐藏请求失败，请再按一次")
         }
         let bundleID = shortcut.bundleID
         guard opening.insert(bundleID).inserted else { return }
+        let generation = beginAction(shortcut.id)
         if let running = frontmost ?? workspace.runningApps(bundleID: bundleID).first(where: isTarget), running.isHidden {
             running.unhide()
         }
         workspace.open(url) { [weak self] error in
-            self?.opening.remove(bundleID)
+            guard let self else { return }
+            self.opening.remove(bundleID)
+            guard self.generations[shortcut.id] == generation else { return }
             completion(error.map { "打开失败：\($0.localizedDescription)" })
         }
+    }
+
+    @discardableResult
+    private func beginAction(_ id: UUID) -> UInt64 {
+        let next = generations[id, default: 0] &+ 1
+        generations[id] = next
+        return next
     }
 
     /// 优先用所选路径；路径失效时只接受唯一的安装副本。
