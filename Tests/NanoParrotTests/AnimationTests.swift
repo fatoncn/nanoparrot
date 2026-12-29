@@ -44,14 +44,114 @@ final class AnimationTests: XCTestCase {
         XCTAssertNil(animator.preempt(now: 1.11, cpu: 0))
     }
 
-    func testAlertCancelsBlink() {
+    /// 健康态并停在指定帧；`now` 不推进，定时眨眼不会触发。
+    private func healthyAnimator(at frame: Int) -> NodAnimator {
         var animator = NodAnimator(now: 0)
         _ = animator.setSeverity(.healthy)
-        XCTAssertEqual(animator.advance(now: 5, cpu: 50), 0.11, accuracy: 0.0001)
+        while animator.frame != frame { _ = animator.advance(now: 0, cpu: 0) }
+        return animator
+    }
+
+    func testBlinkWaitsForFrameZeroAndCoversOneFullNod() {
+        for start in 0..<6 {
+            for (cpu, blinkFPS) in [(0.0, 10.0), (100, 30)] {
+                var animator = healthyAnimator(at: start)
+                let normalFPS = SystemMetrics.fps(cpu: cpu)
+                animator.requestBlink()
+                XCTAssertTrue(animator.blinkPending)
+                XCTAssertFalse(animator.showingBlink, "请求后不立即闭眼，start=\(start)")
+
+                // 等待期间照常睁眼点头，帧率不变。
+                while animator.frame != 5 {
+                    XCTAssertEqual(animator.advance(now: 0, cpu: cpu), 1 / normalFPS, accuracy: 0.0001)
+                    XCTAssertFalse(animator.showingBlink)
+                }
+
+                var seen: [Int] = []
+                var closed = 0.0
+                for _ in 0..<6 {
+                    closed += animator.advance(now: 0, cpu: cpu)
+                    XCTAssertTrue(animator.showingBlink)
+                    XCTAssertEqual(animator.effectiveFPS(cpu: cpu), blinkFPS, accuracy: 0.0001)
+                    animator.requestBlink()
+                    XCTAssertFalse(animator.blinkPending, "眨眼期间不再累积")
+                    seen.append(animator.frame)
+                }
+                XCTAssertEqual(seen, Array(0..<6))
+                XCTAssertEqual(closed, 6 / blinkFPS, accuracy: 0.0001)
+
+                XCTAssertEqual(animator.advance(now: 0, cpu: cpu), 1 / normalFPS, accuracy: 0.0001)
+                XCTAssertEqual(animator.frame, 0)
+                XCTAssertFalse(animator.showingBlink)
+            }
+        }
+    }
+
+    func testBlinkTimerFiresEveryFiveToTenSeconds() {
+        for cpu in [0.0, 100] {
+            var animator = NodAnimator(now: 0)
+            _ = animator.setSeverity(.healthy)
+            var now = 0.0
+            var starts: [Double] = []
+            var wasBlinking = false
+            while now < 300 {
+                let delay = animator.advance(now: now, cpu: cpu)
+                if animator.showingBlink, !wasBlinking {
+                    XCTAssertEqual(animator.frame, 0)
+                    starts.append(now)
+                }
+                wasBlinking = animator.showingBlink
+                now += delay
+            }
+            XCTAssertGreaterThanOrEqual(starts.first ?? 0, 5)
+            // 到点后最多再等一整轮点头（外加一帧）才轮到第 0 帧。
+            let wait = 7 / SystemMetrics.fps(cpu: cpu)
+            for (previous, next) in zip(starts, starts.dropFirst()) {
+                XCTAssertTrue((5...(10 + wait)).contains(next - previous), "间隔 \(next - previous) cpu=\(cpu)")
+            }
+            XCTAssertGreaterThan(starts.count, 15)
+        }
+    }
+
+    func testAlertCancelsBlink() {
+        for severity in [Severity.warning, .critical] {
+            // 等待中的眨眼被清零，恢复健康后也不会补眨。
+            var waiting = healthyAnimator(at: 2)
+            waiting.requestBlink()
+            XCTAssertTrue(waiting.setSeverity(severity))
+            XCTAssertFalse(waiting.blinkPending)
+            waiting.requestBlink()
+            XCTAssertFalse(waiting.blinkPending, "告警态忽略眨眼请求")
+            XCTAssertTrue(waiting.setSeverity(.healthy))
+            for _ in 0..<12 {
+                _ = waiting.advance(now: 0, cpu: 0)
+                XCTAssertFalse(waiting.showingBlink)
+            }
+
+            // 进行中的眨眼立即结束，保留当前点头位置并恢复原帧率。
+            var blinking = healthyAnimator(at: 5)
+            blinking.requestBlink()
+            for _ in 0..<3 { _ = blinking.advance(now: 0, cpu: 0) }
+            XCTAssertTrue(blinking.showingBlink)
+            XCTAssertTrue(blinking.setSeverity(severity))
+            XCTAssertFalse(blinking.showingBlink)
+            XCTAssertEqual(blinking.frame, 2)
+            XCTAssertEqual(blinking.effectiveFPS(cpu: 0), 1, accuracy: 0.0001)
+            for step in 0..<12 {
+                XCTAssertEqual(blinking.advance(now: 100 + Double(step), cpu: 0), 1, accuracy: 0.0001)
+                XCTAssertFalse(blinking.showingBlink)
+            }
+        }
+    }
+
+    func testLoadSpikeSpeedsUpBlinkWithoutSkippingFrames() throws {
+        var animator = healthyAnimator(at: 5)
+        animator.requestBlink()
+        XCTAssertEqual(animator.advance(now: 1, cpu: 0), 0.1, accuracy: 0.0001)
+        // 低于下限的负载变化不重排。
+        XCTAssertNil(animator.preempt(now: 1.01, cpu: 10))
+        XCTAssertEqual(try XCTUnwrap(animator.preempt(now: 1.01, cpu: 100)), 1.0 / 30 - 0.01, accuracy: 0.0001)
         XCTAssertTrue(animator.showingBlink)
-        XCTAssertNil(animator.preempt(now: 5.01, cpu: 100))
-        XCTAssertTrue(animator.setSeverity(.warning))
-        XCTAssertFalse(animator.showingBlink)
-        XCTAssertNotNil(animator.preempt(now: 5.02, cpu: 100))
+        XCTAssertEqual(animator.frame, 0)
     }
 }

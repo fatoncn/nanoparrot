@@ -7,36 +7,16 @@ private func squirclePath(in rect: CGRect, radius: CGFloat) -> CGPath {
 }
 
 private func renderIconBitmap(pixels: Int, pointSize: Int) -> NSBitmapImageRep {
-    guard let rep = NSBitmapImageRep(
-        bitmapDataPlanes: nil,
-        pixelsWide: pixels,
-        pixelsHigh: pixels,
-        bitsPerSample: 8,
-        samplesPerPixel: 4,
-        hasAlpha: true,
-        isPlanar: false,
-        colorSpaceName: .deviceRGB,
-        bytesPerRow: 0,
-        bitsPerPixel: 0
-    ), let nsContext = NSGraphicsContext(bitmapImageRep: rep) else {
+    guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+          let ctx = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0,
+                              space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
         fatalError("Failed to allocate bitmap context for \(pixels)x\(pixels)")
     }
-    rep.size = NSSize(width: pointSize, height: pointSize)
-
-    NSGraphicsContext.saveGraphicsState()
-    NSGraphicsContext.current = nsContext
-    defer { NSGraphicsContext.restoreGraphicsState() }
-
-    let ctx = nsContext.cgContext
-    ctx.setAllowsAntialiasing(true)
-    ctx.setShouldAntialias(true)
-    ctx.interpolationQuality = CGInterpolationQuality.high
-
     let scale = CGFloat(pixels) / 1024.0
-    ctx.scaleBy(x: scale, y: scale)
     // Flip to top-left origin (0,0 at top-left) so coordinates match ParrotIconRenderer 1:1.
-    ctx.translateBy(x: 0, y: 1024)
-    ctx.scaleBy(x: 1, y: -1)
+    ctx.translateBy(x: 0, y: CGFloat(pixels))
+    ctx.scaleBy(x: scale, y: -scale)
+    ctx.interpolationQuality = .high
 
     let cardRect = CGRect(x: 100, y: 100, width: 824, height: 824)
     let cornerRadius: CGFloat = 185.4
@@ -55,7 +35,6 @@ private func renderIconBitmap(pixels: Int, pointSize: Int) -> NSBitmapImageRep {
     ctx.restoreGState()
 
     // 2. Warm sunlit cream-to-amber base gradient (high contrast on both light and dark UI).
-    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
     ctx.saveGState()
     ctx.addPath(cardPath)
     ctx.clip()
@@ -66,7 +45,7 @@ private func renderIconBitmap(pixels: Int, pointSize: Int) -> NSBitmapImageRep {
         NSColor(srgbRed: 0.975, green: 0.815, blue: 0.515, alpha: 1.0).cgColor
     ] as CFArray
     let baseLocations: [CGFloat] = [0.0, 0.56, 1.0]
-    if let gradient = CGGradient(colorsSpace: colorSpace, colors: baseColors, locations: baseLocations) {
+    if let gradient = CGGradient(colorsSpace: space, colors: baseColors, locations: baseLocations) {
         ctx.drawLinearGradient(
             gradient,
             start: CGPoint(x: 512, y: 100),
@@ -80,7 +59,7 @@ private func renderIconBitmap(pixels: Int, pointSize: Int) -> NSBitmapImageRep {
         NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.78).cgColor,
         NSColor(srgbRed: 1.0, green: 0.99, blue: 0.96, alpha: 0.0).cgColor
     ] as CFArray
-    if let radial = CGGradient(colorsSpace: colorSpace, colors: faceGlowColors, locations: [0.0, 1.0]) {
+    if let radial = CGGradient(colorsSpace: space, colors: faceGlowColors, locations: [0.0, 1.0]) {
         ctx.drawRadialGradient(
             radial,
             startCenter: CGPoint(x: 525, y: 545),
@@ -104,68 +83,10 @@ private func renderIconBitmap(pixels: Int, pointSize: Int) -> NSBitmapImageRep {
     ctx.strokePath()
     ctx.restoreGState()
 
-    // 3. Cockatiel silhouette: same coordinates as the healthy pose in ParrotIconRenderer.
-    ctx.saveGState()
-    let unitScale: CGFloat = 35.5
+    // 3. Cockatiel in a single ink: solid crest and neck, large open face, no blush.
     ctx.translateBy(x: 512, y: 518)
-    ctx.scaleBy(x: unitScale, y: unitScale)
+    ctx.scaleBy(x: 32.5, y: 32.5)
     ctx.translateBy(x: -9.05, y: -9.2)
-
-    let crest = CGMutablePath()
-    crest.move(to: CGPoint(x: 6.4, y: 6))
-    crest.addCurve(to: CGPoint(x: 3.4, y: 2.7),
-                   control1: CGPoint(x: 6.5, y: 3.8), control2: CGPoint(x: 5.3, y: 2.6))
-    crest.addCurve(to: CGPoint(x: 3.1, y: 1.7),
-                   control1: CGPoint(x: 2.7, y: 2.7), control2: CGPoint(x: 2.6, y: 2))
-    crest.addCurve(to: CGPoint(x: 10.8, y: 5.4),
-                   control1: CGPoint(x: 6.2, y: -0.1), control2: CGPoint(x: 10.2, y: 1.2))
-    crest.closeSubpath()
-
-    let hood = CGMutablePath()
-    hood.move(to: CGPoint(x: 14.1, y: 8))
-    hood.addCurve(to: CGPoint(x: 8.3, y: 4.2),
-                  control1: CGPoint(x: 13, y: 5.6), control2: CGPoint(x: 10.9, y: 4.2))
-    hood.addCurve(to: CGPoint(x: 1.6, y: 10.6),
-                  control1: CGPoint(x: 4.5, y: 4.2), control2: CGPoint(x: 1.6, y: 6.9))
-    hood.addCurve(to: CGPoint(x: 8.2, y: 17),
-                  control1: CGPoint(x: 1.6, y: 14.3), control2: CGPoint(x: 4.4, y: 17))
-    hood.addCurve(to: CGPoint(x: 12.4, y: 15.7),
-                  control1: CGPoint(x: 9.9, y: 17), control2: CGPoint(x: 11.3, y: 16.5))
-    hood.addCurve(to: CGPoint(x: 12, y: 14.7),
-                  control1: CGPoint(x: 12.95, y: 15.25), control2: CGPoint(x: 12.6, y: 14.6))
-    hood.addCurve(to: CGPoint(x: 11.4, y: 14.75),
-                  control1: CGPoint(x: 11.7, y: 14.75), control2: CGPoint(x: 11.6, y: 14.75))
-    hood.addCurve(to: CGPoint(x: 6.7, y: 11),
-                  control1: CGPoint(x: 8.7, y: 14.7), control2: CGPoint(x: 6.7, y: 13.3))
-    hood.addCurve(to: CGPoint(x: 11.3, y: 6.9),
-                  control1: CGPoint(x: 6.7, y: 8.6), control2: CGPoint(x: 8.8, y: 6.9))
-    hood.addCurve(to: CGPoint(x: 13.4, y: 8.2),
-                  control1: CGPoint(x: 12.2, y: 6.9), control2: CGPoint(x: 12.9, y: 7.5))
-    hood.addCurve(to: CGPoint(x: 14.1, y: 8),
-                  control1: CGPoint(x: 13.7, y: 8.6), control2: CGPoint(x: 14.35, y: 8.5))
-    hood.closeSubpath()
-
-    let upper = CGMutablePath()
-    upper.move(to: CGPoint(x: 13.05, y: 9.6))
-    upper.addCurve(to: CGPoint(x: 16.55, y: 12.2),
-                   control1: CGPoint(x: 14.75, y: 8.9), control2: CGPoint(x: 16.65, y: 10))
-    upper.addCurve(to: CGPoint(x: 15.55, y: 12.6),
-                   control1: CGPoint(x: 16.5, y: 12.9), control2: CGPoint(x: 15.95, y: 13))
-    upper.addCurve(to: CGPoint(x: 13.15, y: 11.9),
-                   control1: CGPoint(x: 14.85, y: 12), control2: CGPoint(x: 14.05, y: 11.8))
-    upper.addCurve(to: CGPoint(x: 13.05, y: 9.6),
-                   control1: CGPoint(x: 12.55, y: 11.3), control2: CGPoint(x: 12.45, y: 10.1))
-    upper.closeSubpath()
-    let lower = CGMutablePath()
-    lower.move(to: CGPoint(x: 12.85, y: 12.8))
-    lower.addCurve(to: CGPoint(x: 14.55, y: 13.3),
-                   control1: CGPoint(x: 13.55, y: 12.7), control2: CGPoint(x: 14.15, y: 12.9))
-    lower.addCurve(to: CGPoint(x: 13.05, y: 14.1),
-                   control1: CGPoint(x: 14.35, y: 14), control2: CGPoint(x: 13.65, y: 14.3))
-    lower.addCurve(to: CGPoint(x: 12.85, y: 12.8),
-                   control1: CGPoint(x: 12.65, y: 13.8), control2: CGPoint(x: 12.65, y: 13.2))
-    lower.closeSubpath()
-
     // Isolated layer: `.clear` gaps cut only the ink, never the card underneath.
     ctx.beginTransparencyLayer(auxiliaryInfo: nil)
     let ink = CGColor(srgbRed: 0.11, green: 0.105, blue: 0.10, alpha: 1.0)
@@ -173,33 +94,98 @@ private func renderIconBitmap(pixels: Int, pointSize: Int) -> NSBitmapImageRep {
     ctx.setStrokeColor(ink)
     ctx.setLineCap(.round)
     ctx.setLineJoin(.round)
-    for path in [crest, hood] {
-        ctx.addPath(path)
-        ctx.fillPath()
-    }
-    ctx.setBlendMode(.clear)
-    for (path, gap) in [(upper, 1.5), (lower, 1.1)] as [(CGPath, CGFloat)] {
-        ctx.setLineWidth(gap)
-        ctx.addPath(path)
-        ctx.strokePath()
-    }
-    ctx.setBlendMode(.normal)
-    for path in [upper, lower] {
-        ctx.addPath(path)
-        ctx.fillPath()
-    }
-    ctx.fillEllipse(in: CGRect(x: 8.2, y: 8.95, width: 3.4, height: 3.9))
-    ctx.setBlendMode(.clear)
-    ctx.fillEllipse(in: CGRect(x: 9.85, y: 9.55, width: 1.1, height: 1.2))
-    ctx.setBlendMode(.normal)
+    drawBird(in: ctx)
     ctx.endTransparencyLayer()
 
-    // Cockatiel blush on the cheek.
-    ctx.setFillColor(CGColor(srgbRed: 0.97, green: 0.55, blue: 0.25, alpha: 0.5))
-    ctx.fillEllipse(in: CGRect(x: 8.75, y: 13, width: 1.9, height: 1.1))
-
-    ctx.restoreGState()
+    guard let image = ctx.makeImage() else { fatalError("Failed to render \(pixels)x\(pixels)") }
+    let rep = NSBitmapImageRep(cgImage: image)
+    rep.size = NSSize(width: pointSize, height: pointSize)
     return rep
+}
+
+private func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x, y: y) }
+
+/// Closed path from a start point and (control 1, control 2, end) curves, in 18x18 design units.
+private func shape(_ start: CGPoint, _ curves: [(CGPoint, CGPoint, CGPoint)]) -> CGPath {
+    let path = CGMutablePath()
+    path.move(to: start)
+    for (control1, control2, end) in curves { path.addCurve(to: end, control1: control1, control2: control2) }
+    path.closeSubpath()
+    return path
+}
+
+private func drawBird(in ctx: CGContext) {
+    func fill(_ path: CGPath) {
+        ctx.addPath(path)
+        ctx.fillPath()
+    }
+    /// Clears the inside of a path, or its outline when a width is given.
+    func erase(_ path: CGPath, outline: CGFloat? = nil) {
+        ctx.setBlendMode(.clear)
+        if let outline {
+            ctx.setLineWidth(outline)
+            ctx.addPath(path)
+            ctx.strokePath()
+        } else {
+            fill(path)
+        }
+        ctx.setBlendMode(.normal)
+    }
+
+    // Crest and neck: same outline as the healthy pose in ParrotIconRenderer.
+    fill(shape(p(5.6, 6.6), [
+        (p(5.8, 4.6), p(4.4, 3.4), p(2.7, 3.4)),
+        (p(2.0, 3.4), p(1.9, 2.6), p(2.5, 2.3)),
+        (p(5.4, 0.5), p(9.8, 1.2), p(10.8, 5.6))
+    ]))
+    fill(shape(p(2.5, 16.6), [
+        (p(2.1, 16.6), p(1.9, 16.3), p(2.0, 15.9)),
+        (p(2.4, 14.4), p(1.7, 12.8), p(1.7, 10.8)),
+        (p(1.7, 7.0), p(4.5, 4.3), p(8.2, 4.3)),
+        (p(11.6, 4.3), p(14.0, 6.7), p(14.2, 9.9)),
+        (p(14.2, 12.2), p(13.2, 13.9), p(12.0, 14.7)),
+        (p(11.6, 15.0), p(11.6, 15.5), p(11.7, 15.9)),
+        (p(11.8, 16.3), p(11.6, 16.6), p(11.2, 16.6))
+    ]))
+    // Open face: meets the beak on the right, runs parallel to the flat base.
+    erase(shape(p(13.1, 9.2), [
+        (p(12.2, 7.3), p(10.5, 6.2), p(8.3, 6.2)),
+        (p(5.5, 6.2), p(3.6, 8.1), p(3.6, 10.8)),
+        (p(3.6, 11.9), p(3.9, 12.8), p(3.9, 13.6)),
+        (p(3.9, 14.5), p(4.4, 14.9), p(5.2, 14.9)),
+        (p(6.6, 14.9), p(8.0, 14.9), p(9.2, 14.9)),
+        (p(10.6, 14.9), p(11.0, 13.6), p(12.9, 13.0)),
+        (p(13.3, 12.0), p(13.4, 10.2), p(13.1, 9.2))
+    ]))
+
+    ctx.saveGState()
+    ctx.translateBy(x: 0.1, y: -0.4)
+    let upper = shape(p(13.0, 9.3), [
+        (p(14.9, 8.5), p(17.0, 9.9), p(16.75, 12.5)),
+        (p(16.7, 13.2), p(16.05, 13.35), p(15.65, 12.85)),
+        (p(15.0, 12.15), p(14.1, 12.2), p(13.1, 12.2)),
+        (p(12.4, 11.6), p(12.3, 9.9), p(13.0, 9.3))
+    ])
+    let lower = shape(p(13.0, 12.95), [
+        (p(13.7, 12.85), p(14.4, 12.9), p(14.85, 13.4)),
+        (p(14.6, 14.3), p(13.7, 14.5), p(13.1, 14.1)),
+        (p(12.8, 13.8), p(12.8, 13.3), p(13.0, 12.95))
+    ])
+    // The narrow gap would leave a sliver of ink between the two halves; clear it first.
+    erase(shape(p(12.65, 12.0), [
+        (p(13.6, 12.1), p(14.6, 12.1), p(15.2, 12.4)),
+        (p(15.1, 12.8), p(15.0, 13.1), p(14.85, 13.4)),
+        (p(14.4, 13.0), p(13.7, 13.05), p(12.75, 13.05))
+    ]))
+    erase(upper, outline: 0.78)
+    erase(lower, outline: 0.78 * 2 / 3)
+    fill(upper)
+    fill(lower)
+    ctx.restoreGState()
+
+    // Eye on the open face: solid disc with a cut-out highlight.
+    fill(CGPath(ellipseIn: CGRect(x: 6.4, y: 7.45, width: 4.7, height: 4.8), transform: nil))
+    erase(CGPath(ellipseIn: CGRect(x: 8.42, y: 8.18, width: 2, height: 2), transform: nil))
 }
 
 private func writePNG(pixels: Int, pointSize: Int, to url: URL) throws {

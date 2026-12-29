@@ -4,6 +4,14 @@
 
 日志格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
 
+## [0.2.3] - 2026-12-29
+
+### 优化
+
+- **应用图标改为纯单色**：保留暖奶油至琥珀金底牌，玄凤改为平底轮廓配大白脸与大圆眼，只用一种炭黑墨色，去掉腮红。
+- **菜单栏图标更醒目**：四种状态统一为实心侧影配镂空大眼睛，点头时底边保持不动；警告与严重仍以圆瞪眼加震动短线、挤眼加青筋十字区分。
+- **眨眼更自然**：眨眼从单张跳帧改为随一整轮点头闭眼微笑，约 0.6 秒完成；空闲低帧率时不会长时间闭眼，进入警告或严重时立即停止眨眼。
+
 ## [0.2.2] - 2026-12-28
 
 ### 优化
@@ -81,6 +89,7 @@
 - **故障层自动定位与顺滑交互**：当当前最高优先级告警归因于某网络层时，点开弹窗自动切换至该故障层；点击弹窗外部区域或切换前台应用自动收起弹窗；内联无下拉框设置条支持修改直连目标、代理模式与 `SMAppService` 登录时自启，底栏展示当前版本号。
 - **通用二进制发行包与自动发版流程**：新增正式圆角应用图标 `AppIcon.icns`、`VERSION` 单一版本真源、`./scripts/build-app.sh --universal`（同时包含 `arm64` 与 `x86_64` 的 macOS Universal `.zip` 与 `.sha256` 校验文件）以及基于 Git Tag 的 GitHub Release 自动打包发布工作流。
 
+[0.2.3]: https://github.com/fatoncn/nanoparrot/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/fatoncn/nanoparrot/releases/tag/v0.2.2
 [0.2.1]: https://github.com/fatoncn/nanoparrot/releases/tag/v0.2.1
 [0.2.0]: https://github.com/fatoncn/nanoparrot/releases/tag/v0.2.0

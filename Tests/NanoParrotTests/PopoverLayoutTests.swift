@@ -139,7 +139,7 @@ final class PopoverLayoutTests: XCTestCase {
 
     func testAppVersionIgnoresExternalHostBundleAndReadsOfficialBundle() throws {
         // Under xctest host, PopoverView.appVersion falls back to official 0.2.2 instead of xctest 16.0
-        XCTAssertEqual(PopoverView.appVersion, "0.2.2")
+        XCTAssertEqual(PopoverView.appVersion, "0.2.3")
 
         let fm = FileManager.default
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("nanoparrot-ver-\(UUID().uuidString)", isDirectory: true)
@@ -160,8 +160,8 @@ final class PopoverLayoutTests: XCTestCase {
             return try XCTUnwrap(Bundle(url: appURL))
         }
 
-        XCTAssertEqual(PopoverView.appVersion(bundle: try makeBundle(name: "Ext2.app", id: "com.example.host", short: "16.0")), "0.2.2")
-        XCTAssertEqual(PopoverView.appVersion(bundle: try makeBundle(name: "Ext3.app", id: "com.example.host", short: "16.0.1")), "0.2.2")
+        XCTAssertEqual(PopoverView.appVersion(bundle: try makeBundle(name: "Ext2.app", id: "com.example.host", short: "16.0")), "0.2.3")
+        XCTAssertEqual(PopoverView.appVersion(bundle: try makeBundle(name: "Ext3.app", id: "com.example.host", short: "16.0.1")), "0.2.3")
         XCTAssertEqual(PopoverView.appVersion(bundle: try makeBundle(name: "Official.app", id: SelfUpdater.expectedBundleIdentifier, short: "0.2.2")), "0.2.2")
         XCTAssertEqual(PopoverView.appVersion(bundle: try makeBundle(name: "OfficialPre.app", id: SelfUpdater.expectedBundleIdentifier, short: "0.2.2", display: "0.2.2-beta.1")), "0.2.2-beta.1")
     }
