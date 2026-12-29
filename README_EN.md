@@ -35,7 +35,7 @@
 ## Why NanoParrot
 
 1. **Calm by Default, Loud Only on Faults**: Most menu bar monitors permanently clutter your notch area with constantly ticking numbers. NanoParrot stays silent when healthy — showing only a crisp vector cockatiel nodding at `1–30 FPS` with CPU load — and switches to a spiky-crest alert icon (still nodding with load) with a short tag (`断网`, `代理断`, `内存`, `CPU`) only when a real outage or bottleneck occurs.
-2. **At-a-Glance Network Blame Assignment**: Raw throughput numbers cannot tell you whether a stalled page is caused by a local network outage, an unreachable overseas route, or a proxy node timing out. NanoParrot probes three kinds of public sites independently — **mainland China direct · overseas direct · proxy** — auto-focuses the failing site whenever the top-priority alert belongs to one, and retains 30 days of local history with multi-window trend charts up to 7 days (`15m / 1h / 24h / 7d`).
+2. **At-a-Glance Network Blame Assignment**: Raw throughput numbers cannot tell you whether a stalled page is caused by a local network outage, an unreachable overseas route, or a proxy node timing out. NanoParrot probes three layers independently — **LAN · broadband · proxy** — switches to the layer of the failing site whenever the top-priority alert belongs to one, and retains 30 days of local history with multi-window trend charts up to 7 days (`15m / 1h / 24h / 7d`).
 3. **100% Native Swift, Zero Background Bloat**: Built exclusively with macOS system frameworks (`AppKit/SwiftUI + Swift Charts + SQLite3 + Darwin/libproc`) with zero third-party packages and no Electron/WebView. Expensive per-process rankings run strictly on demand while the popover and corresponding rows are open.
 
 ## Installation & Quick Start
@@ -87,30 +87,38 @@ swift test
     - **CPU**: User / System / Idle split, `1 / 5 / 15 min` Load Average, and on-demand Top 3 CPU processes.
     - **Memory**: App / Wired / Compressed, Cache / Swap, kernel memory pressure percentage + severity (**`压力 xx% · 正常/警告/严重`**, computed from `100 - kern.memorystatus_level` and `kern.memorystatus_vm_pressure_level`), and on-demand Top 3 memory footprint processes.
     - **Disk**: Internal volume Free / Purgeable / Available space breakdown plus automatic detection of mounted local external drives.
-- **Three-Route Network Health & Multi-Window Local Trends**
-  - Side-by-side latency and health indicators for **大陆** (mainland China), **海外** (overseas), and **代理** (proxy), or your own sites, paired with live `en*` download/upload throughput.
-  - Flushes independent interval buckets approximately every `15s` into a local SQLite WAL database (never smearing prior sliding-window loss across intervals), retaining `30 days` of local history and rendering multi-window trend charts of average latency, peak latency, and packet loss up to `7 days` (`15m / 1h / 24h / 7d`).
-  - **Auto-Focus on Faults & Wake Isolation**: Opening the popover automatically switches to the failing site whenever the current highest-priority alert is attributed to one; sleep/wake transitions, long sampling gaps, or wall-clock rollbacks automatically reset the corresponding probe windows and alert baselines.
+- **LAN · Broadband · Proxy Health & Multi-Site Trends**
+  - Side-by-side latency and health indicators for the three layers **内网** (LAN), **宽带** (broadband), and **代理** (proxy), paired with live `en*` download/upload throughput. Selecting a layer plots all of its sites as separate lines in one chart, paged beyond `3` sites.
+  - Lines show averages only, with a y-axis that adapts to the visible lines; they break where every probe in a time slot was lost or where consecutive samples are missing. Because write times drift by a few seconds, the `15m` view tolerates a single empty slot without breaking the line. The table below doubles as the legend and lists current, average, P95, and loss per site.
+  - Flushes independent interval buckets approximately every `15s` into a local SQLite WAL database (never smearing prior sliding-window loss across intervals), retaining `30 days` of local history and rendering trends up to `7 days` (`15m / 1h / 24h / 7d`).
+  - **Auto-Focus on Faults & Wake Isolation**: Opening the popover automatically switches to the layer of the failing site whenever the current highest-priority alert is attributed to one; sleep/wake transitions, long sampling gaps, or wall-clock rollbacks automatically reset the corresponding probe windows and alert baselines.
+- **Zero-Permission App Shortcuts**: None are set by default; expand **应用快捷键** in Settings to assign `⌃/⌥/⌘` (optionally with `⇧`) plus a letter or digit to an app, then press once to bring it to the front and again to hide it (only when it is frontmost with a visible window on the current screen, to avoid accidental hiding), with no Accessibility, Input Monitoring, or Screen Recording permission.
 - **Inline Dropdown-Free Settings, Login Item & Verified Self-Update**
   - Configure menu bar display mode, probe sites (add / edit / delete / enable / restore defaults), system proxy mode (Auto / Manual HTTP / Off), and `SMAppService` Launch at Login inline; clicking outside or switching apps cleanly dismisses the popover.
   - Supports manual "Check for Updates" in Settings and a 30-day automatic update reminder; user-confirmed updates download via credential-free HTTPS, verify Ed25519 signatures before extraction, pre-stage safely before exit, and relaunch cleanly.
 
 ## Probing Mechanics & Alert Thresholds
 
-### Public Site Probing
+### Three-Layer Probing
 
-Each enabled site is probed independently every `2s`, so a slow site never blocks the others; windows are cleared and resampled after wake. Default sites:
+The gateway and each enabled site are probed independently every `2s`, so a slow target never blocks the others; windows are cleared and resampled after wake. Default targets:
 
-| Site | Default Probe URL | Route | High-Latency Threshold |
-| :--- | :--- | :--- | :--- |
-| **大陆** (Mainland China) | `https://connect.rom.miui.com/generate_204` | Direct, explicitly bypasses the system proxy | `300ms` |
-| **海外** (Overseas) | `https://detectportal.firefox.com/success.txt` | Direct, explicitly bypasses the system proxy | `500ms` |
-| **代理** (Proxy) | `https://www.gstatic.com/generate_204` | Follows the proxy: system `HTTPS → HTTP → SOCKS` proxy, or a manual HTTP proxy | `500ms` |
+| Layer | Site | Default Target | Route | High-Latency Threshold |
+| :--- | :--- | :--- | :--- | :--- |
+| **内网** (LAN) | Gateway | Auto-detected default IPv4 gateway | ICMP | `80ms` |
+| **宽带** (Broadband) | 大陆 (Mainland China) | `https://connect.rom.miui.com/generate_204` | Direct, explicitly bypasses the system proxy | `300ms` |
+| **宽带** (Broadband) | 海外 (Overseas) | `https://detectportal.firefox.com/success.txt` | Direct, explicitly bypasses the system proxy | `500ms` |
+| **代理** (Proxy) | Google | `https://www.gstatic.com/generate_204` | Follows the proxy: system `HTTPS → HTTP → SOCKS` proxy, or a manual HTTP proxy | `500ms` |
+| **代理** (Proxy) | Cloudflare | `https://cp.cloudflare.com/generate_204` | Same as above | `500ms` |
+| **代理** (Proxy) | GitHub | `https://github.githubassets.com/favicons/favicon.svg` | Same as above | `500ms` |
 
-- **Method**: Each probe opens a new connection and sends a `HEAD` request (falling back to a first-byte-only `GET` if the site does not support it) with a `3s` timeout. `generate_204` URLs must return `204`; any `2xx` counts as success elsewhere. A direct probe fails if its connection is found to have gone through a proxy.
+- **LAN gateway**: Re-detected every `60s` and on manual refresh, wake, or clock rollback; statistics restart when the gateway changes. The layer shows `未检出` when there is no IPv4 default route and `无响应` when the gateway does not answer ICMP. Both are reported only in the LAN layer and the tooltip, and never count as an internet outage.
+- **HTTP sites**: Each probe opens a new connection and sends a `HEAD` request (falling back to a first-byte-only `GET` if the site does not support it) with a `3s` timeout. `generate_204` URLs must return `204`; any `2xx` counts as success elsewhere. A direct probe fails if its connection is found to have gone through a proxy.
 - **Window**: Packet loss covers the latest `30` probes (~1 min); average latency and `±` jitter use up to the `5` most recent successful samples.
-- **Custom sites**: Add, edit, delete, enable, or restore defaults under **Settings → 探测站点**. Up to `6` sites, with at least `1` enabled; custom sites use a `500ms` high-latency threshold.
+- **Custom sites**: Add, edit, delete, enable, or restore defaults under **Settings → 探测站点**. Up to `4` sites per layer (broadband and proxy) and `8` in total, with at least `1` enabled; custom sites use a `500ms` high-latency threshold. If the saved site configuration cannot be read, the defaults are used temporarily and Settings shows a notice; the original is kept until you edit a site or restore defaults.
 - **When proxy mode is Off**, sites that follow the proxy are probed directly instead; disable the site if you do not need it.
+- **Rate limiting (429)**: A site answering `429` is shown as `限流` and paused. `Retry-After` is honored; if it is missing or `0`, NanoParrot backs off exponentially from about `15s`, with a base cap of `15 min` that reaches at most `1125s` (about 19 min) after `±25%` jitter. A `Retry-After` of up to `7 days` is never cut short; longer values are treated as `7 days`. Rate limiting never counts as loss or an outage.
+- **How history statistics work**: The history database keeps one row per ~`15s` interval with that interval's average latency and loss, not individual probes. P95 is the 95th-percentile value of those interval averages in the selected window, not a per-probe P95; with fewer than `20` rows it equals the largest one.
 
 ### Menu Bar Alert Priority
 
@@ -122,16 +130,16 @@ A site counts as down after `3` consecutive failures (or when every probe in the
 | **2** | **Multiple Sites Down** | At least `2` sites are down; shown as `代理断` when only proxy sites are down and a direct site is healthy | Fewer than `2` sites down | Red spiky-crest | `多路断` / `代理断` |
 | **3** | **Critical Memory Pressure** | Kernel `kern.memorystatus_vm_pressure_level >= 4` for `5` consecutive 1s samples (~5s) | Kernel pressure drops below `4` | Red spiky-crest | `内存` |
 | **4** | **CPU Saturation with Thermal Throttling** | The Sustained CPU Saturation conditions below hold **and** the system thermal state is `serious` or `critical` | Drops to Sustained CPU Saturation once the thermal state eases; clears when the CPU conditions fail | Red spiky-crest | `CPU` |
-| **5** | **Single Site Down** | Exactly `1` site is down | That site recovers | Orange spiky-crest | Site name plus `断`, e.g. `海外断` / `代理断` |
+| **5** | **Single Site Down** | Exactly `1` site is down | That site recovers | Orange spiky-crest | Site name plus `断`, e.g. `海外断` / `Google断` |
 | **6** | **Sustained CPU Saturation** | Sampled once per second: average of the last `300` samples (~5min) `>= 95%` **and** the last `20` consecutive samples (~20s) all `>= 95%` | Clears as soon as any trigger condition fails (a single sample or the ~5min average `< 95%`); a missing or non-finite sample empties the window and clears the alert | Orange spiky-crest | `CPU` |
-| **7** | **Network Degraded** | At least `2` failures in the window and loss `>= 6.5%`; or the average of the last `5` successful samples exceeds the threshold with at least `2` of them above it; or at least `2` of the last `10` probes reach `1.5×` the threshold | Loss: `10` consecutive successes below the threshold; latency: `3` consecutive samples below `90%` of the threshold | Orange spiky-crest | Site name, e.g. `大陆` / `海外` / `代理` |
+| **7** | **Network Degraded** | At least `2` failures in the window and loss `>= 6.5%`; or the average of the last `5` successful samples exceeds the threshold with at least `2` of them above it; or at least `2` of the last `10` probes reach `1.5×` the threshold | Loss: `10` consecutive successes below the threshold; latency: `3` consecutive samples below `90%` of the threshold | Orange spiky-crest | Site name, e.g. `大陆` / `海外` / `Google` |
 
 ## Architecture, Release Workflow & Layout
 
 - **Pure Native Frameworks**: `AppKit` (`LSUIElement` menu bar host), `SwiftUI`, `Swift Charts`, built-in `SQLite3` (WAL mode), `Darwin/Mach` & `libproc`, `SystemConfiguration`, and `ServiceManagement`.
 - **Repository Layout**:
   - `VERSION` & `CHANGELOG.md`: Single source of truth for semantic versioning and release notes.
-  - `Sources/NanoParrotCore/`: Testable core metrics, three-route site prober, SQLite store, alert hysteresis, and vector icon renderer.
+  - `Sources/NanoParrotCore/`: Testable core metrics, three-layer network probers, SQLite store, alert hysteresis, and vector icon renderer.
   - `Sources/NanoParrot/`: Menu bar app lifecycle (`Application.swift`) and SwiftUI popover (`PopoverView.swift`).
   - `scripts/generate-icon.swift`, `scripts/sign-release.swift` & `scripts/build-app.sh`: Native `AppIcon.icns` generator, CryptoKit Ed25519 release signer/verifier, and local / `--universal` `.zip` + `.pkg` bundler.
   - `.github/workflows/release.yml`: Tag-driven (`v*`) CI pipeline that validates `VERSION`, runs `swift test`, builds the Hardened-Runtime Universal (`arm64 + x86_64`, `minos 14.0`) `.zip` + `.sha256` + `.pkg`, signs `.zip.sig` via `RELEASE_SIGNING_PRIVATE_KEY`, extracts `CHANGELOG.md` notes, and publishes the GitHub Release.
@@ -139,7 +147,7 @@ A site counts as down after `3` consecutive failures (or when every probe in the
 ## Privacy, Local Data & Uninstall
 
 - **Zero Telemetry**: NanoParrot contains zero analytics, crash reporters, or cloud sync. All history stays strictly on your Mac. The only outbound network traffic is:
-  - Read-only network health probes to the enabled probe sites (defaults: `connect.rom.miui.com`, `detectportal.firefox.com`, and `www.gstatic.com`; configurable in Settings);
+  - Read-only network health probes to the enabled probe sites (defaults: `connect.rom.miui.com`, `detectportal.firefox.com`, `www.gstatic.com`, `cp.cloudflare.com`, and `github.githubassets.com`; configurable in Settings). Gateway probes stay on the local network;
   - Credential-free read-only checks to the GitHub Releases API (automatic checks run after launch and on a daily cadence while displayed automatic reminder alerts are throttled to at most once every 30 days; manual checks are unrestricted);
   - User-initiated, credential-free ephemeral HTTPS downloads of signed release archives (`.zip` and `.zip.sig`) restricted strictly to official GitHub release hosts (`github.com`, `api.github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`) — never downloading or installing silently in the background.
 - **Local Paths**:
@@ -156,6 +164,7 @@ defaults delete com.fatoncn.nanoparrot 2>/dev/null || true
 ## Known Limitations
 
 - **Probe Site Reachability**: Results only reflect connectivity to the configured sites. If your network blocks a default site, it will be reported as down; change it to a reachable URL or disable it under **Settings → 探测站点**.
+- **History before v0.2.4**: The 大陆 site and the first proxy site continue the earlier history. Broadband data from `v0.2.3` and older came from ICMP and is not directly comparable with today's HTTPS latency.
 - **TUN Routing & PAC Scripts**: "Direct" only bypasses the system proxy settings; when a VPN or proxy client takes over the default route in global TUN mode, direct probes still travel through the virtual interface. Auto proxy mode prefers explicitly configured HTTPS / HTTP / SOCKS system proxies and otherwise (including PAC-only setups) defers to the system network settings; you can also enter a local HTTP proxy manually in Settings.
 - **Ad-hoc Signing & First-Launch Prompt**: Release packages use ad-hoc code signing without notarization. On macOS 15+, opening a browser-downloaded `.pkg` or `.zip` for the first time requires approval via **System Settings → Privacy & Security → Open Anyway** (or `xattr -d com.apple.quarantine` after confirming the official source). In-app self-updates independently verify release authenticity and integrity via the built-in Ed25519 public key.
 - **UI Localization**: Current in-app UI labels and menu bar alert tags are in concise Simplified Chinese.

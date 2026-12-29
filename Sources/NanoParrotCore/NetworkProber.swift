@@ -303,13 +303,21 @@ public struct HTTPProbeReport: Sendable, Equatable {
     public let isProxyConnection: Bool
     public let statusCode: Int?
     public let usedGETFallback: Bool
+    /// 站点以 429 应答：通道可达但要求降频，不算探测失败。
+    public let isRateLimited: Bool
+    /// `Retry-After` 换算的秒数；缺失、无效或为 0 时为空。
+    public let retryAfterSeconds: Double?
 
     public init(
         rttMs: Double?,
         isProxyConnection: Bool,
         statusCode: Int? = nil,
-        usedGETFallback: Bool = false
+        usedGETFallback: Bool = false,
+        isRateLimited: Bool = false,
+        retryAfterSeconds: Double? = nil
     ) {
+        self.isRateLimited = isRateLimited
+        self.retryAfterSeconds = retryAfterSeconds
         self.rttMs = rttMs
         self.isProxyConnection = isProxyConnection
         self.statusCode = statusCode
@@ -333,6 +341,56 @@ public struct PreparedProbeTick: Sendable {
     public let generations: [String: Int]
     public let dispatches: [PreparedSiteProbe]
     public let didResetForWakeOrGap: Bool
+    /// 仍在限流退避期、本拍不探测的站点及其恢复时刻。
+    public let rateLimitedUntil: [String: Date]
+}
+
+/// 429 之后按站点暂停探测。优先遵守 `Retry-After`，否则指数退避；两者都加抖动，避免多站同时恢复。
+struct RateLimitBackoff: Sendable, Equatable {
+    static let baseDelay: TimeInterval = 15
+    /// 指数退避的基准上限；叠加 ±25% 抖动后实际最长 1125 秒。
+    static let maxDelay: TimeInterval = 900
+    /// 7 天以内的 `Retry-After` 完整遵守；更长的按 7 天处理，防止异常响应头让站点长期停摆。
+    static let maxRetryAfter: TimeInterval = 7 * 86_400
+
+    let context: SiteContextKey
+    let strikes: Int
+    let startedAt: Date
+    let until: Date
+
+    /// `jitter` 取 0...1。上限以内的 `Retry-After` 只会延后，不会提前；加上抖动后也不超过上限。
+    init(context: SiteContextKey, strikes: Int, retryAfter: Double?, now: Date, jitter: Double) {
+        self.context = context
+        self.strikes = strikes
+        startedAt = now
+        let delay: TimeInterval = if let retryAfter, retryAfter > 0 {
+            min(retryAfter + min(retryAfter * 0.1, 30) * jitter, Self.maxRetryAfter)
+        } else {
+            min(Self.maxDelay, Self.baseDelay * pow(2, Double(min(strikes, 16) - 1))) * (0.75 + 0.5 * jitter)
+        }
+        until = now.addingTimeInterval(delay)
+    }
+
+    /// 时钟回退到起点之前时放弃等待，避免长时间不恢复。
+    func isActive(at now: Date) -> Bool { now >= startedAt && now < until }
+
+    static func retryAfterSeconds(_ header: String?, now: Date = Date()) -> Double? {
+        guard let raw = header?.trimmingCharacters(in: .whitespaces), !raw.isEmpty else { return nil }
+        let digits = raw.hasPrefix("+") ? raw.dropFirst() : raw[...]
+        // 按字节判断，带组合符的数字（如 1️⃣）不算纯数字。
+        if !digits.isEmpty, digits.utf8.allSatisfy({ (48...57).contains($0) }) {
+            // 位数过多会超出 Double 范围，同样按上限处理，不能当成无效值提前重试。
+            let seconds = min(Double(digits) ?? .infinity, maxRetryAfter)
+            return seconds > 0 ? seconds : nil
+        }
+        if let seconds = Double(raw) { return seconds.isFinite && seconds > 0 ? seconds : nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "GMT")
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        guard let seconds = formatter.date(from: raw)?.timeIntervalSince(now), seconds > 0 else { return nil }
+        return seconds
+    }
 }
 
 public enum SiteCommitResult: Sendable {
@@ -531,6 +589,8 @@ public actor NetworkProber {
     private var contexts: [String: SiteContextKey] = [:]
     private var siteGenerations: [String: Int] = [:]
     private var getFallbackSites: Set<String> = []
+    private var rateLimits: [String: RateLimitBackoff] = [:]
+    private let jitter: @Sendable () -> Double
 
     public init(
         now: @escaping @Sendable () -> Date = { Date() },
@@ -540,9 +600,22 @@ public actor NetworkProber {
     ) {
         self.clock = now
         self.proxySettingsReader = proxySettingsReader
+        self.jitter = { Double.random(in: 0...1) }
         self.detailedExecutor = { plan in
             await NetworkProber.executeHTTPProbeDetailed(plan)
         }
+    }
+
+    init(
+        now: @escaping @Sendable () -> Date = { Date() },
+        proxySettingsReader: @escaping @Sendable () -> [String: Any],
+        jitter: @escaping @Sendable () -> Double,
+        detailedExecutor: @escaping @Sendable (HTTPProbePlan) async -> HTTPProbeReport
+    ) {
+        self.clock = now
+        self.proxySettingsReader = proxySettingsReader
+        self.jitter = jitter
+        self.detailedExecutor = detailedExecutor
     }
 
     public init(
@@ -554,6 +627,7 @@ public actor NetworkProber {
     ) {
         self.clock = now
         self.proxySettingsReader = proxySettingsReader
+        self.jitter = { Double.random(in: 0...1) }
         self.detailedExecutor = { plan in
             let rtt = await executor(plan)
             return HTTPProbeReport(rttMs: rtt, isProxyConnection: false)
@@ -753,10 +827,13 @@ public actor NetworkProber {
         )
 
         switch headResult {
-        case .succeeded(let statusCode, let rttMs, let headRedirects, let usedProxy, let collectedTimings):
+        case .succeeded(let statusCode, let rttMs, let headRedirects, let usedProxy, let collectedTimings, let retryAfter):
             let timings = syntheticTransactions ?? collectedTimings
             if violatesDirectRoutePolicy(proxyConfiguration: plan.proxyConfiguration, transactions: timings) {
                 return HTTPProbeReport(rttMs: nil, isProxyConnection: true, statusCode: statusCode)
+            }
+            if statusCode == 429 {
+                return rateLimitedReport(retryAfter: retryAfter, isProxyConnection: usedProxy, usedGETFallback: false)
             }
             if isAcceptableStatusCode(statusCode, for: plan.url) {
                 return HTTPProbeReport(rttMs: rttMs, isProxyConnection: usedProxy, statusCode: statusCode)
@@ -799,11 +876,14 @@ public actor NetworkProber {
             protocolClasses: protocolClasses
         )
         switch outcome {
-        case .succeeded(let status, let rttMs, _, let getUsedProxy, let collectedTimings):
+        case .succeeded(let status, let rttMs, _, let getUsedProxy, let collectedTimings, let retryAfter):
             let combinedProxy = inheritedProxyUsage || getUsedProxy
             let timings = syntheticTransactions ?? collectedTimings
             if violatesDirectRoutePolicy(proxyConfiguration: plan.proxyConfiguration, transactions: timings) {
                 return HTTPProbeReport(rttMs: nil, isProxyConnection: true, statusCode: status, usedGETFallback: true)
+            }
+            if status == 429 {
+                return rateLimitedReport(retryAfter: retryAfter, isProxyConnection: combinedProxy, usedGETFallback: true)
             }
             guard isAcceptableStatusCode(status, for: plan.url) else {
                 return HTTPProbeReport(rttMs: nil, isProxyConnection: combinedProxy, statusCode: status, usedGETFallback: true)
@@ -819,13 +899,23 @@ public actor NetworkProber {
         }
     }
 
+    private static func rateLimitedReport(
+        retryAfter: String?, isProxyConnection: Bool, usedGETFallback: Bool
+    ) -> HTTPProbeReport {
+        HTTPProbeReport(
+            rttMs: nil, isProxyConnection: isProxyConnection, statusCode: 429, usedGETFallback: usedGETFallback,
+            isRateLimited: true, retryAfterSeconds: RateLimitBackoff.retryAfterSeconds(retryAfter)
+        )
+    }
+
     private enum SingleRequestOutcome: Sendable {
         case succeeded(
             statusCode: Int,
             rttMs: Double,
             redirectCount: Int,
             isProxyConnection: Bool,
-            timings: [ProbeTransactionTiming]
+            timings: [ProbeTransactionTiming],
+            retryAfter: String?
         )
         case failed(isProxyConnection: Bool)
     }
@@ -924,7 +1014,8 @@ public actor NetworkProber {
                         rttMs: rttMs,
                         redirectCount: snap.redirectCount,
                         isProxyConnection: usedProxy,
-                        timings: snap.timings
+                        timings: snap.timings,
+                        retryAfter: http.value(forHTTPHeaderField: "Retry-After")
                     )
                 } else {
                     if snap.cancelledAfterHeaders, !snap.rejectedRedirect, let http = snap.headerResponse {
@@ -942,7 +1033,8 @@ public actor NetworkProber {
                             rttMs: rttMs,
                             redirectCount: snap.redirectCount,
                             isProxyConnection: usedProxy,
-                            timings: snap.timings
+                            timings: snap.timings,
+                            retryAfter: http.value(forHTTPHeaderField: "Retry-After")
                         )
                     }
                     return .failed(isProxyConnection: usedProxy)
@@ -998,11 +1090,13 @@ public actor NetworkProber {
         intervals = intervals.filter { activeIDs.contains($0.key) }
         contexts = contexts.filter { activeIDs.contains($0.key) }
         getFallbackSites = getFallbackSites.filter { activeIDs.contains($0) }
+        rateLimits = rateLimits.filter { activeIDs.contains($0.key) }
 
         let systemProxies = proxySettingsReader()
         var dispatches: [PreparedSiteProbe] = []
         dispatches.reserveCapacity(enabledSites.count)
 
+        var rateLimitedUntil: [String: Date] = [:]
         for site in enabledSites {
             let proxyCfg = Self.resolveProxyConfiguration(
                 for: site,
@@ -1027,6 +1121,15 @@ public actor NetworkProber {
                     siteGenerations[site.id, default: 0] &+= 1
                 }
             }
+            // 地址或代理变了就是新的探测对象；唤醒与手动刷新不解除限流。
+            if let limit = rateLimits[site.id] {
+                if limit.context != key {
+                    rateLimits.removeValue(forKey: site.id)
+                } else if limit.isActive(at: now) {
+                    rateLimitedUntil[site.id] = limit.until
+                    continue
+                }
+            }
             let plan = Self.buildProbePlan(
                 for: site,
                 proxyMode: proxy,
@@ -1045,13 +1148,17 @@ public actor NetworkProber {
             ))
         }
 
+        // 全部站点都在退避时没有探测回报，在此推进时间，避免被误判为睡眠间隙。
+        if dispatches.isEmpty, !rateLimitedUntil.isEmpty { lastProbeAt = now }
+
         return PreparedProbeTick(
             epoch: epoch,
             activeSiteIDs: activeIDs,
             contexts: contexts,
             generations: siteGenerations,
             dispatches: dispatches,
-            didResetForWakeOrGap: shouldResetAll
+            didResetForWakeOrGap: shouldResetAll,
+            rateLimitedUntil: rateLimitedUntil
         )
     }
 
@@ -1108,6 +1215,27 @@ public actor NetworkProber {
         if report.usedGETFallback {
             getFallbackSites.insert(dispatch.site.id)
         }
+
+        if report.isRateLimited {
+            let limit = RateLimitBackoff(
+                context: dispatch.context, strikes: (rateLimits[dispatch.site.id]?.strikes ?? 0) + 1,
+                retryAfter: report.retryAfterSeconds, now: finishedAt, jitter: jitter()
+            )
+            rateLimits[dispatch.site.id] = limit
+            // 先结清限流前的区间样本；健康窗口清空，恢复后重新判断。
+            let pending = intervals[dispatch.site.id]?.drain()
+            trackers[dispatch.site.id]?.reset()
+            return .committed(
+                live: SiteReading(
+                    site: dispatch.site, target: dispatch.plan.targetDescription,
+                    measurement: nil, rateLimitedUntil: limit.until
+                ),
+                drainedForHistory: pending.map {
+                    SiteReading(site: dispatch.site, target: dispatch.plan.targetDescription, measurement: $0)
+                }
+            )
+        }
+        if report.rttMs != nil { rateLimits.removeValue(forKey: dispatch.site.id) }
 
         var tracker = trackers[dispatch.site.id] ?? SiteHealthTracker(
             capacity: 30,
