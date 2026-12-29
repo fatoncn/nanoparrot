@@ -622,13 +622,51 @@ final class AppShortcutTests: XCTestCase {
         let baseline = measure(expanded: true) { manager in manager.shortcuts.forEach { manager.delete($0.id) } }
         let collapsed = measure(expanded: true) { _ in }
         let open = measure(expanded: true) { $0.isExpanded = true }
-        XCTAssertEqual(collapsed.view, baseline.view, accuracy: 0.5, "收起时快捷键数量不影响高度")
-        XCTAssertGreaterThan(open.view, collapsed.view)
+        // 默认五站的设置页已达封顶高度，增减要看未封顶的内容高度。
+        XCTAssertEqual(collapsed.natural, baseline.natural, accuracy: 0.5, "收起时快捷键数量不影响高度")
+        XCTAssertGreaterThan(open.natural, collapsed.natural)
         XCTAssertLessThanOrEqual(open.view, PopoverView.maxPopoverHeight + 0.5)
         XCTAssertEqual(
             measure(expanded: false) { $0.isExpanded = true }.view, measure(expanded: false) { _ in }.view,
             accuracy: 0.5, "主面板不受影响"
         )
+    }
+
+    /// 「软件更新」始终是最底行：滚到底后，底部一行在收起与展开时逐像素相同，其上方则换成快捷键面板。
+    func testUpdateRowStaysAtBottomWhenExpanded() throws {
+        func bottomRows(isExpanded: Bool) throws -> (colors: Set<Int>, update: [[Int]], above: [[Int]]) {
+            let defaults = makeDefaults()
+            let model = Monitor(defaults: defaults)
+            let manager = sampleManager(defaults)
+            manager.isExpanded = isExpanded
+            let view = host(PopoverView(model: model, expanded: true, shortcuts: manager))
+            XCTAssertEqual(view.bounds.height, PopoverView.maxPopoverHeight, accuracy: 0.5)
+            try OffscreenPopover.scrollToBottom(view, naturalHeight: model.measuredContentHeight)
+            let rep = try XCTUnwrap(NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width * 2), pixelsHigh: Int(view.bounds.height * 2),
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+            ))
+            rep.size = view.bounds.size
+            view.cacheDisplay(in: view.bounds, to: rep)
+            // 「软件更新」行中线距底边 29pt、高 22pt；上方隔 6pt 是另一行。
+            func rows(_ fromBottom: Range<Int>) -> [[Int]] {
+                fromBottom.map { offset in
+                    (0..<rep.pixelsWide).map { x in
+                        var pixel = [0, 0, 0, 0]
+                        rep.getPixel(&pixel, atX: x, y: rep.pixelsHigh - 1 - offset)
+                        return pixel[0] << 16 | pixel[1] << 8 | pixel[2]
+                    }
+                }
+            }
+            let update = rows(0..<82)
+            return (Set(update.joined()), update, rows(92..<136))
+        }
+        let collapsed = try bottomRows(isExpanded: false)
+        let open = try bottomRows(isExpanded: true)
+        XCTAssertGreaterThan(collapsed.colors.count, 20, "底行必须有实际内容")
+        XCTAssertTrue(collapsed.update == open.update, "展开后「软件更新」仍须完整位于最底行")
+        XCTAssertFalse(collapsed.above == open.above, "快捷键面板须在「软件更新」上方")
     }
 
     func testExpandingInRealPopoverConvergesWithoutOscillation() {

@@ -253,12 +253,21 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(memVerdict.alert, "内存")
         XCTAssertNil(memVerdict.culpritSiteID)
 
-        // 6. 大陆 healthy + 海外直连正常 + 仅 代理 断开 -> Warning "代理断" (outranks CPU)
+        // 6. 大陆 healthy + 海外直连正常 + 仅 代理 断开 -> Warning "代理断" (outranks non-throttled CPU)
         let singleProxyDown = NetworkVerdict(readings, system: .cpuSustained(96))
         XCTAssertEqual(singleProxyDown.severity, .warning)
         XCTAssertEqual(singleProxyDown.alert, "代理断")
         XCTAssertEqual(singleProxyDown.detail, "代理断开")
         XCTAssertEqual(singleProxyDown.culpritSiteID, px.id)
+
+        // 6b. 热降频 CPU 为严重级，优先于单站断开；多站断开仍排在它前面
+        let throttled = SystemAlert.cpuSustained(100, thermallyThrottled: true)
+        let throttledOverDown = NetworkVerdict(readings, system: throttled)
+        XCTAssertEqual(throttledOverDown.severity, .critical)
+        XCTAssertEqual(throttledOverDown.alert, "CPU")
+        XCTAssertEqual(throttledOverDown.badgeText, "CPU 满载降频 100%")
+        XCTAssertNil(throttledOverDown.culpritSiteID)
+        XCTAssertEqual(NetworkVerdict([ok(cn, 18), down(intl), down(px)], system: throttled).alert, "多路断")
 
         // 7. 大陆 healthy + 代理正常 + 仅 海外直连 断开 -> Warning "海外断"
         readings = [ok(cn, 18), down(intl), ok(px, 182)]
@@ -303,92 +312,149 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(DisplayMode.iconLatencyAndSpeed.title(readings, download: 1_200_000), "14/182ms ↓1.2M")
     }
 
-    func testSystemAlertTracker() {
-        // Memory pressure: level 2 for 10s never alerts; level 4 triggers only on 5th consecutive second and clears immediately on < 4
-        var memTracker = SystemAlertTracker()
-        for _ in 0..<10 {
-            XCTAssertNil(memTracker.update(cpu: 20, memoryPressure: 2))
+    /// 连续喂入同一 CPU 值，返回最后一次的告警。
+    @discardableResult
+    private func feed(
+        _ tracker: inout SystemAlertTracker, _ cpu: Double?, times: Int,
+        memory: Int = 1, thermal: ProcessInfo.ThermalState = .nominal
+    ) -> SystemAlert? {
+        var alert: SystemAlert?
+        for _ in 0..<times {
+            alert = tracker.record(cpu: cpu, memoryPressureLevel: memory, thermalState: thermal)
         }
-        for _ in 0..<4 {
-            XCTAssertNil(memTracker.update(cpu: 20, memoryPressure: 4))
-        }
-        let memAlert = memTracker.update(cpu: 20, memoryPressure: 4)
-        XCTAssertEqual(memAlert, .memoryCritical)
-        let memVerdict = NetworkVerdict([], system: memAlert)
-        XCTAssertEqual(memVerdict.alert, "内存")
-        XCTAssertEqual(memVerdict.detail, "内存压力严重")
-        XCTAssertEqual(memVerdict.severity, .critical)
-        XCTAssertNil(memTracker.update(cpu: 20, memoryPressure: 2))
+        return alert
+    }
 
-        // CPU sustained full load: 98% for 29s never alerts; 30th second triggers; 88% holds hysteresis; < 85% 30s average clears
-        var cpuTracker = SystemAlertTracker()
-        for _ in 0..<29 {
-            XCTAssertNil(cpuTracker.update(cpu: 98, memoryPressure: 1))
-        }
-        let triggered = cpuTracker.update(cpu: 98, memoryPressure: 1)
-        XCTAssertEqual(triggered, .cpuSustained(98))
-        let cpuVerdict = NetworkVerdict([], system: triggered)
-        XCTAssertEqual(cpuVerdict.alert, "CPU")
-        XCTAssertEqual(cpuVerdict.detail, "CPU 持续满载 98%")
-        XCTAssertEqual(cpuVerdict.severity, .warning)
+    func testMemoryCriticalAlert() {
+        // 等级 2 不告警；等级 4 连续第 5 次才告警，回落立即解除。
+        var tracker = SystemAlertTracker()
+        XCTAssertNil(feed(&tracker, 20, times: 10, memory: 2))
+        XCTAssertNil(feed(&tracker, 20, times: 4, memory: 4))
+        let alert = feed(&tracker, 20, times: 1, memory: 4)
+        XCTAssertEqual(alert, .memoryCritical)
+        let verdict = NetworkVerdict([], system: alert)
+        XCTAssertEqual(verdict.alert, "内存")
+        XCTAssertEqual(verdict.detail, "内存压力严重")
+        XCTAssertEqual(verdict.badgeText, "内存压力严重")
+        XCTAssertEqual(verdict.severity, .critical)
+        XCTAssertNil(feed(&tracker, 20, times: 1, memory: 2))
 
-        // Hysteresis holds at 88% (30s rolling avg stays >= 88% >= 85%, 5s avg is 88% >= 75%)
-        for _ in 0..<30 {
-            let held = cpuTracker.update(cpu: 88, memoryPressure: 1)
-            XCTAssertNotNil(held)
+        // 内存告警优先于 CPU；期间 CPU 窗口照常推进，内存回落后直接露出 CPU 告警。
+        var both = SystemAlertTracker()
+        feed(&both, 98, times: 295)
+        XCTAssertEqual(feed(&both, 98, times: 5, memory: 4), .memoryCritical)
+        XCTAssertEqual(feed(&both, 98, times: 1), .cpuSustained(98))
+    }
+
+    func testCPUSustainedThreshold() {
+        var tracker = SystemAlertTracker()
+        for _ in 0..<299 {
+            XCTAssertNil(feed(&tracker, 98, times: 1))
         }
-        // Dropping to 80% brings 30s rolling average below 85% (still >= 75% on 5s avg), clearing the alert
-        var clearedBy30s = false
-        for _ in 0..<30 {
-            if cpuTracker.update(cpu: 80, memoryPressure: 1) == nil {
-                clearedBy30s = true
-                break
+        let alert = feed(&tracker, 98, times: 1)
+        XCTAssertEqual(alert, .cpuSustained(98))
+        let verdict = NetworkVerdict([], system: alert)
+        XCTAssertEqual(verdict.alert, "CPU")
+        XCTAssertEqual(verdict.detail, "CPU 持续满载 98%")
+        XCTAssertEqual(verdict.badgeText, "CPU 持续满载 98%")
+        XCTAssertEqual(verdict.severity, .warning)
+
+        // 按未取整值比较：94.99 四舍五入是 95，但不告警。
+        var below = SystemAlertTracker()
+        XCTAssertNil(feed(&below, 94.99, times: 300))
+        var exact = SystemAlertTracker()
+        let atThreshold = feed(&exact, 95, times: 300)
+        XCTAssertEqual(atThreshold, .cpuSustained(95))
+        XCTAssertEqual(NetworkVerdict([], system: atThreshold).detail, "CPU 持续满载 95%")
+
+        // 越界值夹到 0...100。
+        var clamped = SystemAlertTracker()
+        XCTAssertEqual(feed(&clamped, 130, times: 300), .cpuSustained(100))
+    }
+
+    func testCPUSustainedClearsImmediatelyAndRearmsAfter20Samples() {
+        for dip in [94.9, 88.0] {
+            var tracker = SystemAlertTracker()
+            XCTAssertNotNil(feed(&tracker, 98, times: 300))
+            XCTAssertNil(feed(&tracker, dip, times: 1), "\(dip)")
+            for _ in 0..<19 {
+                XCTAssertNil(feed(&tracker, 98, times: 1), "\(dip)")
             }
-        }
-        XCTAssertTrue(clearedBy30s)
-
-        // Fast recovery path: 5 consecutive samples < 75% clears even while 30s average is still >= 85%
-        var fastTracker = SystemAlertTracker()
-        for _ in 0..<30 { _ = fastTracker.update(cpu: 98, memoryPressure: 1) }
-        XCTAssertNotNil(fastTracker.update(cpu: 98, memoryPressure: 1))
-        for _ in 0..<4 {
-            // 4th sample gives recent-5 [98, 70, 70, 70, 70] -> avg 75.6% >= 75%
-            XCTAssertNotNil(fastTracker.update(cpu: 70, memoryPressure: 1))
-        }
-        // 5th sample gives recent-5 [70, 70, 70, 70, 70] -> avg 70% < 75% while 30s avg is 93.3% >= 85% -> clears!
-        // Subsequent 25 samples at 70% must NEVER re-trigger oscillation while 30s average decays
-        for _ in 5...30 {
-            XCTAssertNil(fastTracker.update(cpu: 70, memoryPressure: 1))
+            XCTAssertNotNil(feed(&tracker, 98, times: 1), "\(dip)")
         }
 
-        // Also verify 30x 100% -> 30x 70% zero oscillation and reset() behavior
-        var maxTracker = SystemAlertTracker()
-        for _ in 0..<30 { _ = maxTracker.update(cpu: 100, memoryPressure: 1) }
-        for i in 1...30 {
-            let alert = maxTracker.update(cpu: 70, memoryPressure: 1)
-            if i < 5 {
-                XCTAssertNotNil(alert)
-            } else {
-                XCTAssertNil(alert, "Unexpected oscillation at step \(i)")
-            }
-        }
-        for _ in 0..<5 { _ = maxTracker.update(cpu: 99, memoryPressure: 4) }
-        XCTAssertEqual(maxTracker.update(cpu: 99, memoryPressure: 4), .memoryCritical)
-        maxTracker.reset()
-        XCTAssertNil(maxTracker.update(cpu: 99, memoryPressure: 4))
+        // 均值仍有 99.96，但最新样本低于 95。
+        var lastLow = SystemAlertTracker()
+        feed(&lastLow, 100, times: 299)
+        XCTAssertNil(feed(&lastLow, 88, times: 1))
 
-        // Nil CPU diff (e.g. first post-wake baseline tick or transient read failure) neither advances CPU window early nor clears active CPU alert
-        var wakeTracker = SystemAlertTracker()
-        XCTAssertNil(wakeTracker.update(cpu: nil, memoryPressure: 1))
-        for _ in 0..<29 {
-            XCTAssertNil(wakeTracker.update(cpu: 98, memoryPressure: 1))
+        // 近窗已满足但长窗均值不足时不告警：窗内残留 7 个 50% 时均值 94.93，剩 6 个时 95.08。
+        var lowAverage = SystemAlertTracker()
+        feed(&lowAverage, 50, times: 30)
+        for _ in 0..<293 {
+            XCTAssertNil(feed(&lowAverage, 96, times: 1))
         }
-        XCTAssertEqual(wakeTracker.update(cpu: 98, memoryPressure: 1), .cpuSustained(98))
+        let recovered = feed(&lowAverage, 96, times: 1)
+        XCTAssertEqual(NetworkVerdict([], system: recovered).detail, "CPU 持续满载 95%")
+    }
 
-        var active92 = SystemAlertTracker()
-        for _ in 0..<30 { _ = active92.update(cpu: 92, memoryPressure: 1) }
-        XCTAssertEqual(active92.update(cpu: 92, memoryPressure: 1), .cpuSustained(92))
-        XCTAssertEqual(active92.update(cpu: nil, memoryPressure: 1), .cpuSustained(92))
+    func testInvalidCPUSampleClearsOnlyCPUWindow() {
+        for invalid in [nil, Double.nan, .infinity, -.infinity] {
+            let label = String(describing: invalid)
+            var tracker = SystemAlertTracker()
+            XCTAssertNotNil(feed(&tracker, 98, times: 300), label)
+            XCTAssertNil(feed(&tracker, invalid, times: 1), label)
+            XCTAssertNil(feed(&tracker, 98, times: 299), label)
+            XCTAssertNotNil(feed(&tracker, 98, times: 1), label)
+
+            // 内存累计不受影响：4 次 + 1 次无效 CPU 样本仍满 5 次。
+            var memory = SystemAlertTracker()
+            XCTAssertNil(feed(&memory, 98, times: 4, memory: 4), label)
+            XCTAssertEqual(feed(&memory, invalid, times: 1, memory: 4), .memoryCritical, label)
+        }
+    }
+
+    func testCPUSustainedThermalEscalation() {
+        var tracker = SystemAlertTracker()
+        // 热状态不能单独触发：样本不足 300 或 CPU 低于 95 都不告警。
+        XCTAssertNil(feed(&tracker, 98, times: 299, thermal: .critical))
+        XCTAssertNotNil(feed(&tracker, 98, times: 1))
+        let steps: [(ProcessInfo.ThermalState, Bool)] = [
+            (.nominal, false), (.serious, true), (.fair, false), (.critical, true), (.nominal, false)
+        ]
+        for (state, throttled) in steps {
+            let alert = feed(&tracker, 98, times: 1, thermal: state)
+            XCTAssertEqual(alert, .cpuSustained(98, thermallyThrottled: throttled))
+            let verdict = NetworkVerdict([], system: alert)
+            XCTAssertEqual(verdict.alert, "CPU")
+            XCTAssertEqual(verdict.severity, throttled ? .critical : .warning)
+            XCTAssertEqual(verdict.badgeText, throttled ? "CPU 满载降频 98%" : "CPU 持续满载 98%")
+            XCTAssertEqual(verdict.detail, throttled ? "CPU 持续满载 98%，并已触发系统热降频" : "CPU 持续满载 98%")
+        }
+        XCTAssertNil(feed(&tracker, 94.9, times: 1, thermal: .critical))
+
+        var cool = SystemAlertTracker()
+        XCTAssertNil(feed(&cool, 60, times: 400, thermal: .critical))
+    }
+
+    func testCPUWindowWrapsAndResets() {
+        // 写指针绕过两圈后，均值只反映最近 300 个样本。
+        var tracker = SystemAlertTracker()
+        XCTAssertEqual(feed(&tracker, 100, times: 650), .cpuSustained(100))
+        XCTAssertEqual(feed(&tracker, 96, times: 150), .cpuSustained(98))
+        XCTAssertEqual(feed(&tracker, 96, times: 150), .cpuSustained(96))
+        // 旧高值被 50% 覆盖后，近窗恢复满载也不足以告警。
+        XCTAssertNil(feed(&tracker, 50, times: 100))
+        XCTAssertNil(feed(&tracker, 100, times: 50))
+
+        var fresh = SystemAlertTracker()
+        feed(&fresh, 98, times: 300, memory: 1)
+        feed(&fresh, 98, times: 4, memory: 4)
+        fresh.reset()
+        XCTAssertEqual(fresh, SystemAlertTracker())
+        XCTAssertNil(feed(&fresh, 98, times: 1, memory: 4))
+        XCTAssertNil(feed(&fresh, 98, times: 298))
+        XCTAssertNotNil(feed(&fresh, 98, times: 1))
     }
 
     func testProxyDiscoveryAndWindow() {

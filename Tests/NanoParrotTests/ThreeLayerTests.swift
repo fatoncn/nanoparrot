@@ -132,6 +132,9 @@ final class ThreeLayerTests: XCTestCase {
             XCTAssertEqual(offline.badgeText, "所有探测站点均断开")
             XCTAssertEqual(offline.tooltip, "所有探测站点均断开 · \(note)")
         }
+        let throttled = NetworkStatus(healthy, gateway: .noRoute, system: .cpuSustained(98, thermallyThrottled: true))
+        XCTAssertEqual(throttled.badgeText, "CPU 满载降频 98%", "胶囊用短句")
+        XCTAssertEqual(throttled.tooltip, "CPU 持续满载 98%，并已触发系统热降频 · 未检出网关", "悬停提示保留全文")
         XCTAssertEqual(NetworkStatus([], gateway: .pending).badgeText, "探测中")
     }
 

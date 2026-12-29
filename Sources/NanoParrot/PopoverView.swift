@@ -731,10 +731,10 @@ private struct SettingsStrip: View {
                     model.refresh(manual: true)
                 }.disabled(!validProxy)
             }
+            AppShortcutSettingsSection(manager: shortcuts)
             row("软件更新") {
                 updateControl
             }
-            AppShortcutSettingsSection(manager: shortcuts)
             if !validProxy {
                 Text("请检查代理主机和端口")
                     .font(.caption)
