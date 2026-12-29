@@ -15,6 +15,10 @@ final class PopoverContrastTests: XCTestCase {
         var height: Int { rep.pixelsHigh }
 
         func rgba(_ x: Int, _ y: Int) -> [Int] {
+            guard x >= 0, x < width, y >= 0, y < height else {
+                XCTFail("Bitmap out-of-bounds pixel access (\(x), \(y)) in \(width)x\(height)")
+                return [0, 0, 0, 255]
+            }
             let start = rep.bitmapData! + y * rep.bytesPerRow + x * 4
             return (0..<4).map { Int(start[$0]) }
         }
@@ -27,25 +31,31 @@ final class PopoverContrastTests: XCTestCase {
     private static let lightBases: [RGB] = [[1, 1, 1], [236, 236, 236].map { $0 / 255 }, [245, 245, 247].map { $0 / 255 }]
     private static let darkBases: [RGB] = [[30, 30, 30].map { $0 / 255 }, [50, 50, 50].map { $0 / 255 }]
 
-    private var savedArguments: [String: Any] = [:]
-
-    override func setUp() async throws {
-        savedArguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
-        var arguments = savedArguments
-        arguments.merge([
-            "display": "iconOnlyAlertOnIssue", "expandedMetrics": "cpu,memory", "directHost": "223.5.5.5",
-            "proxyMode": ProxyChoice.systemAuto.rawValue
-        ]) { $1 }
-        UserDefaults.standard.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
-    }
+    private var tempSuites: [String] = []
 
     override func tearDown() async throws {
-        UserDefaults.standard.setVolatileDomain(savedArguments, forName: UserDefaults.argumentDomain)
+        for suite in tempSuites {
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+        }
+        tempSuites.removeAll()
+    }
+
+    private func makeDefaults(proxy: ProxyChoice = .systemAuto, proxyHost: String = "") -> UserDefaults {
+        let suite = "com.fatoncn.nanoparrot.contrast.\(UUID().uuidString)"
+        tempSuites.append(suite)
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.set("iconOnlyAlertOnIssue", forKey: "display")
+        defaults.set("cpu,memory", forKey: "expandedMetrics")
+        defaults.set(proxy.rawValue, forKey: "proxyMode")
+        defaults.set(proxyHost, forKey: "proxyHost")
+        defaults.set("8080", forKey: "proxyPort")
+        return defaults
     }
 
     // MARK: - 样本
 
-    private func sampleModel() -> Monitor {
+    private func sampleModel(defaults: UserDefaults? = nil) -> Monitor {
+        let prefs = defaults ?? makeDefaults()
         let gib = 1_073_741_824.0
         var system = SystemMetrics()
         system.cpu = 95
@@ -77,18 +87,21 @@ final class PopoverContrastTests: XCTestCase {
         system.upload = 310_000
         system.systemAlert = .cpuSustained(98)
 
-        let model = Monitor(metrics: LiveMetrics(current: system))
+        let sites = ProbeSite.defaultSites
+        let model = Monitor(metrics: LiveMetrics(current: system), defaults: prefs)
+        model.selectedSiteID = sites[1].id // 选中中间分段 海外
         model.readings = [
-            .gateway: .active("192.0.2.1", Measurement(avg: 3, jitter: 0.6, loss: 0)),
-            .direct: .active("223.5.5.5", Measurement(avg: 14, jitter: 1.8, loss: 0)),
-            .proxy: .active("proxy.example.org:8080", Measurement(avg: 182, jitter: 12, loss: 0))
+            SiteReading(site: sites[0], target: "直连 · connect.rom.miui.com", measurement: Measurement(avg: 14, jitter: 1.8, loss: 0, disconnected: false, severity: .healthy)),
+            SiteReading(site: sites[1], target: "直连 · detectportal.firefox.com", measurement: Measurement(avg: 198, jitter: 12, loss: 0, disconnected: false, severity: .healthy)),
+            SiteReading(site: sites[2], target: "proxy.example.org:8080 · www.gstatic.com", measurement: Measurement(avg: 182, jitter: 12, loss: 0, disconnected: false, severity: .healthy))
         ]
         let end = Date(timeIntervalSince1970: 1_798_467_000)
         model.end = end
         model.buckets = (0..<60).map { index in
-            let average = 14 + 5 * sin(Double(index) / 4) + (index == 41 ? 38 : 0)
+            let average = 180 + 20 * sin(Double(index) / 4) + (index == 41 ? 110 : 0)
+            let peak = index == 41 ? 878 : average + 18
             return Bucket(
-                date: end.addingTimeInterval(Double(index - 60) * 15), average: average, maximum: average + 6,
+                date: end.addingTimeInterval(Double(index - 60) * 15), average: average, maximum: peak,
                 loss: index == 41 ? 40 : 0, samples: 5, responses: index == 41 ? 3 : 5
             )
         }
@@ -254,12 +267,28 @@ final class PopoverContrastTests: XCTestCase {
     func testRenderedBadgeContrast() throws {
         var warning = SystemMetrics()
         warning.systemAlert = .cpuSustained(98)
-        let healthy: Samples = [.direct: .active("223.5.5.5", Measurement(avg: 14, jitter: 1, loss: 0))]
-        let cases: [(String, Samples, SystemMetrics, BadgeStyle)] = [
+        let sites = ProbeSite.defaultSites
+        let healthy: [SiteReading] = [
+            SiteReading(site: sites[0], target: sites[0].url, measurement: Measurement(avg: 14, jitter: 1, loss: 0, disconnected: false, severity: .healthy)),
+            SiteReading(site: sites[1], target: sites[1].url, measurement: Measurement(avg: 210, jitter: 4, loss: 0, disconnected: false, severity: .healthy)),
+            SiteReading(site: sites[2], target: sites[2].url, measurement: Measurement(avg: 180, jitter: 3, loss: 0, disconnected: false, severity: .healthy))
+        ]
+        let allDown: [SiteReading] = sites.map {
+            SiteReading(site: $0, target: $0.url, measurement: Measurement())
+        }
+        let firstTickAllFailed: [SiteReading] = sites.map {
+            SiteReading(
+                site: $0,
+                target: $0.url,
+                measurement: Measurement(avg: nil, max: nil, jitter: nil, loss: 100, disconnected: false, severity: .healthy)
+            )
+        }
+        let cases: [(String, [SiteReading], SystemMetrics, BadgeStyle)] = [
             ("healthy", healthy, SystemMetrics(), .healthy),
             ("warning", healthy, warning, .warning),
-            ("critical", [.direct: .active("223.5.5.5", Measurement())], SystemMetrics(), .critical),
-            ("pending", [:], SystemMetrics(), .pending)
+            ("critical", allDown, SystemMetrics(), .critical),
+            ("pending", [], SystemMetrics(), .pending),
+            ("pending-first-tick-failed", firstTickAllFailed, SystemMetrics(), .pending)
         ]
         for scheme in Self.schemes {
             for (name, readings, system, style) in cases {
@@ -319,18 +348,25 @@ final class PopoverContrastTests: XCTestCase {
     func testRenderedLayerStatusContrast() throws {
         // 三个分段等宽：内容区 28…688px，间距 12px。
         let tabs = [28..<240, 252..<464, 476..<688]
-        func latency(_ value: Double) -> Reading { .active("223.5.5.5", Measurement(avg: value, jitter: 2, loss: 0)) }
-        let disconnected = Reading.active("223.5.5.5", Measurement())
-        let cases: [(name: String, direct: Reading, proxy: Reading, tones: [Tone])] = [
-            ("正常", latency(14), latency(182), [Palette.secondaryText, Palette.selectedText, Palette.secondaryText]),
-            ("选中告警", latency(350), disconnected, [Palette.secondaryText, Palette.orangeText, Palette.redText]),
-            ("选中断开", disconnected, latency(950), [Palette.secondaryText, Palette.redText, Palette.orangeText])
+        let sites = ProbeSite.defaultSites
+        func ok(_ site: ProbeSite, _ value: Double) -> SiteReading {
+            SiteReading(site: site, target: site.url, measurement: Measurement(avg: value, jitter: 2, loss: 0, disconnected: false, severity: .healthy))
+        }
+        func warn(_ site: ProbeSite, _ value: Double) -> SiteReading {
+            SiteReading(site: site, target: site.url, measurement: Measurement(avg: value, jitter: 15, loss: 13.3, disconnected: false, severity: .warning))
+        }
+        func down(_ site: ProbeSite) -> SiteReading {
+            SiteReading(site: site, target: site.url, measurement: Measurement())
+        }
+        let cases: [(name: String, gh: SiteReading, gg: SiteReading, tones: [Tone])] = [
+            ("正常", ok(sites[1], 215), ok(sites[2], 182), [Palette.secondaryText, Palette.selectedText, Palette.secondaryText]),
+            ("选中告警", warn(sites[1], 560), down(sites[2]), [Palette.secondaryText, Palette.orangeText, Palette.redText]),
+            ("选中断开", down(sites[1]), warn(sites[2], 620), [Palette.secondaryText, Palette.redText, Palette.orangeText])
         ]
         for scheme in Self.schemes {
             for item in cases {
                 let model = sampleModel()
-                model.readings[.direct] = item.direct
-                model.readings[.proxy] = item.proxy
+                model.readings = [ok(sites[0], 14), item.gh, item.gg]
                 let bitmap = try render(PopoverView(model: model), scheme.appearance)
                 let fill = over(value(Palette.selectedFill, scheme.isDark), [0, 0, 0])
                 // 「宽带」左内边距内没有文字，首段连续的选中底色即分段行。
@@ -356,46 +392,77 @@ final class PopoverContrastTests: XCTestCase {
         }
     }
 
-    /// 只覆盖自绘标签、分段与输入框；`.borderedProminent`、复选框和禁用态等系统原生控件外观由系统决定，不在此断言。
-    func testRenderedSettingsContrast() throws {
-        func useManualProxy(host: String) {
-            var arguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
-            arguments.merge([
-                "proxyMode": ProxyChoice.manual.rawValue, "proxyHost": host, "proxyPort": "8080"
-            ]) { $1 }
-            UserDefaults.standard.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
+    private func scrollToBottomIfNeeded(_ root: NSView, naturalHeight: CGFloat) throws {
+        // 先触发一次离屏渲染让 SwiftUI ScrollView 物化内部视图与高度偏好，再按真实内容高度滚到底部
+        _ = try snapshot(root)
+        let targetDocHeight = max(naturalHeight, root.bounds.height)
+        func visit(_ node: NSView) {
+            if let scrollView = node as? NSScrollView,
+               scrollView.bounds.height >= 400,
+               let docView = scrollView.documentView {
+                if docView.bounds.height < targetDocHeight {
+                    docView.frame.size = NSSize(width: scrollView.contentView.bounds.width, height: targetDocHeight)
+                }
+                docView.layoutSubtreeIfNeeded()
+                let maxY = max(0, docView.bounds.height - scrollView.contentView.bounds.height)
+                if maxY > 0 {
+                    let target = scrollView.contentView.isFlipped ? NSPoint(x: 0, y: maxY) : .zero
+                    scrollView.contentView.scroll(to: target)
+                    scrollView.reflectScrolledClipView(scrollView.contentView)
+                }
+            }
+            node.subviews.forEach(visit)
         }
+        visit(root)
+        root.layoutSubtreeIfNeeded()
+    }
+
+    /// 只覆盖自绘标签、分段、站点列表与输入框；`.borderedProminent`、复选框和禁用态等系统原生控件外观由系统决定，不在此断言。
+    func testRenderedSettingsContrast() throws {
         for scheme in Self.schemes {
-            useManualProxy(host: "")
-            let view = host(PopoverView(model: sampleModel(), expanded: true), scheme.appearance)
+            let emptyProxyDefaults = makeDefaults(proxy: .manual, proxyHost: "")
+            let model = sampleModel(defaults: emptyProxyDefaults)
+            let view = host(PopoverView(model: model, expanded: true, initialEditorMode: .editing("cn-direct")), scheme.appearance)
+            try scrollToBottomIfNeeded(view, naturalHeight: model.measuredContentHeight)
             let bitmap = try snapshot(view)
-            var directMidY: CGFloat?
+            var siteNameMidY: CGFloat?
+            var proxyPortMidY: CGFloat?
             func visit(_ node: NSView) {
-                if let field = node as? NSTextField, field.stringValue == "223.5.5.5", field.isEditable {
-                    directMidY = field.convert(field.bounds, to: view).midY
+                if let field = node as? NSTextField, field.isEditable {
+                    if field.stringValue == "大陆" {
+                        siteNameMidY = field.convert(field.bounds, to: view).midY
+                    } else if field.stringValue == "8080" {
+                        proxyPortMidY = field.convert(field.bounds, to: view).midY
+                    }
                 }
                 node.subviews.forEach(visit)
             }
             visit(view)
-            let direct = try XCTUnwrap(directMidY)
-            // 行距 30pt；左列 24…78pt，右列 84…334pt，三等分分段宽 79.3pt、间距 6pt。
-            let regions: [(name: String, left: CGFloat, right: CGFloat, row: CGFloat)] = [
-                ("菜单栏标签", 24, 78, -30), ("直连目标标签", 24, 78, 0),
-                ("选中分段", 90, 157, -30), ("未选分段", 176, 242, -30),
-                ("输入框文字", 90, 250, 0), ("输入框提示", 90, 240, 60)
+            let siteNameY = try XCTUnwrap(siteNameMidY)
+            let proxyY = try XCTUnwrap(proxyPortMidY)
+            let regions: [(name: String, left: CGFloat, right: CGFloat, midY: CGFloat)] = [
+                ("菜单栏标签", 24, 78, siteNameY - 114),
+                ("选中分段", 90, 157, siteNameY - 114),
+                ("未选分段", 176, 242, siteNameY - 114),
+                ("站点名称输入框文字", 90, 180, siteNameY),
+                ("系统代理标签", 24, 78, proxyY - 28),
+                ("代理主机输入框提示", 90, 240, proxyY)
             ]
             for region in regions {
-                let mid = Int((direct + region.row) * 2)
+                let mid = Int(region.midY * 2)
                 let ratio = try textContrast(
                     bitmap, x: Int(region.left * 2)..<Int(region.right * 2), y: (mid - 14)..<(mid + 14)
                 )
                 XCTAssertGreaterThanOrEqual(ratio, 4.5, "\(scheme.name) \(region.name)")
             }
 
-            // 代理设置有效时，更新行位于设置卡最底行（距底 34pt）。
-            useManualProxy(host: "proxy.example.org")
-            let valid = try render(PopoverView(model: sampleModel(), expanded: true), scheme.appearance)
-            let mid = valid.height - 68
+            // 代理设置有效且滚动到底部时，更新行位于设置卡最底行（外底边距 10 + 卡片内边距 8 + 控件半高 11 = 29pt）。
+            let validDefaults = makeDefaults(proxy: .manual, proxyHost: "proxy.example.org")
+            let validModel = sampleModel(defaults: validDefaults)
+            let validView = host(PopoverView(model: validModel, expanded: true), scheme.appearance)
+            try scrollToBottomIfNeeded(validView, naturalHeight: validModel.measuredContentHeight)
+            let valid = try snapshot(validView)
+            let mid = valid.height - 58
             XCTAssertGreaterThanOrEqual(
                 try textContrast(valid, x: 168..<310, y: (mid - 14)..<(mid + 14)), 4.5, "\(scheme.name) 当前版本"
             )
@@ -404,17 +471,17 @@ final class PopoverContrastTests: XCTestCase {
 
     func testRenderedChartAxisContrast() throws {
         for scheme in Self.schemes {
-            // TrendsChart 是图表 + 摘要两个并列视图，图表固定 96pt 在上。
+            // TrendsChart 是图表 (96pt + 4pt 顶部留白 = 100pt) + 摘要两个并列视图。
             let chart = VStack(spacing: 0) { TrendsChart(model: sampleModel()) }
                 .frame(width: 330)
                 .background { PopoverBackdrop() }
             let bitmap = try render(chart, scheme.appearance)
             let base = rgb(bitmap.rgba(1, 1))
-            let plotBottom = 96 * 2
+            let plotBottom = 100 * 2
             let regions = [
-                ("左轴", 0..<24, 0..<plotBottom, Palette.blueText),
-                ("右轴", (bitmap.width - 40)..<bitmap.width, 0..<plotBottom, Palette.redText),
-                ("时间轴", 60..<(bitmap.width - 60), (plotBottom - 20)..<plotBottom, Palette.secondaryText)
+                ("左轴", 0..<52, 0..<plotBottom, Palette.blueText),
+                ("右轴", (bitmap.width - 44)..<bitmap.width, 0..<plotBottom, Palette.redText),
+                ("时间轴", 60..<(bitmap.width - 60), (plotBottom - 24)..<plotBottom, Palette.secondaryText)
             ]
             for (name, x, y, tone) in regions {
                 let wanted = over(value(tone, scheme.isDark), [0, 0, 0])

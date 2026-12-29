@@ -167,45 +167,270 @@ final class LiveMetrics: ObservableObject {
 }
 
 @MainActor
+enum PopoverSizeSync {
+    static func sync(controller: NSViewController, popover: NSPopover, preferredSize: CGSize? = nil) {
+        controller.view.layoutSubtreeIfNeeded()
+        let fitting = controller.view.fittingSize
+        let candidate = preferredSize ?? fitting
+        let rawTarget = (candidate.width > 0 && candidate.height > 0) ? candidate : fitting
+        guard rawTarget.width > 0, rawTarget.height > 0 else { return }
+        let target = CGSize(
+            width: rawTarget.width,
+            height: min(rawTarget.height, PopoverView.maxPopoverHeight)
+        )
+        if abs(controller.preferredContentSize.width - target.width) > 0.5
+            || abs(controller.preferredContentSize.height - target.height) > 0.5 {
+            controller.preferredContentSize = target
+        }
+        if abs(popover.contentSize.width - target.width) > 0.5
+            || abs(popover.contentSize.height - target.height) > 0.5 {
+            let wasAnimating = popover.animates
+            popover.animates = false
+            defer { popover.animates = wasAnimating }
+            popover.contentSize = target
+        }
+    }
+}
+
+@MainActor
 final class Monitor: ObservableObject {
+    private struct InFlightProbe {
+        let token: Int
+        let context: SiteContextKey
+        let generation: Int
+        let epoch: Int
+        let task: Task<Void, Never>
+    }
+
     let metrics: LiveMetrics
-    @Published var readings: Samples = [:]
+    let defaults: UserDefaults
+    @Published var sites: [ProbeSite]
+    @Published var readings: [SiteReading] = []
     @Published var busy = false
     @Published var historyError = false
     @Published var buckets: [Bucket] = []
     @Published var end = Date()
-    @Published var layer = Layer.direct { didSet { loadChart() } }
-    @Published var window = HistoryWindow.quarter { didSet { loadChart() } }
+    @Published var selectedSiteID: String {
+        didSet {
+            if oldValue != selectedSiteID, canQueryHistory {
+                loadChart()
+            }
+        }
+    }
+    @Published var window = HistoryWindow.quarter {
+        didSet {
+            if oldValue != window, canQueryHistory {
+                loadChart()
+            }
+        }
+    }
     @Published var updateState: UpdateUIState = .idle
     var visible = false
+    var measuredContentHeight: CGFloat = 0
     var onUpdate: (() -> Void)?
+    var onContentSizeChange: ((CGSize) -> Void)?
     var onCheckForUpdates: (() -> Void)?
     var onInstallUpdate: ((AvailableUpdate) -> Void)?
     var onOpenUpdateURL: ((URL) -> Void)?
-    private let prober = NetworkProber()
+    private let prober: NetworkProber
     private var history: HistoryStore?
+    private var isStarted = false
+    private var hasTriggeredProbe = false
+    private var probeTimer: Timer?
+    private var pruneTimer: Timer?
+    private var scheduleEpoch = 0
+    private var scheduleTask: Task<Void, Never>?
     private var chartRequest = 0
-    private var probeGeneration = 0
-    private var pendingManualRefresh = false
-    private var pendingWakeRefresh = false
-    private var hasRecordedInitial = false
-    private var lastRecordAt = Date.distantPast
+    private var nextTaskToken = 0
+    private var inFlightTasks: [String: InFlightProbe] = [:]
+    private var committedContexts: [String: SiteContextKey] = [:]
+    private var hasRecordedInitialBySite: Set<String> = []
+    private var lastRecordAtBySite: [String: Date] = [:]
 
-    init(metrics: LiveMetrics? = nil) { self.metrics = metrics ?? LiveMetrics() }
+    init(
+        metrics: LiveMetrics? = nil,
+        defaults: UserDefaults = .standard,
+        prober: NetworkProber = NetworkProber(),
+        history: HistoryStore? = nil
+    ) {
+        self.metrics = metrics ?? LiveMetrics()
+        self.defaults = defaults
+        self.prober = prober
+        self.history = history
+        let loaded = ProbeSiteStore.loadSites(defaults: defaults)
+        self.sites = loaded
+        self.readings = Self.placeholderReadings(for: loaded)
+        self.selectedSiteID = loaded.first(where: \.isEnabled)?.id ?? ProbeSite.defaultSites[0].id
+    }
+
+    private static func placeholderReadings(for sites: [ProbeSite]) -> [SiteReading] {
+        sites.filter(\.isEnabled).map {
+            SiteReading(site: $0, target: "探测中", measurement: nil)
+        }
+    }
+
+    private var canQueryHistory: Bool {
+        isStarted || visible || history != nil
+    }
+
+    var enabledSites: [ProbeSite] {
+        let active = sites.filter(\.isEnabled)
+        return active.isEmpty ? ProbeSite.defaultSites : active
+    }
+
+    var selectedSite: ProbeSite {
+        if let matched = sites.first(where: { $0.id == selectedSiteID && $0.isEnabled }) {
+            return matched
+        }
+        return enabledSites[0]
+    }
+
+    func reading(for siteID: String) -> SiteReading? {
+        readings.first(where: { $0.site.id == siteID })
+    }
+
+    private func currentProxyMode() -> ProxyMode {
+        let choice = ProxyChoice(rawValue: defaults.string(forKey: "proxyMode") ?? "") ?? .systemAuto
+        return switch choice {
+        case .systemAuto: .systemAuto
+        case .disabled: .disabled
+        case .manual: .manual(defaults.string(forKey: "proxyHost") ?? "", defaults.integer(forKey: "proxyPort"))
+        }
+    }
+
+    private func cancelInFlightNotMatching(sites updated: [ProbeSite], proxy: ProxyMode? = nil) {
+        for (siteID, entry) in Array(inFlightTasks) {
+            let stillMatches: Bool
+            if let site = updated.first(where: { $0.id == siteID && $0.isEnabled }),
+               site.url == entry.context.url,
+               site.routePolicy == entry.context.routePolicy {
+                if let proxy, site.routePolicy == .proxy {
+                    switch (proxy, entry.context.proxyConfiguration) {
+                    case (.disabled, .direct):
+                        stillMatches = true
+                    case (.manual(let rawHost, let port), .httpProxy(let h, let p)):
+                        stillMatches = rawHost.trimmingCharacters(in: .whitespacesAndNewlines) == h && port == p
+                    case (.manual, .invalidManual):
+                        stillMatches = !NetworkProber.validProxySettings(
+                            manual: true,
+                            host: defaults.string(forKey: "proxyHost") ?? "",
+                            port: String(defaults.integer(forKey: "proxyPort"))
+                        )
+                    case (.systemAuto, .systemDefault), (.systemAuto, .httpProxy), (.systemAuto, .socksProxy):
+                        stillMatches = true
+                    default:
+                        stillMatches = false
+                    }
+                } else {
+                    stillMatches = true
+                }
+            } else {
+                stillMatches = false
+            }
+
+            if !stillMatches {
+                entry.task.cancel()
+                inFlightTasks.removeValue(forKey: siteID)
+                hasRecordedInitialBySite.remove(siteID)
+                lastRecordAtBySite.removeValue(forKey: siteID)
+            }
+        }
+        busy = !inFlightTasks.isEmpty
+    }
+
+    @discardableResult
+    private func pruneReadingsToMatch(sites updated: [ProbeSite]) -> Bool {
+        let enabledIDs = Set(updated.filter(\.isEnabled).map(\.id))
+        committedContexts = committedContexts.filter { enabledIDs.contains($0.key) }
+        hasRecordedInitialBySite = hasRecordedInitialBySite.filter { enabledIDs.contains($0) }
+        lastRecordAtBySite = lastRecordAtBySite.filter { enabledIDs.contains($0.key) }
+
+        var nextReadings: [SiteReading] = []
+        nextReadings.reserveCapacity(updated.count)
+        for site in updated where site.isEnabled {
+            if let existing = readings.first(where: { $0.site.id == site.id }),
+               existing.site.isEnabled,
+               existing.site.url == site.url,
+               existing.site.routePolicy == site.routePolicy {
+                nextReadings.append(SiteReading(
+                    site: site,
+                    target: existing.target,
+                    measurement: existing.measurement
+                ))
+            } else {
+                committedContexts.removeValue(forKey: site.id)
+                hasRecordedInitialBySite.remove(site.id)
+                lastRecordAtBySite.removeValue(forKey: site.id)
+                nextReadings.append(SiteReading(site: site, target: "探测中", measurement: nil))
+            }
+        }
+        let changed = nextReadings != readings
+        if changed {
+            readings = nextReadings
+        }
+        return changed
+    }
+
+    private func upsertReading(_ reading: SiteReading) {
+        var byID: [String: SiteReading] = Dictionary(
+            uniqueKeysWithValues: readings.map { ($0.site.id, $0) }
+        )
+        byID[reading.site.id] = reading
+        readings = sites.filter(\.isEnabled).map { site in
+            byID[site.id] ?? SiteReading(site: site, target: "探测中", measurement: nil)
+        }
+    }
+
+    func applyUpdatedSites(_ updated: [ProbeSite]) {
+        sites = updated
+        cancelInFlightNotMatching(sites: updated, proxy: currentProxyMode())
+        pruneReadingsToMatch(sites: updated)
+        if !updated.contains(where: { $0.id == selectedSiteID && $0.isEnabled }) {
+            selectedSiteID = enabledSites[0].id
+        } else if canQueryHistory {
+            loadChart()
+        }
+        onUpdate?()
+        if isStarted || hasTriggeredProbe {
+            scheduleProbes(manual: false, wake: false)
+        }
+    }
 
     func start() {
+        stop()
+        isStarted = true
+        sites = ProbeSiteStore.loadSites(defaults: defaults)
+        if !sites.contains(where: { $0.id == selectedSiteID && $0.isEnabled }) {
+            selectedSiteID = enabledSites[0].id
+        }
         do { _ = try ensureHistory() } catch { historyFailure("open", error) }
         refresh()
-        repeatEvery(3) { self.refresh() }
-        repeatEvery(3600) {
+        probeTimer = repeatEvery(NetworkProber.probeIntervalSeconds) { self.refresh() }
+        pruneTimer = repeatEvery(3600) {
             Task {
                 do { try await self.history?.prune() } catch { self.historyFailure("prune", error) }
             }
         }
     }
 
+    func stop() {
+        isStarted = false
+        hasTriggeredProbe = false
+        scheduleEpoch &+= 1
+        probeTimer?.invalidate()
+        probeTimer = nil
+        pruneTimer?.invalidate()
+        pruneTimer = nil
+        scheduleTask?.cancel()
+        scheduleTask = nil
+        for (_, entry) in inFlightTasks {
+            entry.task.cancel()
+        }
+        inFlightTasks.removeAll()
+        busy = false
+    }
+
     func handleWake() {
-        probeGeneration &+= 1
         metrics.resetAfterWake()
         refresh(manual: true, wake: true)
     }
@@ -217,87 +442,250 @@ final class Monitor: ObservableObject {
         return store
     }
 
-    func repeatEvery(_ interval: Double, action: @escaping @MainActor () -> Void) {
+    @discardableResult
+    func repeatEvery(_ interval: Double, action: @escaping @MainActor () -> Void) -> Timer {
         let timer = Timer(timeInterval: interval, repeats: true) { _ in
             Task { @MainActor in action() }
         }
         timer.fireDate = Date().addingTimeInterval(interval)
         timer.tolerance = interval * 0.05
         RunLoop.main.add(timer, forMode: .common)
+        return timer
     }
 
     func refresh(manual: Bool = false, wake: Bool = false) {
-        guard !busy else {
-            if wake { pendingWakeRefresh = true }
-            else if manual { pendingManualRefresh = true }
-            return
+        scheduleProbes(manual: manual, wake: wake)
+    }
+
+    private func scheduleProbes(manual: Bool, wake: Bool) {
+        hasTriggeredProbe = true
+
+        let activeSites = ProbeSiteStore.loadSites(defaults: defaults)
+        if sites != activeSites {
+            sites = activeSites
+            if !activeSites.contains(where: { $0.id == selectedSiteID && $0.isEnabled }) {
+                selectedSiteID = enabledSites[0].id
+            }
         }
-        busy = true
-        let prefs = UserDefaults.standard
-        let choice = ProxyChoice(rawValue: prefs.string(forKey: "proxyMode") ?? "") ?? .systemAuto
-        let proxy: ProxyMode = switch choice {
-        case .systemAuto: .systemAuto
-        case .disabled: .disabled
-        case .manual: .manual(prefs.string(forKey: "proxyHost") ?? "", prefs.integer(forKey: "proxyPort"))
+        let proxy = currentProxyMode()
+
+        if wake {
+            for (_, entry) in inFlightTasks {
+                entry.task.cancel()
+            }
+            inFlightTasks.removeAll()
+            committedContexts.removeAll()
+            hasRecordedInitialBySite.removeAll()
+            lastRecordAtBySite.removeAll()
+            readings = Self.placeholderReadings(for: activeSites)
+            onUpdate?()
+        } else if manual {
+            for (_, entry) in inFlightTasks {
+                entry.task.cancel()
+            }
+            inFlightTasks.removeAll()
+            if pruneReadingsToMatch(sites: activeSites) {
+                onUpdate?()
+            }
+        } else {
+            cancelInFlightNotMatching(sites: activeSites, proxy: proxy)
+            if pruneReadingsToMatch(sites: activeSites) {
+                onUpdate?()
+            }
         }
-        let direct = prefs.string(forKey: "directHost") ?? NetworkProber.defaultHost
-        let url = prefs.string(forKey: "probeURL") ?? NetworkProber.defaultURL
-        let generation = probeGeneration
-        let startedAt = Date()
-        Task {
-            let sampled = await prober.probe(
-                direct: direct,
+        busy = !inFlightTasks.isEmpty
+
+        scheduleTask?.cancel()
+        let capturedScheduleEpoch = scheduleEpoch
+        scheduleTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled, self.scheduleEpoch == capturedScheduleEpoch else { return }
+            let prepared = await self.prober.prepareTick(
+                sites: activeSites,
                 proxy: proxy,
-                url: url,
-                refresh: manual || wake,
+                forceRestartAll: manual || wake,
                 wake: wake
             )
-            let now = Date()
-            if NetworkProber.isProbeInterruptedBySleep(
-                generation: generation,
-                currentGeneration: probeGeneration,
-                wake: wake,
-                startedAt: startedAt,
-                now: now
-            ) {
-                await prober.discardPendingInterval()
-                busy = false
-                pendingWakeRefresh = false
-                pendingManualRefresh = false
-                refresh(manual: true, wake: true)
-                return
+            guard !Task.isCancelled, self.scheduleEpoch == capturedScheduleEpoch else { return }
+            if prepared.didResetForWakeOrGap {
+                for (_, entry) in self.inFlightTasks {
+                    entry.task.cancel()
+                }
+                self.inFlightTasks.removeAll()
+                self.committedContexts.removeAll()
+                self.hasRecordedInitialBySite.removeAll()
+                self.lastRecordAtBySite.removeAll()
+                self.readings = Self.placeholderReadings(for: self.sites)
+                self.onUpdate?()
             }
-            readings = sampled
-            onUpdate?()
-            let shouldRecord = NetworkProber.shouldRecordHistory(
-                manual: manual,
-                wake: wake,
-                hasRecordedInitial: hasRecordedInitial,
-                now: now,
-                lastRecordAt: lastRecordAt
-            )
-            if shouldRecord {
-                hasRecordedInitial = true
-                lastRecordAt = now
-                let drained = await prober.drainIntervalReadings()
-                let payload = drained.isEmpty ? readings : drained
-                do {
-                    let store = try ensureHistory()
-                    try await store.record(payload, at: now)
-                } catch {
-                    historyFailure(history == nil ? "open" : "record", error)
+
+            // 清理与最新代次/配置签名不一致的旧在途任务
+            for (siteID, entry) in Array(self.inFlightTasks) {
+                if !prepared.activeSiteIDs.contains(siteID)
+                    || entry.epoch != prepared.epoch
+                    || entry.generation != prepared.generations[siteID]
+                    || entry.context != prepared.contexts[siteID] {
+                    entry.task.cancel()
+                    self.inFlightTasks.removeValue(forKey: siteID)
                 }
             }
-            busy = false
-            if visible && shouldRecord { loadChart() }
-            if pendingWakeRefresh {
-                pendingWakeRefresh = false
-                pendingManualRefresh = false
-                refresh(manual: true, wake: true)
-            } else if pendingManualRefresh {
-                pendingManualRefresh = false
-                refresh(manual: true)
+
+            // 按站点同步 committedContexts：一旦完整配置签名（含 .systemAuto 底层 HTTP/SOCKS 变更）与先前不一致，
+            // 立即将该站读数重置为「探测中」占位并清空首条落库标记，随后触发 onUpdate?()
+            self.committedContexts = self.committedContexts.filter { prepared.activeSiteIDs.contains($0.key) }
+            self.hasRecordedInitialBySite = self.hasRecordedInitialBySite.filter { prepared.activeSiteIDs.contains($0) }
+            self.lastRecordAtBySite = self.lastRecordAtBySite.filter { prepared.activeSiteIDs.contains($0.key) }
+
+            let existingByID = Dictionary(uniqueKeysWithValues: self.readings.map { ($0.site.id, $0) })
+            var nextReadings: [SiteReading] = []
+            var didResetAnySiteContext = false
+            for site in self.sites where site.isEnabled {
+                if let latestCtx = prepared.contexts[site.id],
+                   site.url == latestCtx.url,
+                   site.routePolicy == latestCtx.routePolicy {
+                    if self.committedContexts[site.id] != latestCtx {
+                        if self.committedContexts[site.id] != nil || existingByID[site.id]?.measurement != nil {
+                            didResetAnySiteContext = true
+                        }
+                        self.committedContexts[site.id] = latestCtx
+                        self.hasRecordedInitialBySite.remove(site.id)
+                        self.lastRecordAtBySite.removeValue(forKey: site.id)
+                        nextReadings.append(SiteReading(site: site, target: "探测中", measurement: nil))
+                    } else if let existing = existingByID[site.id] {
+                        nextReadings.append(SiteReading(
+                            site: site,
+                            target: existing.target,
+                            measurement: existing.measurement
+                        ))
+                    } else {
+                        nextReadings.append(SiteReading(site: site, target: "探测中", measurement: nil))
+                    }
+                } else {
+                    nextReadings.append(SiteReading(site: site, target: "探测中", measurement: nil))
+                }
             }
+            if nextReadings != self.readings || didResetAnySiteContext {
+                self.readings = nextReadings
+                self.onUpdate?()
+            }
+
+            for dispatch in prepared.dispatches {
+                guard self.currentProxyMode() == proxy,
+                      let currentSite = self.sites.first(where: { $0.id == dispatch.site.id && $0.isEnabled }),
+                      currentSite.url == dispatch.context.url,
+                      currentSite.routePolicy == dispatch.context.routePolicy else {
+                    continue
+                }
+                if let existing = self.inFlightTasks[dispatch.site.id],
+                   existing.epoch == dispatch.epoch,
+                   existing.generation == dispatch.generation,
+                   existing.context == dispatch.context {
+                    // 慢站上一拍同代次探测仍在途：仅跳过该慢站自己的重叠拍，绝不阻塞其他快站
+                    continue
+                }
+
+                self.nextTaskToken &+= 1
+                let token = self.nextTaskToken
+                let startedAt = Date()
+                let forceRecord = manual || wake
+                let siteTask = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let report = await self.prober.runSingleProbe(dispatch)
+                    guard !Task.isCancelled, self.scheduleEpoch == capturedScheduleEpoch else { return }
+                    guard self.inFlightTasks[dispatch.site.id]?.token == token,
+                          self.currentProxyMode() == proxy,
+                          let activeSite = self.sites.first(where: { $0.id == dispatch.site.id && $0.isEnabled }),
+                          activeSite.url == dispatch.context.url,
+                          activeSite.routePolicy == dispatch.context.routePolicy else {
+                        if self.inFlightTasks[dispatch.site.id]?.token == token {
+                            self.inFlightTasks.removeValue(forKey: dispatch.site.id)
+                            self.busy = !self.inFlightTasks.isEmpty
+                        }
+                        return
+                    }
+
+                    let now = Date()
+                    let shouldRecord = NetworkProber.shouldRecordHistory(
+                        manual: forceRecord,
+                        wake: wake,
+                        hasRecordedInitial: self.hasRecordedInitialBySite.contains(dispatch.site.id),
+                        now: now,
+                        lastRecordAt: self.lastRecordAtBySite[dispatch.site.id] ?? .distantPast
+                    )
+
+                    let commitResult = await self.prober.commitSiteProbe(
+                        dispatch,
+                        report: report,
+                        startedAt: startedAt,
+                        wake: wake,
+                        shouldDrainHistory: shouldRecord
+                    )
+                    let stillOwned = (self.inFlightTasks[dispatch.site.id]?.token == token)
+                    if stillOwned {
+                        self.inFlightTasks.removeValue(forKey: dispatch.site.id)
+                        self.busy = !self.inFlightTasks.isEmpty
+                    }
+                    guard !Task.isCancelled, self.scheduleEpoch == capturedScheduleEpoch else { return }
+
+                    switch commitResult {
+                    case .interruptedBySleep:
+                        guard stillOwned else { return }
+                        self.refresh(manual: true, wake: true)
+                    case .stale:
+                        guard stillOwned else { return }
+                        self.committedContexts.removeValue(forKey: dispatch.site.id)
+                        self.hasRecordedInitialBySite.remove(dispatch.site.id)
+                        self.lastRecordAtBySite.removeValue(forKey: dispatch.site.id)
+                        if let latestSite = self.sites.first(where: { $0.id == dispatch.site.id && $0.isEnabled }) {
+                            let previous = self.reading(for: dispatch.site.id)
+                            let placeholder = SiteReading(site: latestSite, target: "探测中", measurement: nil)
+                            self.upsertReading(placeholder)
+                            if previous != placeholder {
+                                self.onUpdate?()
+                            }
+                        }
+                        return
+                    case .committed(let liveReading, let historyReading):
+                        guard stillOwned,
+                              self.currentProxyMode() == proxy,
+                              self.committedContexts[dispatch.site.id] == dispatch.context,
+                              let latestSite = self.sites.first(where: { $0.id == dispatch.site.id && $0.isEnabled }),
+                              latestSite.url == dispatch.context.url,
+                              latestSite.routePolicy == dispatch.context.routePolicy else {
+                            return
+                        }
+                        let mergedReading = SiteReading(
+                            site: latestSite,
+                            target: liveReading.target,
+                            measurement: liveReading.measurement
+                        )
+                        self.upsertReading(mergedReading)
+                        self.onUpdate?()
+
+                        if shouldRecord, let historyReading {
+                            self.hasRecordedInitialBySite.insert(dispatch.site.id)
+                            self.lastRecordAtBySite[dispatch.site.id] = now
+                            do {
+                                let store = try self.ensureHistory()
+                                try await store.record([historyReading], at: now)
+                                if self.visible && self.selectedSite.id == dispatch.site.id {
+                                    self.loadChart()
+                                }
+                            } catch {
+                                self.historyFailure(self.history == nil ? "open" : "record", error)
+                            }
+                        }
+                    }
+                }
+
+                self.inFlightTasks[dispatch.site.id] = InFlightProbe(
+                    token: token,
+                    context: dispatch.context,
+                    generation: dispatch.generation,
+                    epoch: dispatch.epoch,
+                    task: siteTask
+                )
+            }
+            self.busy = !self.inFlightTasks.isEmpty
         }
     }
 
@@ -310,11 +698,13 @@ final class Monitor: ObservableObject {
     func loadChart() {
         chartRequest += 1
         let request = chartRequest
+        let slot = selectedSite.storageSlot
+        let targetWindow = window
         let now = Date()
         Task {
             do {
                 let store = try ensureHistory()
-                let data = try await store.buckets(layer: layer, window: window, now: now)
+                let data = try await store.buckets(slot: slot, window: targetWindow, now: now)
                 guard chartRequest == request else { return }
                 buckets = data
                 end = now
@@ -365,8 +755,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let controller = NSHostingController(rootView: PopoverView(model: monitor))
         controller.sizingOptions = [.preferredContentSize, .intrinsicContentSize]
         popover.contentViewController = controller
-        popover.contentSize = controller.view.fittingSize
+        PopoverSizeSync.sync(controller: controller, popover: popover)
         monitor.onUpdate = { [weak self] in self?.syncStatus() }
+        monitor.onContentSizeChange = { [weak self] size in self?.syncPopoverSize(preferred: size) }
         monitor.onCheckForUpdates = { [weak self] in self?.checkForUpdatesManually() }
         monitor.onInstallUpdate = { [weak self] update in self?.startSelfUpdate(update, fromModalAlert: false) }
         monitor.onOpenUpdateURL = { [weak self] url in self?.openValidatedReleaseURL(url) }
@@ -612,15 +1003,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         removePopoverMonitors()
         monitor.visible = true
         monitor.metrics.onPopoverOpened()
-        if let culprit = NetworkVerdict(monitor.readings, system: monitor.metrics.systemAlert).culprit,
-           monitor.layer != culprit {
-            monitor.layer = culprit
+        if let culpritID = NetworkVerdict(monitor.readings, system: nil).culpritSiteID,
+           monitor.selectedSiteID != culpritID {
+            monitor.selectedSiteID = culpritID
         } else {
             monitor.loadChart()
         }
+        syncPopoverSize()
         NSRunningApplication.current.activate(options: [.activateAllWindows])
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        syncPopoverSize()
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { [weak self] _ in
@@ -649,6 +1042,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if popover.isShown {
             popover.performClose(nil)
         }
+    }
+
+    private func syncPopoverSize(preferred: CGSize? = nil) {
+        guard let controller = popover.contentViewController else { return }
+        PopoverSizeSync.sync(controller: controller, popover: popover, preferredSize: preferred)
     }
 
     private func removePopoverMonitors() {

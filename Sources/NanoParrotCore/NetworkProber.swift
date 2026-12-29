@@ -1,8 +1,7 @@
 import Foundation
 import SystemConfiguration
-import Darwin
 
-public enum ProxyMode: Sendable {
+public enum ProxyMode: Sendable, Equatable {
     case systemAuto, manual(String, Int), disabled
 }
 
@@ -22,56 +21,155 @@ struct Endpoint: Equatable, Sendable {
     }
 
     var dictionary: [AnyHashable: Any] {
-        if socks { return ["SOCKSEnable": 1, "SOCKSProxy": host, "SOCKSPort": port] }
+        if socks {
+            return ["SOCKSEnable": 1, "SOCKSProxy": host, "SOCKSPort": port,
+                    "HTTPEnable": 0, "HTTPSEnable": 0, "ProxyAutoConfigEnable": 0]
+        }
         return ["HTTPEnable": 1, "HTTPProxy": host, "HTTPPort": port,
-                "HTTPSEnable": 1, "HTTPSProxy": host, "HTTPSPort": port]
+                "HTTPSEnable": 1, "HTTPSProxy": host, "HTTPSPort": port,
+                "SOCKSEnable": 0, "ProxyAutoConfigEnable": 0]
     }
 }
 
-struct SampleWindow {
-    let capacity: Int
-    private var samples: [Double?] = []
+public struct SiteHealthTracker: Sendable, Equatable {
+    private struct Entry: Sendable, Equatable {
+        var rtt: Double?
+        var resolvedOutageFailure: Bool
+    }
 
-    init(capacity: Int = 20) {
+    public let capacity: Int
+    public var latencyLimitMs: Double
+    private var entries: [Entry] = []
+    private var state: Severity = .healthy
+    private var latchedLossWarning = false
+    private var latchedLatencyWarning = false
+
+    public init(capacity: Int = 30, latencyLimitMs: Double = 500.0) {
         self.capacity = max(1, capacity)
+        self.latencyLimitMs = latencyLimitMs
     }
 
-    var isEmpty: Bool { samples.isEmpty }
+    public var samples: [Double?] { entries.map(\.rtt) }
+    public var isEmpty: Bool { entries.isEmpty }
 
-    mutating func reset() {
-        samples.removeAll(keepingCapacity: true)
+    public mutating func reset() {
+        entries.removeAll(keepingCapacity: true)
+        state = .healthy
+        latchedLossWarning = false
+        latchedLatencyWarning = false
     }
 
-    mutating func append(_ attempts: [Double?]) -> Measurement {
-        guard !attempts.isEmpty else { return current }
-        samples.append(contentsOf: attempts)
-        if samples.count > capacity {
-            samples.removeFirst(samples.count - capacity)
+    public mutating func append(_ attempts: [Double?]) -> Measurement {
+        for attempt in attempts {
+            step(attempt)
         }
         return current
     }
 
-    private var current: Measurement {
-        guard !samples.isEmpty else { return Measurement() }
-        let failed = samples.filter { $0 == nil }.count
-        let loss = 100 * Double(failed) / Double(samples.count)
-        let trailingFailures = samples.reversed().prefix(while: { $0 == nil }).count
-        let recentValid = Array(samples.compactMap { $0 }.suffix(5))
+    private mutating func step(_ attempt: Double?) {
+        entries.append(Entry(rtt: attempt, resolvedOutageFailure: false))
+        if entries.count > capacity {
+            entries.removeFirst(entries.count - capacity)
+        }
+
+        let total = entries.count
+        let valid = entries.compactMap(\.rtt)
+        let successes = valid.count
+        let allFailures = total - successes
+        let trailingFailures = entries.reversed().prefix(while: { $0.rtt == nil }).count
+
+        var trailingSuccessValues: [Double] = []
+        for item in entries.reversed() {
+            guard let value = item.rtt else { break }
+            trailingSuccessValues.append(value)
+        }
+        let trailingSuccesses = trailingSuccessValues.count
+        let trailingHealthyForLoss = trailingSuccessValues.prefix(while: { $0 < latencyLimitMs }).count
+        let trailingHealthyForLatency = trailingSuccessValues.prefix(while: { $0 < latencyLimitMs * 0.9 }).count
+
+        let enterCritical = trailingFailures >= 3 || (total >= 2 && successes == 0 && allFailures >= 2)
+        if enterCritical {
+            latchedLossWarning = true
+            state = .critical
+            return
+        }
+        if state == .critical && trailingSuccesses < 2 {
+            state = .critical
+            return
+        }
+
+        // 连续断流经 >= 3 次健康探测恢复后，将该段旧断流核销，不再被后续单次高延迟重新激活为随机丢包告警。
+        let prefixEnd = total - trailingSuccesses
+        let outageRun = entries[..<prefixEnd].reversed()
+            .prefix(while: { $0.rtt == nil && !$0.resolvedOutageFailure }).count
+        let wasOutage = outageRun >= 3 || (prefixEnd == outageRun && outageRun >= 2)
+        if wasOutage && trailingHealthyForLoss >= 3 {
+            for idx in (prefixEnd - outageRun)..<prefixEnd {
+                entries[idx].resolvedOutageFailure = true
+            }
+            let remainingUnresolved = entries.filter { $0.rtt == nil && !$0.resolvedOutageFailure }.count
+            let remainingUnresolvedLoss = 100.0 * Double(remainingUnresolved) / Double(total)
+            if remainingUnresolved < 2 || remainingUnresolvedLoss < 6.5 {
+                latchedLossWarning = false
+            }
+        }
+
+        if latchedLatencyWarning && trailingHealthyForLatency >= 3 {
+            latchedLatencyWarning = false
+        }
+
+        let recent5 = Array(valid.suffix(5))
+        let avg5 = recent5.isEmpty ? 0.0 : recent5.reduce(0, +) / Double(recent5.count)
+        let highLatencyTriggered = (attempt ?? 0) > latencyLimitMs
+            && recent5.count >= 2
+            && avg5 > latencyLimitMs
+            && recent5.filter({ $0 > latencyLimitMs }).count >= 2
+
+        let spikeThreshold = latencyLimitMs * 1.5
+        let severeSpikeTriggered = (attempt ?? 0) >= spikeThreshold
+            && entries.suffix(10).compactMap(\.rtt).filter({ $0 >= spikeThreshold }).count >= 2
+
+        if highLatencyTriggered || severeSpikeTriggered {
+            latchedLatencyWarning = true
+        }
+
+        if latchedLossWarning && trailingHealthyForLoss >= 10 {
+            latchedLossWarning = false
+        }
+
+        let unresolvedFailures = entries.filter { $0.rtt == nil && !$0.resolvedOutageFailure }.count
+        let unresolvedLoss = 100.0 * Double(unresolvedFailures) / Double(total)
+        if attempt == nil && unresolvedFailures >= 2 && unresolvedLoss >= 6.5 {
+            latchedLossWarning = true
+        }
+
+        state = (latchedLossWarning || latchedLatencyWarning) ? .warning : .healthy
+    }
+
+    public var current: Measurement {
+        guard !entries.isEmpty else { return Measurement() }
+        let failed = entries.filter { $0.rtt == nil }.count
+        let loss = 100.0 * Double(failed) / Double(entries.count)
+        let recentValid = Array(entries.compactMap(\.rtt).suffix(5))
+        let isDown = state == .critical
         guard !recentValid.isEmpty else {
-            return Measurement(loss: loss, disconnected: true)
+            return Measurement(avg: nil, max: nil, jitter: nil, loss: loss, disconnected: isDown, severity: state)
         }
         let avg = recentValid.reduce(0, +) / Double(recentValid.count)
         let variance = recentValid.reduce(0) { $0 + ($1 - avg) * ($1 - avg) } / Double(recentValid.count)
+        let peak = entries.suffix(10).compactMap(\.rtt).max() ?? recentValid.max()
         return Measurement(
             avg: avg,
+            max: peak,
             jitter: sqrt(variance),
             loss: loss,
-            disconnected: loss == 100 || trailingFailures >= 3
+            disconnected: isDown,
+            severity: state
         )
     }
 }
 
-struct IntervalBuffer {
+struct IntervalBuffer: Sendable {
     private var samples: [Double?] = []
 
     var isEmpty: Bool { samples.isEmpty }
@@ -84,96 +182,382 @@ struct IntervalBuffer {
         samples.append(contentsOf: attempts)
     }
 
-    mutating func drain() -> Measurement? {
+    mutating func drain(fallbackSeverity: Severity = .healthy) -> Measurement? {
         guard !samples.isEmpty else { return nil }
         defer { samples.removeAll(keepingCapacity: true) }
         let failed = samples.filter { $0 == nil }.count
-        let loss = 100 * Double(failed) / Double(samples.count)
+        let loss = 100.0 * Double(failed) / Double(samples.count)
         let valid = samples.compactMap { $0 }
         guard !valid.isEmpty else {
-            return Measurement(loss: loss, disconnected: true)
+            return Measurement(avg: nil, max: nil, jitter: nil, loss: loss, disconnected: true, severity: .critical)
         }
         let avg = valid.reduce(0, +) / Double(valid.count)
         let variance = valid.reduce(0) { $0 + ($1 - avg) * ($1 - avg) } / Double(valid.count)
-        return Measurement(avg: avg, jitter: sqrt(variance), loss: loss, disconnected: loss == 100)
+        return Measurement(
+            avg: avg,
+            max: valid.max(),
+            jitter: sqrt(variance),
+            loss: loss,
+            disconnected: false,
+            severity: fallbackSeverity
+        )
     }
 }
 
-struct ProxyTransactionTiming: Sendable, Equatable {
-    let requestStart: Date?
-    let responseStart: Date?
-    let responseEnd: Date?
+public struct ProbeTransactionTiming: Sendable, Equatable {
+    public let fetchStart: Date?
+    public let requestStart: Date?
+    public let responseStart: Date?
+    public let responseEnd: Date?
+    public let isProxyConnection: Bool
+
+    public init(
+        fetchStart: Date?,
+        requestStart: Date? = nil,
+        responseStart: Date?,
+        responseEnd: Date?,
+        isProxyConnection: Bool = false
+    ) {
+        self.fetchStart = fetchStart
+        self.requestStart = requestStart
+        self.responseStart = responseStart
+        self.responseEnd = responseEnd
+        self.isProxyConnection = isProxyConnection
+    }
 }
 
-private final class ProxyMetricsCollector: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    private let lock = NSLock()
-    private var timings: [ProxyTransactionTiming] = []
+public enum ProbeProxyConfiguration: Sendable, Equatable {
+    case direct
+    case systemDefault
+    case httpProxy(host: String, port: Int)
+    case socksProxy(host: String, port: Int)
+    case invalidManual
 
-    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+    public var connectionProxyDictionary: [AnyHashable: Any]? {
+        switch self {
+        case .direct:
+            return NetworkProber.directProxyDictionary
+        case .systemDefault, .invalidManual:
+            return nil
+        case .httpProxy(let host, let port):
+            return Endpoint(host: host, port: port, socks: false).dictionary
+        case .socksProxy(let host, let port):
+            return Endpoint(host: host, port: port, socks: true).dictionary
+        }
+    }
+}
+
+public struct SiteContextKey: Sendable, Equatable {
+    public let siteID: String
+    public let url: String
+    public let routePolicy: ProbeRoutePolicy
+    public let proxyConfiguration: ProbeProxyConfiguration
+
+    public init(
+        siteID: String,
+        url: String,
+        routePolicy: ProbeRoutePolicy,
+        proxyConfiguration: ProbeProxyConfiguration
+    ) {
+        self.siteID = siteID
+        self.url = url
+        self.routePolicy = routePolicy
+        self.proxyConfiguration = proxyConfiguration
+    }
+}
+
+public struct HTTPProbePlan: Sendable, Equatable {
+    public let site: ProbeSite
+    public let url: URL
+    public let targetDescription: String
+    public let proxyConfiguration: ProbeProxyConfiguration
+    public let timeoutSeconds: TimeInterval
+    public let invalidReason: String?
+    public let preferGETRange: Bool
+
+    public var proxyDictionary: [AnyHashable: Any]? {
+        proxyConfiguration.connectionProxyDictionary
+    }
+
+    public init(
+        site: ProbeSite,
+        url: URL,
+        targetDescription: String,
+        proxyConfiguration: ProbeProxyConfiguration,
+        timeoutSeconds: TimeInterval = NetworkProber.probeTimeoutSeconds,
+        invalidReason: String? = nil,
+        preferGETRange: Bool = false
+    ) {
+        self.site = site
+        self.url = url
+        self.targetDescription = targetDescription
+        self.proxyConfiguration = proxyConfiguration
+        self.timeoutSeconds = timeoutSeconds
+        self.invalidReason = invalidReason
+        self.preferGETRange = preferGETRange
+    }
+}
+
+public struct HTTPProbeReport: Sendable, Equatable {
+    public let rttMs: Double?
+    public let isProxyConnection: Bool
+    public let statusCode: Int?
+    public let usedGETFallback: Bool
+
+    public init(
+        rttMs: Double?,
+        isProxyConnection: Bool,
+        statusCode: Int? = nil,
+        usedGETFallback: Bool = false
+    ) {
+        self.rttMs = rttMs
+        self.isProxyConnection = isProxyConnection
+        self.statusCode = statusCode
+        self.usedGETFallback = usedGETFallback
+    }
+}
+
+public struct PreparedSiteProbe: Sendable, Equatable {
+    public let site: ProbeSite
+    public let plan: HTTPProbePlan
+    public let proxyMode: ProxyMode
+    public let context: SiteContextKey
+    public let generation: Int
+    public let epoch: Int
+}
+
+public struct PreparedProbeTick: Sendable {
+    public let epoch: Int
+    public let activeSiteIDs: Set<String>
+    public let contexts: [String: SiteContextKey]
+    public let generations: [String: Int]
+    public let dispatches: [PreparedSiteProbe]
+    public let didResetForWakeOrGap: Bool
+}
+
+public enum SiteCommitResult: Sendable {
+    case committed(live: SiteReading, drainedForHistory: SiteReading?)
+    case stale
+    case interruptedBySleep
+}
+
+public typealias HTTPProbeExecutor = @Sendable (HTTPProbePlan) async -> Double?
+
+private final class SingleAttemptDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private let cancelBodyOnHeaders: Bool
+    private let maxRedirects: Int
+    private var redirectCount = 0
+    private var rejectedRedirect = false
+    private var cancelledAfterHeaders = false
+    private var headerResponse: HTTPURLResponse?
+    private var headerReceivedUptime: TimeInterval?
+    private var headerReceivedDate: Date?
+    private var timings: [ProbeTransactionTiming] = []
+    private var continuation: CheckedContinuation<(URLResponse?, Error?), Never>?
+    private var externallyCancelled = false
+
+    init(cancelBodyOnHeaders: Bool, maxRedirects: Int = 2) {
+        self.cancelBodyOnHeaders = cancelBodyOnHeaders
+        self.maxRedirects = maxRedirects
+    }
+
+    func installContinuation(_ cont: CheckedContinuation<(URLResponse?, Error?), Never>) -> Bool {
+        let alreadyCancelled = lock.withLock { () -> Bool in
+            if externallyCancelled { return true }
+            continuation = cont
+            return false
+        }
+        if alreadyCancelled {
+            cont.resume(returning: (nil, URLError(.cancelled)))
+            return false
+        }
+        return true
+    }
+
+    func cancelExternally() {
+        let pending = lock.withLock { () -> CheckedContinuation<(URLResponse?, Error?), Never>? in
+            externallyCancelled = true
+            let current = continuation
+            continuation = nil
+            return current
+        }
+        pending?.resume(returning: (nil, URLError(.cancelled)))
+    }
+
+    func resumeIfPending(response: URLResponse?, error: Error?) {
+        let pending = lock.withLock { () -> CheckedContinuation<(URLResponse?, Error?), Never>? in
+            let current = continuation
+            continuation = nil
+            return current
+        }
+        pending?.resume(returning: (response, error))
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        let sourceScheme = (response.url ?? task.currentRequest?.url)?.scheme?.lowercased()
+        guard let nextURL = request.url,
+              let nextScheme = nextURL.scheme?.lowercased(),
+              (nextScheme == "http" || nextScheme == "https"),
+              nextURL.host != nil,
+              nextURL.user == nil,
+              nextURL.password == nil else {
+            lock.withLock { rejectedRedirect = true }
+            completionHandler(nil)
+            return
+        }
+        if sourceScheme == "https" && nextScheme == "http" {
+            lock.withLock { rejectedRedirect = true }
+            completionHandler(nil)
+            return
+        }
+        let allowed = lock.withLock { () -> Bool in
+            guard redirectCount < maxRedirects else {
+                rejectedRedirect = true
+                return false
+            }
+            redirectCount += 1
+            return true
+        }
+        guard allowed else {
+            completionHandler(nil)
+            return
+        }
+        var forwarded = request
+        forwarded.cachePolicy = .reloadIgnoringLocalCacheData
+        forwarded.httpMethod = task.originalRequest?.httpMethod ?? request.httpMethod
+        forwarded.setValue("close", forHTTPHeaderField: "Connection")
+        forwarded.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        if let range = task.originalRequest?.value(forHTTPHeaderField: "Range") {
+            forwarded.setValue(range, forHTTPHeaderField: "Range")
+        }
+        completionHandler(forwarded)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let nowDate = Date()
+        let http = response as? HTTPURLResponse
+        let isInformational = if let code = http?.statusCode { (100..<200).contains(code) } else { false }
+        let shouldCancel = cancelBodyOnHeaders && !isInformational
+        lock.withLock {
+            if !isInformational {
+                headerResponse = http
+                headerReceivedUptime = now
+                headerReceivedDate = nowDate
+            }
+            if shouldCancel {
+                cancelledAfterHeaders = true
+            }
+        }
+        completionHandler(shouldCancel ? .cancel : .allow)
+        if shouldCancel {
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didFinishCollecting metrics: URLSessionTaskMetrics
+    ) {
         let collected = metrics.transactionMetrics
             .filter { $0.resourceFetchType != .localCache }
             .map {
-                ProxyTransactionTiming(
+                ProbeTransactionTiming(
+                    fetchStart: $0.fetchStartDate,
                     requestStart: $0.requestStartDate,
                     responseStart: $0.responseStartDate,
-                    responseEnd: $0.responseEndDate
+                    responseEnd: $0.responseEndDate,
+                    isProxyConnection: $0.isProxyConnection
                 )
             }
-        lock.lock()
-        timings = collected
-        lock.unlock()
+        lock.withLock {
+            timings = collected
+        }
     }
 
-    func rttMs(fallback: Double) -> Double {
-        lock.lock()
-        let snapshot = timings
-        lock.unlock()
-        return NetworkProber.transactionRTTMs(snapshot, fallback: fallback)
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        resumeIfPending(response: task.response, error: error)
+    }
+
+    func snapshot() -> (
+        redirectCount: Int,
+        rejectedRedirect: Bool,
+        cancelledAfterHeaders: Bool,
+        headerResponse: HTTPURLResponse?,
+        headerReceivedUptime: TimeInterval?,
+        headerReceivedDate: Date?,
+        timings: [ProbeTransactionTiming]
+    ) {
+        lock.withLock {
+            (
+                redirectCount,
+                rejectedRedirect,
+                cancelledAfterHeaders,
+                headerResponse,
+                headerReceivedUptime,
+                headerReceivedDate,
+                timings
+            )
+        }
     }
 }
 
 public actor NetworkProber {
-    public static let defaultHost = "223.5.5.5"
-    public static let defaultURL = "https://www.gstatic.com/generate_204"
+    public static let probeIntervalSeconds: TimeInterval = 2.0
+    public static let probeTimeoutSeconds: TimeInterval = 3.0
+    /// 空字典 `[:]` 让 macOS `CFNetwork` 显式绕过 `scutil --proxy` 系统代理直连。
+    public static let directProxyDictionary: [AnyHashable: Any] = [:]
+
     private let clock: @Sendable () -> Date
-    private let fetchRoute: @Sendable () async -> String
-    private let pingOne: @Sendable (String) async -> Double?
-    private var gateway: String?
-    private var lastRoute: Date?
+    private let proxySettingsReader: @Sendable () -> [String: Any]
+    private let detailedExecutor: @Sendable (HTTPProbePlan) async -> HTTPProbeReport
+    private var epoch = 0
     private var lastProbeAt: Date?
-    private var lastGateway: String?
-    private var lastDirect: String?
-    private var lastEndpoint: Endpoint?
-    private var lastURL: String?
-    private var proxySession: URLSession?
-    private var sessionEndpoint: Endpoint?
-    private var sessionTarget: URL?
-    private var gatewayWindow = SampleWindow()
-    private var directWindow = SampleWindow()
-    private var proxyWindow = SampleWindow()
-    private var gatewayInterval = IntervalBuffer()
-    private var directInterval = IntervalBuffer()
-    private var proxyInterval = IntervalBuffer()
-    private var latestReadings: Samples = [:]
+    private var trackers: [String: SiteHealthTracker] = [:]
+    private var intervals: [String: IntervalBuffer] = [:]
+    private var contexts: [String: SiteContextKey] = [:]
+    private var siteGenerations: [String: Int] = [:]
+    private var getFallbackSites: Set<String> = []
 
-    public init(now: @escaping @Sendable () -> Date = { Date() }) {
-        clock = now
-        fetchRoute = { await Self.command("/sbin/route", ["-n", "get", "default"]) }
-        pingOne = { await Self.singlePing($0) }
-    }
-
-    init(
-        now: @escaping @Sendable () -> Date,
-        fetchRoute: @escaping @Sendable () async -> String,
-        pingOne: @escaping @Sendable (String) async -> Double? = { await NetworkProber.singlePing($0) }
+    public init(
+        now: @escaping @Sendable () -> Date = { Date() },
+        proxySettingsReader: @escaping @Sendable () -> [String: Any] = {
+            SCDynamicStoreCopyProxies(nil) as? [String: Any] ?? [:]
+        }
     ) {
-        clock = now
-        self.fetchRoute = fetchRoute
-        self.pingOne = pingOne
+        self.clock = now
+        self.proxySettingsReader = proxySettingsReader
+        self.detailedExecutor = { plan in
+            await NetworkProber.executeHTTPProbeDetailed(plan)
+        }
     }
 
-    deinit {
-        proxySession?.finishTasksAndInvalidate()
+    public init(
+        now: @escaping @Sendable () -> Date = { Date() },
+        proxySettingsReader: @escaping @Sendable () -> [String: Any] = {
+            SCDynamicStoreCopyProxies(nil) as? [String: Any] ?? [:]
+        },
+        executor: @escaping HTTPProbeExecutor
+    ) {
+        self.clock = now
+        self.proxySettingsReader = proxySettingsReader
+        self.detailedExecutor = { plan in
+            let rtt = await executor(plan)
+            return HTTPProbeReport(rttMs: rtt, isProxyConnection: false)
+        }
     }
 
     public static func validHost(_ host: String) -> Bool {
@@ -181,12 +565,11 @@ public actor NetworkProber {
             host.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || ".-".contains($0)) }
     }
 
-    public static func validSettings(direct: String, manual: Bool, host: String = "", port: String = "") -> Bool {
-        let cleanDirect = direct.trimmingCharacters(in: .whitespacesAndNewlines)
+    public static func validProxySettings(manual: Bool, host: String = "", port: String = "") -> Bool {
+        guard manual else { return true }
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanPort = port.trimmingCharacters(in: .whitespacesAndNewlines)
-        return validHost(cleanDirect) &&
-            (!manual || (validHost(cleanHost) && (1...65535).contains(Int(cleanPort) ?? 0)))
+        return validHost(cleanHost) && (1...65535).contains(Int(cleanPort) ?? 0)
     }
 
     public static func isProbeInterruptedBySleep(
@@ -201,298 +584,557 @@ public actor NetworkProber {
         manual || wake || !hasRecordedInitial || now.timeIntervalSince(lastRecordAt) >= 14.5 || now < lastRecordAt
     }
 
-    public func discardPendingInterval() {
-        gatewayInterval.reset()
-        directInterval.reset()
-        proxyInterval.reset()
+    public static func expects204Status(for url: URL) -> Bool {
+        let lowerPath = url.path.lowercased()
+        return lowerPath.contains("generate_204") || lowerPath.contains("status_204")
     }
 
-    func resolveGateway(refresh: Bool = false) async -> String? {
-        let current = clock()
-        let expired = lastRoute.map { current.timeIntervalSince($0) >= 60 || current < $0 } ?? true
-        if refresh || gateway == nil || expired {
-            let route = await fetchRoute()
-            gateway = Self.parseRoute(route)
-            lastRoute = current
+    public static func isAcceptableStatusCode(_ statusCode: Int, for originalURL: URL) -> Bool {
+        if expects204Status(for: originalURL) {
+            return statusCode == 204
         }
-        return gateway
+        return (200..<300).contains(statusCode)
     }
 
-    public func probe(direct: String, proxy: ProxyMode, url: String, refresh: Bool = false, wake: Bool = false) async -> Samples {
-        let startedAt = clock()
-        let staleGap = lastProbeAt.map { startedAt.timeIntervalSince($0) > 30 || startedAt < $0 } ?? false
-        if wake || staleGap {
-            gatewayWindow.reset()
-            directWindow.reset()
-            proxyWindow.reset()
-            gatewayInterval.reset()
-            directInterval.reset()
-            proxyInterval.reset()
-            invalidateProxySession()
-        }
-        let forceRefresh = refresh || wake || staleGap
-        let local = await resolveGateway(refresh: forceRefresh)
-        let validLocal = (local != nil && Self.validHost(local!)) ? local : nil
-        if validLocal != lastGateway {
-            gatewayWindow.reset()
-            gatewayInterval.reset()
-            lastGateway = validLocal
-        }
-        let cleanDirect = direct.trimmingCharacters(in: .whitespacesAndNewlines)
-        let validDirect = Self.validHost(cleanDirect) ? cleanDirect : nil
-        if validDirect != lastDirect {
-            directWindow.reset()
-            directInterval.reset()
-            lastDirect = validDirect
-        }
-        let gatewayCount = (forceRefresh || gatewayWindow.isEmpty) ? 3 : 1
-        let directCount = (forceRefresh || directWindow.isEmpty) ? 3 : 1
-        let runner = pingOne
+    public static func violatesDirectRoutePolicy(
+        proxyConfiguration: ProbeProxyConfiguration,
+        transactions: [ProbeTransactionTiming]
+    ) -> Bool {
+        proxyConfiguration == .direct && transactions.contains(where: \.isProxyConnection)
+    }
 
-        async let icmp = Self.probeICMPStaggered(
-            gateway: validLocal, gatewayCount: gatewayCount,
-            direct: validDirect, directCount: directCount,
-            pingOne: runner
+    /// 新建冷连接上的有效延迟校准：1-RTT 应用层往返 + 超出正常冷握手预算的卡顿耗时。
+    public static func calibratedRTTMs(
+        _ transactions: [ProbeTransactionTiming],
+        isHTTPS: Bool,
+        cancelledAfterHeaders: Bool = false,
+        finalHeaderDate: Date? = nil,
+        fallback: Double
+    ) -> Double {
+        let safeFallback = fallback.isFinite ? max(0, fallback) : 0
+        if let first = transactions.first,
+           let last = transactions.last,
+           let fetchStart = first.fetchStart,
+           let requestStart = last.requestStart {
+            let httpEnd: Date? = if cancelledAfterHeaders {
+                if let r = last.responseStart, let f = finalHeaderDate {
+                    max(r, f)
+                } else {
+                    last.responseStart ?? finalHeaderDate
+                }
+            } else {
+                last.responseEnd
+            }
+            if let httpEnd {
+                let httpRTT = httpEnd.timeIntervalSince(requestStart) * 1000.0
+                let preRequestMs = requestStart.timeIntervalSince(fetchStart) * 1000.0
+                if httpRTT.isFinite, preRequestMs.isFinite, httpRTT >= 0, preRequestMs >= 0 {
+                    let allowance = (isHTTPS ? 2.5 : 1.5) * httpRTT + (isHTTPS ? 40.0 : 25.0)
+                    let excess = max(0.0, preRequestMs - allowance)
+                    return httpRTT + excess
+                }
+            }
+        }
+        return safeFallback
+    }
+
+    private static func resolveProxyConfiguration(
+        for site: ProbeSite,
+        proxyMode: ProxyMode,
+        systemProxies: [String: Any]
+    ) -> ProbeProxyConfiguration {
+        guard case .success(let validRaw) = ProbeSite.validateURL(site.url),
+              let url = URL(string: validRaw), url.host != nil else {
+            return .direct
+        }
+        if site.routePolicy == .direct {
+            return .direct
+        }
+        switch proxyMode {
+        case .disabled:
+            return .direct
+        case .manual(let rawProxyHost, let proxyPort):
+            let cleanHost = rawProxyHost.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard validHost(cleanHost), (1...65535).contains(proxyPort) else {
+                return .invalidManual
+            }
+            return .httpProxy(host: cleanHost, port: proxyPort)
+        case .systemAuto:
+            guard let ep = Endpoint.discover(systemProxies) else {
+                return .systemDefault
+            }
+            return ep.socks
+                ? .socksProxy(host: ep.host, port: ep.port)
+                : .httpProxy(host: ep.host, port: ep.port)
+        }
+    }
+
+    public static func buildProbePlan(
+        for site: ProbeSite,
+        proxyMode: ProxyMode,
+        systemProxies: [String: Any],
+        timeoutSeconds: TimeInterval = probeTimeoutSeconds,
+        preferGETRange: Bool = false
+    ) -> HTTPProbePlan {
+        func plan(_ url: URL, _ desc: String, _ cfg: ProbeProxyConfiguration, invalid: String? = nil) -> HTTPProbePlan {
+            let useGET = preferGETRange && invalid == nil && !expects204Status(for: url)
+            return HTTPProbePlan(
+                site: site,
+                url: url,
+                targetDescription: desc,
+                proxyConfiguration: cfg,
+                timeoutSeconds: timeoutSeconds,
+                invalidReason: invalid,
+                preferGETRange: useGET
+            )
+        }
+        let fallbackURL = URL(string: "https://invalid.local")!
+        guard case .success(let validRaw) = ProbeSite.validateURL(site.url),
+              let url = URL(string: validRaw), let rawHost = url.host else {
+            return plan(fallbackURL, "探测地址无效", .direct, invalid: "invalid_url")
+        }
+        let hostDisplay = if let port = url.port { "\(rawHost):\(port)" } else { rawHost }
+        let cfg = resolveProxyConfiguration(for: site, proxyMode: proxyMode, systemProxies: systemProxies)
+        switch cfg {
+        case .direct:
+            return plan(url, "直连 · \(hostDisplay)", .direct)
+        case .systemDefault:
+            return plan(url, "系统路由 · \(hostDisplay)", .systemDefault)
+        case .httpProxy(let host, let port), .socksProxy(let host, let port):
+            return plan(url, "\(host):\(port) · \(hostDisplay)", cfg)
+        case .invalidManual:
+            return plan(url, "代理配置无效 · \(hostDisplay)", .invalidManual, invalid: "invalid_manual_proxy")
+        }
+    }
+
+    public static func executeHTTPProbe(_ plan: HTTPProbePlan) async -> Double? {
+        await executeHTTPProbeDetailed(plan, protocolClasses: []).rttMs
+    }
+
+    public static func executeHTTPProbeDetailed(_ plan: HTTPProbePlan) async -> HTTPProbeReport {
+        await executeHTTPProbeDetailed(plan, protocolClasses: [])
+    }
+
+    static func executeHTTPProbe(_ plan: HTTPProbePlan, protocolClasses: [AnyClass]) async -> Double? {
+        await executeHTTPProbeDetailed(plan, protocolClasses: protocolClasses).rttMs
+    }
+
+    static func executeHTTPProbeDetailed(
+        _ plan: HTTPProbePlan,
+        protocolClasses: [AnyClass],
+        syntheticTransactions: [ProbeTransactionTiming]? = nil
+    ) async -> HTTPProbeReport {
+        guard plan.invalidReason == nil else {
+            return HTTPProbeReport(rttMs: nil, isProxyConnection: false)
+        }
+        let totalBudget = max(0.05, plan.timeoutSeconds)
+        let startedUptime = ProcessInfo.processInfo.systemUptime
+        let expects204 = expects204Status(for: plan.url)
+
+        if plan.preferGETRange && !expects204 {
+            return await evaluateGETRangeProbe(
+                for: plan,
+                timeoutSeconds: totalBudget,
+                maxRedirects: 2,
+                protocolClasses: protocolClasses,
+                syntheticTransactions: syntheticTransactions
+            )
+        }
+
+        let headResult = await performSingleDataTaskRequest(
+            url: plan.url,
+            method: "HEAD",
+            extraHeaders: [:],
+            cancelBodyOnHeaders: false,
+            proxyConfiguration: plan.proxyConfiguration,
+            timeoutSeconds: totalBudget,
+            maxRedirects: 2,
+            protocolClasses: protocolClasses
         )
-        let exit = await probeProxy(proxy, url: url, refresh: forceRefresh)
-        let (lanAttempts, ispAttempts) = await icmp
 
-        let lan: Reading
-        if let validLocal, let lanAttempts {
-            gatewayInterval.append(lanAttempts)
-            lan = .active(validLocal, gatewayWindow.append(lanAttempts))
-        } else {
-            gatewayInterval.reset()
-            lan = .active("无有效路由或目标", Measurement())
-        }
-        let isp: Reading
-        if let validDirect, let ispAttempts {
-            directInterval.append(ispAttempts)
-            isp = .active(validDirect, directWindow.append(ispAttempts))
-        } else {
-            directInterval.reset()
-            isp = .active("无有效路由或目标", Measurement())
-        }
-        let result: Samples = [.gateway: lan, .direct: isp, .proxy: exit]
-        latestReadings = result
-        lastProbeAt = clock()
-        return result
-    }
-
-    public func drainIntervalReadings() -> Samples {
-        var snapshot: Samples = [:]
-        for layer in Layer.allCases {
-            guard let reading = latestReadings[layer] else { continue }
-            switch reading {
-            case .notConfigured, .disabled:
-                snapshot[layer] = reading
-            case .active(let target, let fallback):
-                let drained: Measurement? = switch layer {
-                case .gateway: gatewayInterval.drain()
-                case .direct: directInterval.drain()
-                case .proxy: proxyInterval.drain()
-                }
-                snapshot[layer] = .active(target, drained ?? fallback)
+        switch headResult {
+        case .succeeded(let statusCode, let rttMs, let headRedirects, let usedProxy, let collectedTimings):
+            let timings = syntheticTransactions ?? collectedTimings
+            if violatesDirectRoutePolicy(proxyConfiguration: plan.proxyConfiguration, transactions: timings) {
+                return HTTPProbeReport(rttMs: nil, isProxyConnection: true, statusCode: statusCode)
             }
-        }
-        return snapshot
-    }
-
-    static func parseRoute(_ output: String) -> String? {
-        for line in output.split(separator: "\n") {
-            let fields = line.split(whereSeparator: \.isWhitespace)
-            guard fields.count == 2, fields[0] == "gateway:" else { continue }
-            let address = String(fields[1])
-            var ip = in_addr()
-            if inet_pton(AF_INET, address, &ip) == 1 { return address }
-        }
-        return nil
-    }
-
-    private static func singlePing(_ host: String) async -> Double? {
-        let output = await command("/sbin/ping", ["-n", "-q", "-c", "1", "-W", "800", host])
-        let parsed = parsePing(output)
-        return parsed.disconnected ? nil : parsed.avgLatencyMs
-    }
-
-    private static func pingSamples(
-        _ host: String,
-        count: Int,
-        pingOne: @Sendable (String) async -> Double?
-    ) async -> [Double?] {
-        var results: [Double?] = []
-        results.reserveCapacity(count)
-        for _ in 0..<count {
-            results.append(await pingOne(host))
-        }
-        return results
-    }
-
-    private static func probeICMPStaggered(
-        gateway: String?, gatewayCount: Int,
-        direct: String?, directCount: Int,
-        pingOne: @Sendable (String) async -> Double?
-    ) async -> ([Double?]?, [Double?]?) {
-        let lan: [Double?]? = if let gateway {
-            await pingSamples(gateway, count: gatewayCount, pingOne: pingOne)
-        } else {
-            nil
-        }
-        let isp: [Double?]? = if let direct {
-            await pingSamples(direct, count: directCount, pingOne: pingOne)
-        } else {
-            nil
-        }
-        return (lan, isp)
-    }
-
-    static func parsePing(_ output: String) -> Measurement {
-        guard let range = output.range(of: "% packet loss"),
-              let token = output[..<range.lowerBound].split(whereSeparator: \.isWhitespace).last,
-              let loss = Double(token), (0...100).contains(loss) else { return Measurement() }
-        guard loss < 100, let line = output.split(separator: "\n").first(where: { $0.contains("round-trip") }),
-              let values = line.split(separator: "=").last?.split(whereSeparator: \.isWhitespace).first
-        else { return Measurement(loss: loss) }
-        let numbers = values.split(separator: "/").map { Double($0) }
-        guard numbers.count == 4,
-              let minMs = numbers[0], minMs.isFinite, minMs >= 0,
-              let avgMs = numbers[1], avgMs.isFinite, avgMs >= 0,
-              let maxMs = numbers[2], maxMs.isFinite, maxMs >= 0 else {
-            return Measurement(loss: loss)
-        }
-        let rawJitter = numbers[3] ?? 0
-        let jitterMs = (rawJitter.isFinite && rawJitter >= 0) ? rawJitter : 0
-        return Measurement(avg: avgMs, jitter: jitterMs, loss: loss)
-    }
-
-    // Both commands have small bounded output. Keep all process waits off the cooperative pool.
-    private static func command(_ path: String, _ arguments: [String]) async -> String {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                let task = Process()
-                let pipe = Pipe()
-                task.executableURL = URL(fileURLWithPath: path)
-                task.arguments = arguments
-                task.environment = ["LC_ALL": "C"]
-                task.standardOutput = pipe
-                task.standardError = FileHandle.nullDevice
-                let ended = DispatchSemaphore(value: 0)
-                task.terminationHandler = { _ in ended.signal() }
-                do {
-                    try task.run()
-                    if ended.wait(timeout: .now() + 6) == .timedOut, task.isRunning {
-                        NSLog("module=NanoParrot component=probe operation=%@ status=timeout", path)
-                        kill(task.processIdentifier, SIGKILL)
-                    }
-                    task.waitUntilExit()
-                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                    continuation.resume(returning: String(decoding: data, as: UTF8.self))
-                } catch {
-                    NSLog("module=NanoParrot component=probe operation=%@ status=launch_failed", path)
-                    continuation.resume(returning: "")
-                }
+            if isAcceptableStatusCode(statusCode, for: plan.url) {
+                return HTTPProbeReport(rttMs: rttMs, isProxyConnection: usedProxy, statusCode: statusCode)
             }
+            if !expects204 && (statusCode == 405 || statusCode == 501) {
+                let remaining = totalBudget - (ProcessInfo.processInfo.systemUptime - startedUptime)
+                guard remaining > 0.05 else {
+                    return HTTPProbeReport(rttMs: nil, isProxyConnection: usedProxy, statusCode: statusCode, usedGETFallback: true)
+                }
+                return await evaluateGETRangeProbe(
+                    for: plan,
+                    timeoutSeconds: remaining,
+                    maxRedirects: max(0, 2 - headRedirects),
+                    inheritedProxyUsage: usedProxy,
+                    fallbackStatus: statusCode,
+                    protocolClasses: protocolClasses,
+                    syntheticTransactions: syntheticTransactions
+                )
+            }
+            return HTTPProbeReport(rttMs: nil, isProxyConnection: usedProxy, statusCode: statusCode)
+        case .failed(let usedProxy):
+            return HTTPProbeReport(rttMs: nil, isProxyConnection: usedProxy)
         }
     }
 
-    static func transactionRTTMs(_ transactions: [ProxyTransactionTiming], fallback: Double) -> Double {
-        if let last = transactions.last,
-           let start = last.requestStart,
-           let end = last.responseEnd ?? last.responseStart {
-            let ms = end.timeIntervalSince(start) * 1000
-            if ms.isFinite { return max(0, ms) }
+    private static func evaluateGETRangeProbe(
+        for plan: HTTPProbePlan,
+        timeoutSeconds: TimeInterval,
+        maxRedirects: Int,
+        inheritedProxyUsage: Bool = false,
+        fallbackStatus: Int? = nil,
+        protocolClasses: [AnyClass],
+        syntheticTransactions: [ProbeTransactionTiming]?
+    ) async -> HTTPProbeReport {
+        let outcome = await performGETRangeProbe(
+            url: plan.url,
+            proxyConfiguration: plan.proxyConfiguration,
+            timeoutSeconds: timeoutSeconds,
+            maxRedirects: maxRedirects,
+            protocolClasses: protocolClasses
+        )
+        switch outcome {
+        case .succeeded(let status, let rttMs, _, let getUsedProxy, let collectedTimings):
+            let combinedProxy = inheritedProxyUsage || getUsedProxy
+            let timings = syntheticTransactions ?? collectedTimings
+            if violatesDirectRoutePolicy(proxyConfiguration: plan.proxyConfiguration, transactions: timings) {
+                return HTTPProbeReport(rttMs: nil, isProxyConnection: true, statusCode: status, usedGETFallback: true)
+            }
+            guard isAcceptableStatusCode(status, for: plan.url) else {
+                return HTTPProbeReport(rttMs: nil, isProxyConnection: combinedProxy, statusCode: status, usedGETFallback: true)
+            }
+            return HTTPProbeReport(rttMs: rttMs, isProxyConnection: combinedProxy, statusCode: status, usedGETFallback: true)
+        case .failed(let getUsedProxy):
+            return HTTPProbeReport(
+                rttMs: nil,
+                isProxyConnection: inheritedProxyUsage || getUsedProxy,
+                statusCode: fallbackStatus,
+                usedGETFallback: true
+            )
         }
-        return fallback.isFinite ? max(0, fallback) : 0
     }
 
-    private func invalidateProxySession() {
-        proxySession?.finishTasksAndInvalidate()
-        proxySession = nil
-        sessionEndpoint = nil
-        sessionTarget = nil
+    private enum SingleRequestOutcome: Sendable {
+        case succeeded(
+            statusCode: Int,
+            rttMs: Double,
+            redirectCount: Int,
+            isProxyConnection: Bool,
+            timings: [ProbeTransactionTiming]
+        )
+        case failed(isProxyConnection: Bool)
     }
 
-    private func session(for endpoint: Endpoint, target: URL) -> URLSession {
-        if let existing = proxySession, sessionEndpoint == endpoint, sessionTarget == target {
-            return existing
-        }
-        invalidateProxySession()
+    private static func performGETRangeProbe(
+        url: URL,
+        proxyConfiguration: ProbeProxyConfiguration,
+        timeoutSeconds: TimeInterval,
+        maxRedirects: Int,
+        protocolClasses: [AnyClass]
+    ) async -> SingleRequestOutcome {
+        await performSingleDataTaskRequest(
+            url: url,
+            method: "GET",
+            extraHeaders: ["Range": "bytes=0-0"],
+            cancelBodyOnHeaders: true,
+            proxyConfiguration: proxyConfiguration,
+            timeoutSeconds: timeoutSeconds,
+            maxRedirects: maxRedirects,
+            protocolClasses: protocolClasses
+        )
+    }
+
+    private static func performSingleDataTaskRequest(
+        url: URL,
+        method: String,
+        extraHeaders: [String: String],
+        cancelBodyOnHeaders: Bool,
+        proxyConfiguration: ProbeProxyConfiguration,
+        timeoutSeconds: TimeInterval,
+        maxRedirects: Int,
+        protocolClasses: [AnyClass] = []
+    ) async -> SingleRequestOutcome {
+        let delegate = SingleAttemptDelegate(cancelBodyOnHeaders: cancelBodyOnHeaders, maxRedirects: maxRedirects)
         let config = URLSessionConfiguration.ephemeral
-        config.connectionProxyDictionary = endpoint.dictionary
+        if let proxyDictionary = proxyConfiguration.connectionProxyDictionary {
+            config.connectionProxyDictionary = proxyDictionary
+        }
+        if !protocolClasses.isEmpty {
+            config.protocolClasses = protocolClasses
+        }
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.urlCache = nil
-        config.timeoutIntervalForRequest = 2.2
-        config.timeoutIntervalForResource = 2.5
+        config.httpCookieStorage = nil
+        config.httpCookieAcceptPolicy = .never
+        config.httpShouldSetCookies = false
         config.urlCredentialStorage = nil
-        let created = URLSession(configuration: config)
-        proxySession = created
-        sessionEndpoint = endpoint
-        sessionTarget = target
-        return created
+        config.timeoutIntervalForRequest = timeoutSeconds
+        config.timeoutIntervalForResource = timeoutSeconds
+
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeoutSeconds)
+        request.httpMethod = method
+        request.httpShouldHandleCookies = false
+        request.setValue("close", forHTTPHeaderField: "Connection")
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        for (header, value) in extraHeaders {
+            request.setValue(value, forHTTPHeaderField: header)
+        }
+
+        let isHTTPS = url.scheme?.lowercased() == "https"
+        let startUptime = ProcessInfo.processInfo.systemUptime
+        let guardrailNs = UInt64(max(0.05, timeoutSeconds) * 1_000_000_000)
+
+        return await withTaskGroup(of: SingleRequestOutcome?.self) { group in
+            group.addTask {
+                let (response, error) = await withTaskCancellationHandler {
+                    await withCheckedContinuation { (cont: CheckedContinuation<(URLResponse?, Error?), Never>) in
+                        guard delegate.installContinuation(cont) else { return }
+                        let task = session.dataTask(with: request)
+                        task.resume()
+                    }
+                } onCancel: {
+                    session.invalidateAndCancel()
+                    delegate.cancelExternally()
+                }
+                let endUptime = ProcessInfo.processInfo.systemUptime
+                let snap = delegate.snapshot()
+                let usedProxy = snap.timings.contains(where: \.isProxyConnection)
+                if error == nil {
+                    guard !snap.rejectedRedirect,
+                          let http = (response as? HTTPURLResponse) ?? snap.headerResponse else {
+                        return .failed(isProxyConnection: usedProxy)
+                    }
+                    let fallbackMs = (endUptime - startUptime) * 1000.0
+                    let rttMs = calibratedRTTMs(
+                        snap.timings,
+                        isHTTPS: isHTTPS,
+                        cancelledAfterHeaders: false,
+                        fallback: fallbackMs
+                    )
+                    return .succeeded(
+                        statusCode: http.statusCode,
+                        rttMs: rttMs,
+                        redirectCount: snap.redirectCount,
+                        isProxyConnection: usedProxy,
+                        timings: snap.timings
+                    )
+                } else {
+                    if snap.cancelledAfterHeaders, !snap.rejectedRedirect, let http = snap.headerResponse {
+                        let headerEnd = snap.headerReceivedUptime ?? endUptime
+                        let fallbackMs = (headerEnd - startUptime) * 1000.0
+                        let rttMs = calibratedRTTMs(
+                            snap.timings,
+                            isHTTPS: isHTTPS,
+                            cancelledAfterHeaders: true,
+                            finalHeaderDate: snap.headerReceivedDate,
+                            fallback: fallbackMs
+                        )
+                        return .succeeded(
+                            statusCode: http.statusCode,
+                            rttMs: rttMs,
+                            redirectCount: snap.redirectCount,
+                            isProxyConnection: usedProxy,
+                            timings: snap.timings
+                        )
+                    }
+                    return .failed(isProxyConnection: usedProxy)
+                }
+            }
+
+            group.addTask {
+                try? await Task.sleep(nanoseconds: guardrailNs)
+                return nil
+            }
+
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            if let outcome = first {
+                return outcome
+            }
+            session.invalidateAndCancel()
+            let usedProxy = delegate.snapshot().timings.contains(where: \.isProxyConnection)
+            return .failed(isProxyConnection: usedProxy)
+        }
     }
 
-    private func probeProxy(_ mode: ProxyMode, url: String, refresh: Bool) async -> Reading {
-        let endpoint: Endpoint?
-        switch mode {
-        case .disabled:
-            invalidateProxySession()
-            proxyWindow.reset()
-            proxyInterval.reset()
-            lastEndpoint = nil
-            return .disabled
-        case .manual(let host, let port):
-            guard Self.validHost(host), (1...65535).contains(port) else {
-                invalidateProxySession()
-                proxyWindow.reset()
-                proxyInterval.reset()
-                lastEndpoint = nil
-                return .active("配置无效", Measurement())
-            }
-            endpoint = Endpoint(host: host, port: port)
-        case .systemAuto:
-            endpoint = Endpoint.discover(SCDynamicStoreCopyProxies(nil) as? [String: Any] ?? [:])
+    private func discardPendingInterval() {
+        for key in intervals.keys {
+            intervals[key]?.reset()
         }
-        if endpoint != lastEndpoint || url != lastURL {
-            proxyWindow.reset()
-            proxyInterval.reset()
+    }
+
+    /// 为按站点独立调度的 `Monitor` 准备当前周期的站点计划与配置代次。
+    public func prepareTick(
+        sites: [ProbeSite],
+        proxy: ProxyMode,
+        forceRestartAll: Bool = false,
+        wake: Bool = false
+    ) -> PreparedProbeTick {
+        let now = clock()
+        let staleGap = lastProbeAt.map { now.timeIntervalSince($0) > 30 || now < $0 } ?? false
+        let shouldResetAll = wake || staleGap
+        if shouldResetAll {
+            epoch &+= 1
+            trackers.removeAll(keepingCapacity: true)
+            intervals.removeAll(keepingCapacity: true)
+            contexts.removeAll(keepingCapacity: true)
+            getFallbackSites.removeAll(keepingCapacity: true)
         }
-        lastEndpoint = endpoint
-        lastURL = url
-        guard let endpoint else {
-            invalidateProxySession()
-            proxyWindow.reset()
-            proxyInterval.reset()
-            return .notConfigured
+
+        let enabledSites = sites.filter(\.isEnabled)
+        let activeIDs = Set(enabledSites.map(\.id))
+        for removedID in contexts.keys where !activeIDs.contains(removedID) {
+            siteGenerations[removedID, default: 0] &+= 1
         }
-        let label = "\(endpoint.host):\(endpoint.port)"
-        guard let target = URL(string: url), target.scheme == "https", target.host != nil,
-              target.user == nil, target.password == nil else {
-            invalidateProxySession()
-            proxyWindow.reset()
-            proxyInterval.reset()
-            return .active("探测网址无效", Measurement())
-        }
-        let activeSession = session(for: endpoint, target: target)
-        let count = (refresh || proxyWindow.isEmpty) ? 3 : 1
-        var times: [Double?] = []
-        times.reserveCapacity(count)
-        for _ in 0..<count {
-            let collector = ProxyMetricsCollector()
-            let start = ProcessInfo.processInfo.systemUptime
-            do {
-                let (_, response) = try await activeSession.data(from: target, delegate: collector)
-                let elapsed = (ProcessInfo.processInfo.systemUptime - start) * 1000
-                guard let http = response as? HTTPURLResponse, http.statusCode == 204,
-                      http.url == target else {
-                    times.append(nil)
-                    continue
+        trackers = trackers.filter { activeIDs.contains($0.key) }
+        intervals = intervals.filter { activeIDs.contains($0.key) }
+        contexts = contexts.filter { activeIDs.contains($0.key) }
+        getFallbackSites = getFallbackSites.filter { activeIDs.contains($0) }
+
+        let systemProxies = proxySettingsReader()
+        var dispatches: [PreparedSiteProbe] = []
+        dispatches.reserveCapacity(enabledSites.count)
+
+        for site in enabledSites {
+            let proxyCfg = Self.resolveProxyConfiguration(
+                for: site,
+                proxyMode: proxy,
+                systemProxies: systemProxies
+            )
+            let key = SiteContextKey(
+                siteID: site.id,
+                url: site.url,
+                routePolicy: site.routePolicy,
+                proxyConfiguration: proxyCfg
+            )
+            if contexts[site.id] != key {
+                contexts[site.id] = key
+                siteGenerations[site.id, default: 0] &+= 1
+                trackers[site.id] = SiteHealthTracker(capacity: 30, latencyLimitMs: site.latencyLimitMs)
+                intervals[site.id] = IntervalBuffer()
+                getFallbackSites.remove(site.id)
+            } else {
+                trackers[site.id]?.latencyLimitMs = site.latencyLimitMs
+                if forceRestartAll && !shouldResetAll {
+                    siteGenerations[site.id, default: 0] &+= 1
                 }
-                times.append(collector.rttMs(fallback: elapsed))
-            } catch {
-                times.append(nil)
             }
+            let plan = Self.buildProbePlan(
+                for: site,
+                proxyMode: proxy,
+                systemProxies: systemProxies,
+                preferGETRange: getFallbackSites.contains(site.id)
+            )
+            let gen = max(1, siteGenerations[site.id, default: 1])
+            siteGenerations[site.id] = gen
+            dispatches.append(PreparedSiteProbe(
+                site: site,
+                plan: plan,
+                proxyMode: proxy,
+                context: key,
+                generation: gen,
+                epoch: epoch
+            ))
         }
-        proxyInterval.append(times)
-        return .active(label, proxyWindow.append(times))
+
+        return PreparedProbeTick(
+            epoch: epoch,
+            activeSiteIDs: activeIDs,
+            contexts: contexts,
+            generations: siteGenerations,
+            dispatches: dispatches,
+            didResetForWakeOrGap: shouldResetAll
+        )
+    }
+
+    public func runSingleProbe(_ dispatch: PreparedSiteProbe) async -> HTTPProbeReport {
+        if dispatch.plan.invalidReason != nil {
+            return HTTPProbeReport(rttMs: nil, isProxyConnection: false)
+        }
+        return await detailedExecutor(dispatch.plan)
+    }
+
+    public func commitSiteProbe(
+        _ dispatch: PreparedSiteProbe,
+        report: HTTPProbeReport,
+        startedAt: Date,
+        wake: Bool,
+        shouldDrainHistory: Bool
+    ) -> SiteCommitResult {
+        let finishedAt = clock()
+        if Self.isProbeInterruptedBySleep(
+            generation: dispatch.epoch,
+            currentGeneration: epoch,
+            wake: wake,
+            startedAt: startedAt,
+            now: finishedAt
+        ) {
+            if dispatch.epoch == epoch {
+                epoch &+= 1
+                discardPendingInterval()
+            }
+            return .interruptedBySleep
+        }
+
+        let liveSystemProxies = proxySettingsReader()
+        let liveKey = SiteContextKey(
+            siteID: dispatch.site.id,
+            url: dispatch.site.url,
+            routePolicy: dispatch.site.routePolicy,
+            proxyConfiguration: Self.resolveProxyConfiguration(
+                for: dispatch.site,
+                proxyMode: dispatch.proxyMode,
+                systemProxies: liveSystemProxies
+            )
+        )
+
+        guard dispatch.site.isEnabled,
+              dispatch.epoch == epoch,
+              liveKey == dispatch.context,
+              contexts[dispatch.site.id] == dispatch.context,
+              siteGenerations[dispatch.site.id] == dispatch.generation else {
+            return .stale
+        }
+
+        lastProbeAt = finishedAt
+        if report.usedGETFallback {
+            getFallbackSites.insert(dispatch.site.id)
+        }
+
+        var tracker = trackers[dispatch.site.id] ?? SiteHealthTracker(
+            capacity: 30,
+            latencyLimitMs: dispatch.site.latencyLimitMs
+        )
+        let liveMeasurement = tracker.append([report.rttMs])
+        trackers[dispatch.site.id] = tracker
+
+        var interval = intervals[dispatch.site.id] ?? IntervalBuffer()
+        interval.append([report.rttMs])
+
+        var historyReading: SiteReading?
+        if shouldDrainHistory {
+            let drained = interval.drain(fallbackSeverity: liveMeasurement.severity) ?? liveMeasurement
+            historyReading = SiteReading(
+                site: dispatch.site,
+                target: dispatch.plan.targetDescription,
+                measurement: drained
+            )
+        }
+        intervals[dispatch.site.id] = interval
+
+        let liveReading = SiteReading(
+            site: dispatch.site,
+            target: dispatch.plan.targetDescription,
+            measurement: liveMeasurement
+        )
+        return .committed(live: liveReading, drainedForHistory: historyReading)
     }
 }
