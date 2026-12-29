@@ -387,6 +387,30 @@ final class ProbeSitesTests: XCTestCase {
         return try XCTUnwrap(UserDefaults(suiteName: name))
     }
 
+    private func runSingleProberTick(
+        _ prober: NetworkProber,
+        sites: [ProbeSite],
+        proxy: ProxyMode,
+        wake: Bool = false
+    ) async -> [SiteReading] {
+        let startedAt = Date()
+        let tick = await prober.prepareTick(sites: sites, proxy: proxy, wake: wake)
+        var readings: [SiteReading] = []
+        for dispatch in tick.dispatches {
+            let report = await prober.runSingleProbe(dispatch)
+            if case .committed(let live, _) = await prober.commitSiteProbe(
+                dispatch,
+                report: report,
+                startedAt: startedAt,
+                wake: wake,
+                shouldDrainHistory: false
+            ) {
+                readings.append(live)
+            }
+        }
+        return readings
+    }
+
     // MARK: - 1. 站点 CRUD、槽位单调不复用、持久化与输入校验
 
     func testDefaultSitesCRUDMonotonicSlotsAndValidation() throws {
@@ -910,11 +934,11 @@ final class ProbeSitesTests: XCTestCase {
             isEnabled: true
         )
         let memProber = NetworkProber(proxySettingsReader: { [:] })
-        let firstMemReadings = await memProber.probe(sites: [memSite], proxy: .disabled)
+        let firstMemReadings = await runSingleProberTick(memProber, sites: [memSite], proxy: .disabled)
         XCTAssertNotNil(firstMemReadings.first?.measurement?.avgLatencyMs)
         XCTAssertEqual(memory405Server.stats().requests.count, 2) // HEAD + GET
 
-        let secondMemReadings = await memProber.probe(sites: [memSite], proxy: .disabled)
+        let secondMemReadings = await runSingleProberTick(memProber, sites: [memSite], proxy: .disabled)
         XCTAssertNotNil(secondMemReadings.first?.measurement?.avgLatencyMs)
         let allMemRequests = memory405Server.stats().requests
         XCTAssertEqual(allMemRequests.count, 3, "Second tick must send GET Range directly without repeating failed HEAD")
@@ -924,7 +948,7 @@ final class ProbeSitesTests: XCTestCase {
         // 修改站点 URL 后重置 405 记忆，重新先探 HEAD
         memory405Server.setBehavior(.status(200))
         memSite.url = "http://127.0.0.1:\(memory405Server.port)/updated"
-        _ = await memProber.probe(sites: [memSite], proxy: .disabled)
+        _ = await runSingleProberTick(memProber, sites: [memSite], proxy: .disabled)
         XCTAssertTrue(memory405Server.stats().requests.last?.hasPrefix("HEAD ") == true)
 
         // ③ HEAD -> GET 回退共享总重定向上限 2：HEAD 跳 1 次 + GET 跳 1 次（共 2 次）成功；HEAD 跳 1 次 + GET 跳 2 次（共 3 次）拒绝
@@ -1719,8 +1743,8 @@ final class ProbeSitesTests: XCTestCase {
             executor: { _ in state.lock.withLock { state.rtt } }
         )
         let proxySite = ProbeSite.defaultSites[2]
-        _ = await prober.probe(sites: [proxySite], proxy: .systemAuto)
-        let httpDown = await prober.probe(sites: [proxySite], proxy: .systemAuto)
+        _ = await runSingleProberTick(prober, sites: [proxySite], proxy: .systemAuto)
+        let httpDown = await runSingleProberTick(prober, sites: [proxySite], proxy: .systemAuto)
         XCTAssertEqual(httpDown.first?.severity, .critical)
         XCTAssertEqual(httpDown.first?.measurement?.loss, 100)
 
@@ -1729,7 +1753,7 @@ final class ProbeSitesTests: XCTestCase {
             state.socks = true
             state.rtt = 85.0
         }
-        let afterSocksSwitch = await prober.probe(sites: [proxySite], proxy: .systemAuto)
+        let afterSocksSwitch = await runSingleProberTick(prober, sites: [proxySite], proxy: .systemAuto)
         XCTAssertEqual(afterSocksSwitch.first?.measurement?.loss, 0)
         XCTAssertEqual(afterSocksSwitch.first?.severity, .healthy)
 

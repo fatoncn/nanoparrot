@@ -492,8 +492,8 @@ final class PopoverLayoutTests: XCTestCase {
             XCTAssertLessThanOrEqual(popover.contentSize.height, PopoverView.maxPopoverHeight + 0.5)
         }
 
-        // ③ 3 站设置展开态（~596pt < 608pt）：首次合成点击一次「+ 新增站点」与「编辑」跨越 608pt，
-        //    首击即出现内联 NSTextField 与底部保存/取消区，且草稿在跨高度阈值（>608 -> <608 -> >608）时完整保留
+        // ③ 3 站设置展开态（~596pt < 608pt）：首次合成点击一次「+ 新增站点」与「编辑」跨越 608pt（窗高封顶 608pt），
+        //    首击即出现内联 NSTextField 与底部保存/取消按钮；打开编辑态期间实时数据与图表变化不丢失草稿，点击「取消」回缩回 ~596pt
         do {
             let defaults = makeDefaults(proxy: .systemAuto, extraSites: 0)
             let model = Monitor(defaults: defaults)
@@ -516,6 +516,7 @@ final class PopoverLayoutTests: XCTestCase {
 
             let hostView = controller.view
             let preClickHeight = popover.contentSize.height
+            XCTAssertEqual(preClickHeight, 596, accuracy: 4.0)
             XCTAssertLessThan(preClickHeight, PopoverView.maxPopoverHeight, "3-site expanded starts below 608pt cap")
             XCTAssertTrue(editableFields(in: hostView).isEmpty)
 
@@ -525,10 +526,11 @@ final class PopoverLayoutTests: XCTestCase {
             let addFields = editableFields(in: hostView)
             XCTAssertEqual(addFields.count, 2, "First single click on '+ 新增站点' crossing 608pt must immediately render 2 inline NSTextFields")
             XCTAssertTrue(addFields.map(\.stringValue).contains("https://"))
-            XCTAssertGreaterThan(model.measuredContentHeight, PopoverView.maxPopoverHeight + 50, "Document must include inline form and Save/Cancel row")
+            let expandedFormHeight = model.measuredContentHeight
+            XCTAssertGreaterThan(expandedFormHeight, PopoverView.maxPopoverHeight + 50, "Document must include inline form and Save/Cancel row")
             XCTAssertEqual(popover.contentSize.height, PopoverView.maxPopoverHeight, accuracy: 1.0)
 
-            // 在表单输入框写入草稿，并让内容总高跨过 608pt 向下收缩 (<608pt) 再向上恢复 (>608pt)，验证草稿零丢失
+            // 在表单输入框写入草稿，并模拟打开编辑态期间实时读数与图表分桶更新（表单最小自然高 ~669..703pt 均 > 608pt，外窗稳态封顶 608pt），验证草稿零丢失
             let sortedAddFields = addFields.sorted {
                 $0.convert($0.bounds, to: hostView).minY < $1.convert($1.bounds, to: hostView).minY
             }
@@ -546,21 +548,26 @@ final class PopoverLayoutTests: XCTestCase {
             _ = win.makeFirstResponder(nil)
             RunLoop.main.run(until: Date().addingTimeInterval(0.06))
 
-            // 清空图表分桶使总高回落到 < 608pt，再恢复分桶重新跨过 > 608pt
             model.buckets = []
             model.readings = []
             RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            XCTAssertGreaterThan(model.measuredContentHeight, PopoverView.maxPopoverHeight)
+            XCTAssertLessThan(model.measuredContentHeight, expandedFormHeight)
+            XCTAssertEqual(popover.contentSize.height, PopoverView.maxPopoverHeight, accuracy: 1.0)
+
             populateSampleChart(on: model)
             RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            XCTAssertEqual(model.measuredContentHeight, expandedFormHeight, accuracy: 1.0)
+            XCTAssertEqual(popover.contentSize.height, PopoverView.maxPopoverHeight, accuracy: 1.0)
 
             let preservedFields = editableFields(in: hostView).sorted {
                 $0.convert($0.bounds, to: hostView).minY < $1.convert($1.bounds, to: hostView).minY
             }
             let preservedValues = Set(preservedFields.map(\.stringValue))
-            XCTAssertTrue(preservedValues.contains("草稿节点"), "Draft name must survive crossing 608pt height threshold")
-            XCTAssertTrue(preservedValues.contains("https://draft.example.org"), "Draft URL must survive crossing 608pt height threshold")
+            XCTAssertTrue(preservedValues.contains("草稿节点"), "Draft name must survive live chart and reading updates")
+            XCTAssertTrue(preservedValues.contains("https://draft.example.org"), "Draft URL must survive live chart and reading updates")
 
-            // 滚动真窗 NSScrollView 至底部，验证「取消 / 保存」按钮在首击展开后真实渲染且点击「取消」生效
+            // 滚动真窗 NSScrollView 至底部，验证「取消 / 保存」按钮在首击展开后真实渲染，且点击「取消」关闭表单并回缩回 ~596pt
             var outerScroll: NSScrollView?
             func findScroll(_ node: NSView) {
                 if let sv = node as? NSScrollView, sv.bounds.height >= 400 { outerScroll = sv; return }
@@ -581,6 +588,7 @@ final class PopoverLayoutTests: XCTestCase {
             XCTAssertLessThan(saveCancelEdges.left, 270, "取消与保存按钮同时可见")
             try syntheticClick(in: hostView, flippedPoint: NSPoint(x: saveCancelEdges.left + 16, y: saveCancelMidY))
             XCTAssertTrue(editableFields(in: hostView).isEmpty, "Clicking 取消 after scrolling must close inline editor")
+            XCTAssertEqual(popover.contentSize.height, preClickHeight, accuracy: 1.0, "Popover height must shrink back to ~596pt after cancelling editor")
         }
 
         // 独立实测首次单击第一行「大陆」右侧「编辑」按钮跨越 608pt：首击即出现预填「大陆」与 URL 的内联表单

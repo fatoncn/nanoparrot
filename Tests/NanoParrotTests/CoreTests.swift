@@ -58,9 +58,44 @@ final class CoreTests: XCTestCase {
             }
         )
         let sites = ProbeSite.defaultSites
-        _ = await prober.probe(sites: sites, proxy: .disabled)
+        func runTick(
+            wake: Bool = false,
+            drain: Bool = false,
+            advanceBeforeCommit: TimeInterval = 0
+        ) async -> (live: [SiteReading], drained: [SiteReading], sleepInterrupted: Bool) {
+            let startedAt = mock.lock.withLock { mock.now }
+            let tick = await prober.prepareTick(sites: sites, proxy: .disabled, wake: wake)
+            var live: [SiteReading] = []
+            var drained: [SiteReading] = []
+            var interrupted = false
+            for dispatch in tick.dispatches {
+                let report = await prober.runSingleProbe(dispatch)
+                if advanceBeforeCommit != 0 {
+                    mock.lock.withLock { mock.now = startedAt.addingTimeInterval(advanceBeforeCommit) }
+                }
+                let result = await prober.commitSiteProbe(
+                    dispatch,
+                    report: report,
+                    startedAt: startedAt,
+                    wake: wake,
+                    shouldDrainHistory: drain
+                )
+                switch result {
+                case .committed(let l, let h):
+                    live.append(l)
+                    if let h { drained.append(h) }
+                case .interruptedBySleep:
+                    interrupted = true
+                case .stale:
+                    break
+                }
+            }
+            return (live, drained, interrupted)
+        }
+
+        _ = await runTick()
         mock.lock.withLock { mock.now = mock.now.addingTimeInterval(2) }
-        let secondFailed = await prober.probe(sites: sites, proxy: .disabled)
+        let secondFailed = await runTick().live
         XCTAssertEqual(mock.calls, 6) // 3 sites x 2 ticks
         XCTAssertEqual(secondFailed[0].measurement?.loss, 100)
         XCTAssertEqual(secondFailed[0].severity, .critical)
@@ -71,7 +106,7 @@ final class CoreTests: XCTestCase {
             mock.rtt = 15
             mock.calls = 0
         }
-        let afterGap = await prober.probe(sites: sites, proxy: .disabled)
+        let afterGap = await runTick().live
         XCTAssertEqual(mock.calls, 3)
         for reading in afterGap {
             XCTAssertEqual(reading.measurement?.loss, 0)
@@ -84,7 +119,7 @@ final class CoreTests: XCTestCase {
             mock.rtt = nil
             mock.calls = 0
         }
-        let withDrop = await prober.probe(sites: sites, proxy: .disabled)
+        let withDrop = await runTick().live
         XCTAssertEqual(mock.calls, 3)
         XCTAssertEqual(withDrop[0].measurement?.loss, 50)
 
@@ -93,26 +128,31 @@ final class CoreTests: XCTestCase {
             mock.rtt = 12
             mock.calls = 0
         }
-        let afterWake = await prober.probe(sites: sites, proxy: .disabled, wake: true)
+        let afterWake = await runTick(wake: true).live
         XCTAssertEqual(mock.calls, 3)
         for reading in afterWake {
             XCTAssertEqual(reading.measurement?.loss, 0)
             XCTAssertEqual(reading.severity, .healthy)
         }
 
-        // discardPendingInterval drops buffered pre-sleep interval samples so they cannot leak into post-wake writes
+        // Sleep interruption during an in-flight probe discards buffered pre-sleep interval samples so they never leak into post-wake writes
         mock.lock.withLock {
             mock.now = mock.now.addingTimeInterval(2)
             mock.rtt = nil
         }
-        _ = await prober.probe(sites: sites, proxy: .disabled)
-        await prober.discardPendingInterval()
+        _ = await runTick(drain: false)
         mock.lock.withLock {
             mock.now = mock.now.addingTimeInterval(2)
+            mock.rtt = nil
+        }
+        let sleepRes = await runTick(drain: false, advanceBeforeCommit: 25)
+        XCTAssertTrue(sleepRes.sleepInterrupted)
+        mock.lock.withLock {
+            mock.now = mock.now.addingTimeInterval(1)
             mock.rtt = 14
         }
-        _ = await prober.probe(sites: sites, proxy: .disabled)
-        let cleanDrained = await prober.drainIntervalReadings()
+        let cleanDrained = await runTick(drain: true).drained
+        XCTAssertEqual(cleanDrained.count, 3)
         for reading in cleanDrained {
             XCTAssertEqual(reading.measurement?.loss, 0)
         }

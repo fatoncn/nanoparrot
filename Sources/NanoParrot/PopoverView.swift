@@ -667,12 +667,7 @@ private struct SettingsStrip: View {
                 .frame(height: settingsControlHeight)
             }
 
-            let list = VStack(spacing: 3) { ForEach(sites) { siteRow($0) } }
-            if sites.count <= 3 {
-                list
-            } else {
-                ScrollView(.vertical, showsIndicators: true) { list }.frame(height: 57)
-            }
+            VStack(spacing: 3) { ForEach(sites) { siteRow($0) } }
 
             if editorMode != nil {
                 siteEditorForm

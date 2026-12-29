@@ -251,20 +251,17 @@ public struct SiteContextKey: Sendable, Equatable {
     public let siteID: String
     public let url: String
     public let routePolicy: ProbeRoutePolicy
-    public let isEnabled: Bool
     public let proxyConfiguration: ProbeProxyConfiguration
 
     public init(
         siteID: String,
         url: String,
         routePolicy: ProbeRoutePolicy,
-        isEnabled: Bool,
         proxyConfiguration: ProbeProxyConfiguration
     ) {
         self.siteID = siteID
         self.url = url
         self.routePolicy = routePolicy
-        self.isEnabled = isEnabled
         self.proxyConfiguration = proxyConfiguration
     }
 }
@@ -534,7 +531,6 @@ public actor NetworkProber {
     private var contexts: [String: SiteContextKey] = [:]
     private var siteGenerations: [String: Int] = [:]
     private var getFallbackSites: Set<String> = []
-    private var latestReadings: [SiteReading] = []
 
     public init(
         now: @escaping @Sendable () -> Date = { Date() },
@@ -615,22 +611,6 @@ public actor NetworkProber {
         finalHeaderDate: Date? = nil,
         fallback: Double
     ) -> Double {
-        calibrateTimings(
-            transactions,
-            isHTTPS: isHTTPS,
-            cancelledAfterHeaders: cancelledAfterHeaders,
-            finalHeaderDate: finalHeaderDate,
-            fallback: fallback
-        ).rttMs
-    }
-
-    private static func calibrateTimings(
-        _ transactions: [ProbeTransactionTiming],
-        isHTTPS: Bool,
-        cancelledAfterHeaders: Bool,
-        finalHeaderDate: Date? = nil,
-        fallback: Double
-    ) -> (rttMs: Double, excessHandshakeMs: Double) {
         let safeFallback = fallback.isFinite ? max(0, fallback) : 0
         if let first = transactions.first,
            let last = transactions.last,
@@ -651,11 +631,42 @@ public actor NetworkProber {
                 if httpRTT.isFinite, preRequestMs.isFinite, httpRTT >= 0, preRequestMs >= 0 {
                     let allowance = (isHTTPS ? 2.5 : 1.5) * httpRTT + (isHTTPS ? 40.0 : 25.0)
                     let excess = max(0.0, preRequestMs - allowance)
-                    return (httpRTT + excess, excess)
+                    return httpRTT + excess
                 }
             }
         }
-        return (safeFallback, 0.0)
+        return safeFallback
+    }
+
+    private static func resolveProxyConfiguration(
+        for site: ProbeSite,
+        proxyMode: ProxyMode,
+        systemProxies: [String: Any]
+    ) -> ProbeProxyConfiguration {
+        guard case .success(let validRaw) = ProbeSite.validateURL(site.url),
+              let url = URL(string: validRaw), url.host != nil else {
+            return .direct
+        }
+        if site.routePolicy == .direct {
+            return .direct
+        }
+        switch proxyMode {
+        case .disabled:
+            return .direct
+        case .manual(let rawProxyHost, let proxyPort):
+            let cleanHost = rawProxyHost.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard validHost(cleanHost), (1...65535).contains(proxyPort) else {
+                return .invalidManual
+            }
+            return .httpProxy(host: cleanHost, port: proxyPort)
+        case .systemAuto:
+            guard let ep = Endpoint.discover(systemProxies) else {
+                return .systemDefault
+            }
+            return ep.socks
+                ? .socksProxy(host: ep.host, port: ep.port)
+                : .httpProxy(host: ep.host, port: ep.port)
+        }
     }
 
     public static func buildProbePlan(
@@ -683,26 +694,16 @@ public actor NetworkProber {
             return plan(fallbackURL, "探测地址无效", .direct, invalid: "invalid_url")
         }
         let hostDisplay = if let port = url.port { "\(rawHost):\(port)" } else { rawHost }
-        if site.routePolicy == .direct {
+        let cfg = resolveProxyConfiguration(for: site, proxyMode: proxyMode, systemProxies: systemProxies)
+        switch cfg {
+        case .direct:
             return plan(url, "直连 · \(hostDisplay)", .direct)
-        }
-        switch proxyMode {
-        case .disabled:
-            return plan(url, "直连 · \(hostDisplay)", .direct)
-        case .manual(let rawProxyHost, let proxyPort):
-            let cleanHost = rawProxyHost.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard validHost(cleanHost), (1...65535).contains(proxyPort) else {
-                return plan(url, "代理配置无效 · \(hostDisplay)", .invalidManual, invalid: "invalid_manual_proxy")
-            }
-            return plan(url, "\(cleanHost):\(proxyPort) · \(hostDisplay)", .httpProxy(host: cleanHost, port: proxyPort))
-        case .systemAuto:
-            guard let ep = Endpoint.discover(systemProxies) else {
-                return plan(url, "系统路由 · \(hostDisplay)", .systemDefault)
-            }
-            let cfg: ProbeProxyConfiguration = ep.socks
-                ? .socksProxy(host: ep.host, port: ep.port)
-                : .httpProxy(host: ep.host, port: ep.port)
-            return plan(url, "\(ep.host):\(ep.port) · \(hostDisplay)", cfg)
+        case .systemDefault:
+            return plan(url, "系统路由 · \(hostDisplay)", .systemDefault)
+        case .httpProxy(let host, let port), .socksProxy(let host, let port):
+            return plan(url, "\(host):\(port) · \(hostDisplay)", cfg)
+        case .invalidManual:
+            return plan(url, "代理配置无效 · \(hostDisplay)", .invalidManual, invalid: "invalid_manual_proxy")
         }
     }
 
@@ -729,29 +730,15 @@ public actor NetworkProber {
         let totalBudget = max(0.05, plan.timeoutSeconds)
         let startedUptime = ProcessInfo.processInfo.systemUptime
         let expects204 = expects204Status(for: plan.url)
-        let isHTTPS = plan.url.scheme?.lowercased() == "https"
 
         if plan.preferGETRange && !expects204 {
-            let directGET = await performGETRangeProbe(
-                url: plan.url,
-                proxyConfiguration: plan.proxyConfiguration,
+            return await evaluateGETRangeProbe(
+                for: plan,
                 timeoutSeconds: totalBudget,
                 maxRedirects: 2,
-                protocolClasses: protocolClasses
+                protocolClasses: protocolClasses,
+                syntheticTransactions: syntheticTransactions
             )
-            switch directGET {
-            case .succeeded(let status, let rttMs, _, _, let usedProxy, let collectedTimings):
-                let timings = syntheticTransactions ?? collectedTimings
-                if violatesDirectRoutePolicy(proxyConfiguration: plan.proxyConfiguration, transactions: timings) {
-                    return HTTPProbeReport(rttMs: nil, isProxyConnection: true, statusCode: status, usedGETFallback: true)
-                }
-                guard isAcceptableStatusCode(status, for: plan.url) else {
-                    return HTTPProbeReport(rttMs: nil, isProxyConnection: usedProxy, statusCode: status, usedGETFallback: true)
-                }
-                return HTTPProbeReport(rttMs: rttMs, isProxyConnection: usedProxy, statusCode: status, usedGETFallback: true)
-            case .failed(let usedProxy):
-                return HTTPProbeReport(rttMs: nil, isProxyConnection: usedProxy, usedGETFallback: true)
-            }
         }
 
         let headResult = await performSingleDataTaskRequest(
@@ -766,7 +753,7 @@ public actor NetworkProber {
         )
 
         switch headResult {
-        case .succeeded(let statusCode, let rttMs, let headExcessMs, let headRedirects, let usedProxy, let collectedTimings):
+        case .succeeded(let statusCode, let rttMs, let headRedirects, let usedProxy, let collectedTimings):
             let timings = syntheticTransactions ?? collectedTimings
             if violatesDirectRoutePolicy(proxyConfiguration: plan.proxyConfiguration, transactions: timings) {
                 return HTTPProbeReport(rttMs: nil, isProxyConnection: true, statusCode: statusCode)
@@ -775,38 +762,19 @@ public actor NetworkProber {
                 return HTTPProbeReport(rttMs: rttMs, isProxyConnection: usedProxy, statusCode: statusCode)
             }
             if !expects204 && (statusCode == 405 || statusCode == 501) {
-                let headElapsedSec = ProcessInfo.processInfo.systemUptime - startedUptime
-                let remaining = totalBudget - headElapsedSec
+                let remaining = totalBudget - (ProcessInfo.processInfo.systemUptime - startedUptime)
                 guard remaining > 0.05 else {
                     return HTTPProbeReport(rttMs: nil, isProxyConnection: usedProxy, statusCode: statusCode, usedGETFallback: true)
                 }
-                let remainingRedirects = max(0, 2 - headRedirects)
-                let getResult = await performGETRangeProbe(
-                    url: plan.url,
-                    proxyConfiguration: plan.proxyConfiguration,
+                return await evaluateGETRangeProbe(
+                    for: plan,
                     timeoutSeconds: remaining,
-                    maxRedirects: remainingRedirects,
-                    protocolClasses: protocolClasses
+                    maxRedirects: max(0, 2 - headRedirects),
+                    inheritedProxyUsage: usedProxy,
+                    fallbackStatus: statusCode,
+                    protocolClasses: protocolClasses,
+                    syntheticTransactions: syntheticTransactions
                 )
-                if case .succeeded(let getStatus, let getRTTMs, _, _, let getUsedProxy, let getTimings) = getResult {
-                    let combinedProxy = usedProxy || getUsedProxy
-                    if violatesDirectRoutePolicy(proxyConfiguration: plan.proxyConfiguration, transactions: getTimings) {
-                        return HTTPProbeReport(rttMs: nil, isProxyConnection: true, statusCode: getStatus, usedGETFallback: true)
-                    }
-                    if isAcceptableStatusCode(getStatus, for: plan.url) {
-                        let headWallMs = headElapsedSec * 1000.0
-                        let normalHeadWallBudget = (isHTTPS ? 3.5 : 2.5) * getRTTMs + (isHTTPS ? 40.0 : 25.0)
-                        let foldedHeadStall = max(headExcessMs, max(0.0, headWallMs - normalHeadWallBudget))
-                        return HTTPProbeReport(
-                            rttMs: getRTTMs + foldedHeadStall,
-                            isProxyConnection: combinedProxy,
-                            statusCode: getStatus,
-                            usedGETFallback: true
-                        )
-                    }
-                    return HTTPProbeReport(rttMs: nil, isProxyConnection: combinedProxy, statusCode: getStatus, usedGETFallback: true)
-                }
-                return HTTPProbeReport(rttMs: nil, isProxyConnection: usedProxy, statusCode: statusCode, usedGETFallback: true)
             }
             return HTTPProbeReport(rttMs: nil, isProxyConnection: usedProxy, statusCode: statusCode)
         case .failed(let usedProxy):
@@ -814,11 +782,47 @@ public actor NetworkProber {
         }
     }
 
+    private static func evaluateGETRangeProbe(
+        for plan: HTTPProbePlan,
+        timeoutSeconds: TimeInterval,
+        maxRedirects: Int,
+        inheritedProxyUsage: Bool = false,
+        fallbackStatus: Int? = nil,
+        protocolClasses: [AnyClass],
+        syntheticTransactions: [ProbeTransactionTiming]?
+    ) async -> HTTPProbeReport {
+        let outcome = await performGETRangeProbe(
+            url: plan.url,
+            proxyConfiguration: plan.proxyConfiguration,
+            timeoutSeconds: timeoutSeconds,
+            maxRedirects: maxRedirects,
+            protocolClasses: protocolClasses
+        )
+        switch outcome {
+        case .succeeded(let status, let rttMs, _, let getUsedProxy, let collectedTimings):
+            let combinedProxy = inheritedProxyUsage || getUsedProxy
+            let timings = syntheticTransactions ?? collectedTimings
+            if violatesDirectRoutePolicy(proxyConfiguration: plan.proxyConfiguration, transactions: timings) {
+                return HTTPProbeReport(rttMs: nil, isProxyConnection: true, statusCode: status, usedGETFallback: true)
+            }
+            guard isAcceptableStatusCode(status, for: plan.url) else {
+                return HTTPProbeReport(rttMs: nil, isProxyConnection: combinedProxy, statusCode: status, usedGETFallback: true)
+            }
+            return HTTPProbeReport(rttMs: rttMs, isProxyConnection: combinedProxy, statusCode: status, usedGETFallback: true)
+        case .failed(let getUsedProxy):
+            return HTTPProbeReport(
+                rttMs: nil,
+                isProxyConnection: inheritedProxyUsage || getUsedProxy,
+                statusCode: fallbackStatus,
+                usedGETFallback: true
+            )
+        }
+    }
+
     private enum SingleRequestOutcome: Sendable {
         case succeeded(
             statusCode: Int,
             rttMs: Double,
-            excessHandshakeMs: Double,
             redirectCount: Int,
             isProxyConnection: Bool,
             timings: [ProbeTransactionTiming]
@@ -909,7 +913,7 @@ public actor NetworkProber {
                         return .failed(isProxyConnection: usedProxy)
                     }
                     let fallbackMs = (endUptime - startUptime) * 1000.0
-                    let calibrated = calibrateTimings(
+                    let rttMs = calibratedRTTMs(
                         snap.timings,
                         isHTTPS: isHTTPS,
                         cancelledAfterHeaders: false,
@@ -917,8 +921,7 @@ public actor NetworkProber {
                     )
                     return .succeeded(
                         statusCode: http.statusCode,
-                        rttMs: calibrated.rttMs,
-                        excessHandshakeMs: calibrated.excessHandshakeMs,
+                        rttMs: rttMs,
                         redirectCount: snap.redirectCount,
                         isProxyConnection: usedProxy,
                         timings: snap.timings
@@ -927,7 +930,7 @@ public actor NetworkProber {
                     if snap.cancelledAfterHeaders, !snap.rejectedRedirect, let http = snap.headerResponse {
                         let headerEnd = snap.headerReceivedUptime ?? endUptime
                         let fallbackMs = (headerEnd - startUptime) * 1000.0
-                        let calibrated = calibrateTimings(
+                        let rttMs = calibratedRTTMs(
                             snap.timings,
                             isHTTPS: isHTTPS,
                             cancelledAfterHeaders: true,
@@ -936,8 +939,7 @@ public actor NetworkProber {
                         )
                         return .succeeded(
                             statusCode: http.statusCode,
-                            rttMs: calibrated.rttMs,
-                            excessHandshakeMs: calibrated.excessHandshakeMs,
+                            rttMs: rttMs,
                             redirectCount: snap.redirectCount,
                             isProxyConnection: usedProxy,
                             timings: snap.timings
@@ -963,7 +965,7 @@ public actor NetworkProber {
         }
     }
 
-    public func discardPendingInterval() {
+    private func discardPendingInterval() {
         for key in intervals.keys {
             intervals[key]?.reset()
         }
@@ -985,7 +987,6 @@ public actor NetworkProber {
             intervals.removeAll(keepingCapacity: true)
             contexts.removeAll(keepingCapacity: true)
             getFallbackSites.removeAll(keepingCapacity: true)
-            latestReadings.removeAll(keepingCapacity: true)
         }
 
         let enabledSites = sites.filter(\.isEnabled)
@@ -1003,42 +1004,40 @@ public actor NetworkProber {
         dispatches.reserveCapacity(enabledSites.count)
 
         for site in enabledSites {
-            let preferGET = getFallbackSites.contains(site.id)
-            let initialPlan = Self.buildProbePlan(
+            let proxyCfg = Self.resolveProxyConfiguration(
                 for: site,
                 proxyMode: proxy,
-                systemProxies: systemProxies,
-                preferGETRange: preferGET
+                systemProxies: systemProxies
             )
             let key = SiteContextKey(
                 siteID: site.id,
                 url: site.url,
                 routePolicy: site.routePolicy,
-                isEnabled: true,
-                proxyConfiguration: initialPlan.proxyConfiguration
+                proxyConfiguration: proxyCfg
             )
-            let finalPlan: HTTPProbePlan
             if contexts[site.id] != key {
                 contexts[site.id] = key
                 siteGenerations[site.id, default: 0] &+= 1
                 trackers[site.id] = SiteHealthTracker(capacity: 30, latencyLimitMs: site.latencyLimitMs)
                 intervals[site.id] = IntervalBuffer()
                 getFallbackSites.remove(site.id)
-                finalPlan = initialPlan.preferGETRange
-                    ? Self.buildProbePlan(for: site, proxyMode: proxy, systemProxies: systemProxies, preferGETRange: false)
-                    : initialPlan
             } else {
                 trackers[site.id]?.latencyLimitMs = site.latencyLimitMs
                 if forceRestartAll && !shouldResetAll {
                     siteGenerations[site.id, default: 0] &+= 1
                 }
-                finalPlan = initialPlan
             }
+            let plan = Self.buildProbePlan(
+                for: site,
+                proxyMode: proxy,
+                systemProxies: systemProxies,
+                preferGETRange: getFallbackSites.contains(site.id)
+            )
             let gen = max(1, siteGenerations[site.id, default: 1])
             siteGenerations[site.id] = gen
             dispatches.append(PreparedSiteProbe(
                 site: site,
-                plan: finalPlan,
+                plan: plan,
                 proxyMode: proxy,
                 context: key,
                 generation: gen,
@@ -1086,20 +1085,19 @@ public actor NetworkProber {
         }
 
         let liveSystemProxies = proxySettingsReader()
-        let livePlan = Self.buildProbePlan(
-            for: dispatch.site,
-            proxyMode: dispatch.proxyMode,
-            systemProxies: liveSystemProxies
-        )
         let liveKey = SiteContextKey(
             siteID: dispatch.site.id,
             url: dispatch.site.url,
             routePolicy: dispatch.site.routePolicy,
-            isEnabled: dispatch.site.isEnabled,
-            proxyConfiguration: livePlan.proxyConfiguration
+            proxyConfiguration: Self.resolveProxyConfiguration(
+                for: dispatch.site,
+                proxyMode: dispatch.proxyMode,
+                systemProxies: liveSystemProxies
+            )
         )
 
-        guard dispatch.epoch == epoch,
+        guard dispatch.site.isEnabled,
+              dispatch.epoch == epoch,
               liveKey == dispatch.context,
               contexts[dispatch.site.id] == dispatch.context,
               siteGenerations[dispatch.site.id] == dispatch.generation else {
@@ -1137,88 +1135,6 @@ public actor NetworkProber {
             target: dispatch.plan.targetDescription,
             measurement: liveMeasurement
         )
-        if let idx = latestReadings.firstIndex(where: { $0.site.id == dispatch.site.id }) {
-            latestReadings[idx] = liveReading
-        } else {
-            latestReadings.append(liveReading)
-        }
         return .committed(live: liveReading, drainedForHistory: historyReading)
-    }
-
-    public func probe(
-        sites: [ProbeSite],
-        proxy: ProxyMode,
-        wake: Bool = false
-    ) async -> [SiteReading] {
-        let startedAt = clock()
-        let tick = prepareTick(sites: sites, proxy: proxy, forceRestartAll: false, wake: wake)
-        let runner = detailedExecutor
-        let reportsByID = await withTaskGroup(
-            of: (String, HTTPProbeReport).self,
-            returning: [String: HTTPProbeReport].self
-        ) { group in
-            for dispatch in tick.dispatches {
-                group.addTask {
-                    if dispatch.plan.invalidReason != nil {
-                        return (dispatch.site.id, HTTPProbeReport(rttMs: nil, isProxyConnection: false))
-                    }
-                    return (dispatch.site.id, await runner(dispatch.plan))
-                }
-            }
-            var collected: [String: HTTPProbeReport] = [:]
-            for await (siteID, report) in group {
-                collected[siteID] = report
-            }
-            return collected
-        }
-
-        var output: [SiteReading] = []
-        output.reserveCapacity(sites.count)
-        for site in sites {
-            guard site.isEnabled,
-                  let dispatch = tick.dispatches.first(where: { $0.site.id == site.id }) else {
-                output.append(SiteReading(site: site, target: "已停用", measurement: nil))
-                continue
-            }
-            let report = reportsByID[site.id] ?? HTTPProbeReport(rttMs: nil, isProxyConnection: false)
-            if report.usedGETFallback {
-                getFallbackSites.insert(site.id)
-            }
-            var tracker = trackers[site.id] ?? SiteHealthTracker(
-                capacity: 30,
-                latencyLimitMs: site.latencyLimitMs
-            )
-            let measurement = tracker.append([report.rttMs])
-            trackers[site.id] = tracker
-
-            var interval = intervals[site.id] ?? IntervalBuffer()
-            interval.append([report.rttMs])
-            intervals[site.id] = interval
-
-            output.append(SiteReading(site: site, target: dispatch.plan.targetDescription, measurement: measurement))
-        }
-
-        latestReadings = output
-        lastProbeAt = clock()
-        _ = startedAt
-        return output
-    }
-
-    public func drainIntervalReadings() -> [SiteReading] {
-        var snapshot: [SiteReading] = []
-        snapshot.reserveCapacity(latestReadings.count)
-        for reading in latestReadings {
-            guard reading.site.isEnabled, let fallback = reading.measurement else {
-                snapshot.append(reading)
-                continue
-            }
-            let drained = intervals[reading.site.id]?.drain(fallbackSeverity: fallback.severity)
-            snapshot.append(SiteReading(
-                site: reading.site,
-                target: reading.target,
-                measurement: drained ?? fallback
-            ))
-        }
-        return snapshot
     }
 }
