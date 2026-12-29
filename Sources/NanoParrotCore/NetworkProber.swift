@@ -377,7 +377,8 @@ struct RateLimitBackoff: Sendable, Equatable {
     static func retryAfterSeconds(_ header: String?, now: Date = Date()) -> Double? {
         guard let raw = header?.trimmingCharacters(in: .whitespaces), !raw.isEmpty else { return nil }
         let digits = raw.hasPrefix("+") ? raw.dropFirst() : raw[...]
-        if !digits.isEmpty, digits.allSatisfy({ ("0"..."9").contains($0) }) {
+        // 按字节判断，带组合符的数字（如 1️⃣）不算纯数字。
+        if !digits.isEmpty, digits.utf8.allSatisfy({ (48...57).contains($0) }) {
             // 位数过多会超出 Double 范围，同样按上限处理，不能当成无效值提前重试。
             let seconds = min(Double(digits) ?? .infinity, maxRetryAfter)
             return seconds > 0 ? seconds : nil

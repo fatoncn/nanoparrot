@@ -443,7 +443,8 @@ final class ThreeLayerTests: XCTestCase {
             XCTAssertEqual(delay(1, parsed, 0), 604_800, accuracy: 0.01, String(header.prefix(8)))
         }
         XCTAssertEqual(RateLimitBackoff.retryAfterSeconds("+30", now: now), 30)
-        for invalid in ["+", "+0", String(repeating: "0", count: 400), "-" + String(repeating: "9", count: 400), "٣٠"] {
+        for invalid in ["+", "+0", String(repeating: "0", count: 400), "-" + String(repeating: "9", count: 400), "٣٠",
+                        "1\u{FE0F}\u{20E3}", "2\u{0301}", "8\u{FE0F}", "+8\u{FE0F}"] {
             XCTAssertNil(RateLimitBackoff.retryAfterSeconds(invalid, now: now), String(invalid.prefix(8)))
         }
     }
@@ -690,6 +691,35 @@ final class ThreeLayerTests: XCTestCase {
         monitor.refresh()
         try await waitUntil { queries.count == 2 }
         XCTAssertEqual(queries.last, clock.value)
+    }
+
+    /// 每次图表查询恰好读一次时钟，以此计数，被取代的查询也算在内。
+    @MainActor
+    func testOpeningQueriesChartOnceEvenWhenFocusSwitchesLayer() async throws {
+        let queries = Box(0)
+        let monitor = Monitor(
+            defaults: try makeDefaults(), gatewayProber: .stub, history: try HistoryStore(path: ":memory:"),
+            chartNow: { queries.value += 1; return Date(timeIntervalSince1970: 1_798_520_000) }
+        )
+        defer { monitor.stop() }
+        monitor.visible = true
+        func open(from layer: Layer, down: String?) -> Int {
+            monitor.readings = monitor.sites.map { site in
+                let isDown = site.id == down
+                return SiteReading(site: site, target: "", measurement: Measurement(
+                    avg: isDown ? nil : 20, loss: isDown ? 100 : 0, disconnected: isDown, severity: isDown ? .critical : .healthy
+                ))
+            }
+            monitor.selectedLayer = layer
+            queries.value = 0
+            monitor.loadChartForOpening()
+            return queries.value
+        }
+        XCTAssertEqual(open(from: .gateway, down: "cn-direct"), 1, "切到告警层")
+        XCTAssertEqual(monitor.selectedLayer, .direct)
+        XCTAssertEqual(open(from: .direct, down: "cn-direct"), 1, "已在告警层")
+        XCTAssertEqual(open(from: .proxy, down: nil), 1, "无告警")
+        XCTAssertEqual(monitor.selectedLayer, .proxy)
     }
 
     // MARK: - 分层界面

@@ -2,6 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import XCTest
+@testable import NanoParrot
 @testable import NanoParrotCore
 
 final class SelfUpdaterTests: XCTestCase {
@@ -55,6 +56,7 @@ final class SelfUpdaterTests: XCTestCase {
         bundleID: String = SelfUpdater.expectedBundleIdentifier,
         shortVersion: String = "0.3.0",
         displayVersion: String? = nil,
+        executableName: String = "NanoParrot",
         markerText: String = "v0.3.0",
         addSymlink: Bool = false,
         sign: Bool = true,
@@ -77,7 +79,7 @@ final class SelfUpdaterTests: XCTestCase {
         var plistDict: [String: Any] = [
             "CFBundleName": "NanoParrot",
             "CFBundleIdentifier": bundleID,
-            "CFBundleExecutable": "NanoParrot",
+            "CFBundleExecutable": executableName,
             "CFBundlePackageType": "APPL",
             "CFBundleShortVersionString": shortVersion,
             "CFBundleVersion": shortVersion,
@@ -1117,18 +1119,365 @@ final class SelfUpdaterTests: XCTestCase {
             XCTAssertEqual(lstat(kept.path, &st), 0, "Entry must be preserved: \(kept.lastPathComponent)")
         }
 
-        // Verify real FileManager.trashItem path (and immediately remove trashed test item from ~/.Trash)
+        // Trash path, exercised against an isolated trash directory instead of the user's real one.
+        let fakeTrash = try makeTempDir("trash")
         let trashProbe = try createMockAppBundle(in: work, appName: ".NanoParrot.app.old.55555", shortVersion: "0.2.0", sign: false)
-        var trashedDestination: NSURL?
-        defer {
-            if let dest = trashedDestination as URL? {
-                try? fm.removeItem(at: dest)
+        try SelfUpdater.trashOrRemoveItem(at: trashProbe) { url in
+            try fm.moveItem(at: url, to: fakeTrash.appendingPathComponent(url.lastPathComponent))
+        }
+        XCTAssertFalse(fm.fileExists(atPath: trashProbe.path))
+        XCTAssertTrue(fm.fileExists(atPath: fakeTrash.appendingPathComponent(trashProbe.lastPathComponent).path))
+
+        // Trash unavailable -> falls back to direct removal.
+        let removeProbe = try createMockAppBundle(in: work, appName: ".NanoParrot.app.old.55556", shortVersion: "0.2.0", sign: false)
+        try SelfUpdater.trashOrRemoveItem(at: removeProbe) { _ in throw CocoaError(.featureUnsupported) }
+        XCTAssertFalse(fm.fileExists(atPath: removeProbe.path))
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: fakeTrash.path), [trashProbe.lastPathComponent])
+    }
+
+    func testStartupCleanupRemovesOnlyOrphanedStagingDirectoriesOlderThanOneHour() throws {
+        let fm = FileManager.default
+        let tmp = try makeTempDir("orphans")
+        let now = Date()
+
+        func entry(_ name: String, age: TimeInterval, directory: Bool = true) throws -> URL {
+            let url = tmp.appendingPathComponent(name)
+            if directory {
+                try fm.createDirectory(at: url, withIntermediateDirectories: true)
+                try Data("zip".utf8).write(to: url.appendingPathComponent("archive.zip"))
+            } else {
+                try Data("file".utf8).write(to: url)
+            }
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-age)], ofItemAtPath: url.path)
+            return url
+        }
+
+        let orphan = try entry("nanoparrot-update-\(UUID().uuidString)", age: 3700)
+        let kept = [
+            try entry("nanoparrot-update-\(UUID().uuidString)", age: 3500),
+            try entry("nanoparrot-update-\(UUID().uuidString)", age: -7200),
+            try entry("nanoparrot-update-notes", age: 90_000),
+            try entry("other-update-\(UUID().uuidString)", age: 90_000),
+            try entry("nanoparrot-update-\(UUID().uuidString)", age: 90_000, directory: false)
+        ]
+        // A symlink with a matching name must never be followed or removed.
+        let link = tmp.appendingPathComponent("nanoparrot-update-\(UUID().uuidString)")
+        try fm.createSymbolicLink(at: link, withDestinationURL: kept[3])
+
+        let cleaned = SelfUpdater.cleanupOrphanedStagingDirectories(in: tmp, now: now.addingTimeInterval(1))
+        XCTAssertEqual(cleaned.map(\.lastPathComponent), [orphan.lastPathComponent])
+        XCTAssertFalse(fm.fileExists(atPath: orphan.path))
+        for url in kept + [link] {
+            var st = stat()
+            XCTAssertEqual(lstat(url.path, &st), 0, "Entry must be preserved: \(url.lastPathComponent)")
+        }
+
+        // Aging the link itself past the limit still must not qualify it.
+        XCTAssertEqual(
+            SelfUpdater.cleanupOrphanedStagingDirectories(in: tmp, now: now.addingTimeInterval(1), maxAge: -10_000)
+                .contains { $0.lastPathComponent == link.lastPathComponent },
+            false
+        )
+        XCTAssertTrue(fm.fileExists(atPath: kept[3].path))
+    }
+
+    // MARK: - 7. Fail-Closed Validation & Bounded Subprocesses
+
+    func testValidateBundleTreeFailsClosedOnUnreadableSubdirectory() throws {
+        let work = try makeTempDir("unreadable")
+        let app = try createMockAppBundle(in: work, sign: false)
+        XCTAssertNoThrow(try SelfUpdater.validateBundleTree(at: app))
+
+        let hidden = app.appendingPathComponent("Contents/Resources/hidden", isDirectory: true)
+        try FileManager.default.createDirectory(at: hidden, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            atPath: hidden.appendingPathComponent("link").path, withDestinationPath: "/etc/hosts"
+        )
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: hidden.path)
+        XCTAssertThrowsError(try SelfUpdater.validateBundleTree(at: app)) { error in
+            guard case .invalidArchiveLayout(let detail) = error as? SelfUpdater.Failure else {
+                return XCTFail("Expected invalidArchiveLayout, got \(error)")
+            }
+            XCTAssertTrue(detail.contains("cannot enumerate"), detail)
+        }
+    }
+
+    func testCodeSignatureRequiresHardenedRuntimeAndRejectsGetTaskAllow() throws {
+        let work = try makeTempDir("hardened")
+        let entitlements = work.appendingPathComponent("debug.plist")
+        try PropertyListSerialization.data(
+            fromPropertyList: ["com.apple.security.get-task-allow": true], format: .xml, options: 0
+        ).write(to: entitlements)
+
+        func assertRejected(_ app: URL, _ reason: String, line: UInt = #line) {
+            XCTAssertThrowsError(try SelfUpdater.verifyCodeSignature(of: app), line: line) { error in
+                guard case .codesignVerificationFailed(let detail) = error as? SelfUpdater.Failure else {
+                    return XCTFail("Expected codesignVerificationFailed, got \(error)", line: line)
+                }
+                XCTAssertTrue(detail.contains(reason), detail, line: line)
             }
         }
-        try fm.trashItem(at: trashProbe, resultingItemURL: &trashedDestination)
-        XCTAssertFalse(fm.fileExists(atPath: trashProbe.path))
-        XCTAssertNotNil(trashedDestination)
+
+        let app = try createMockAppBundle(in: work)
+        XCTAssertNoThrow(try SelfUpdater.verifyCodeSignature(of: app))
+
+        XCTAssertEqual(try runTool("/usr/bin/codesign", ["--force", "-s", "-", app.path]), 0)
+        assertRejected(app, "missing hardened runtime")
+
+        XCTAssertEqual(try runTool("/usr/bin/codesign", [
+            "--force", "--options", "runtime", "--entitlements", entitlements.path, "-s", "-", app.path
+        ]), 0)
+        assertRejected(app, "get-task-allow")
+
+        // A universal header announcing more slices than it contains must be rejected, not partially checked.
+        let truncated = work.appendingPathComponent("truncated")
+        let words: [UInt32] = [0xCAFE_BABE, 2, 0x0100_0007, 3, 0x4000, 0x1000, 14]
+        try Data(words.flatMap { word in (0..<4).map { UInt8(truncatingIfNeeded: word >> (24 - 8 * $0)) } }).write(to: truncated)
+        XCTAssertThrowsError(try SelfUpdater.verifyHardenedRuntime(of: truncated)) { error in
+            XCTAssertEqual(
+                error as? SelfUpdater.Failure, .codesignVerificationFailed("truncated Mach-O header in truncated")
+            )
+        }
+
+        // A non-Mach-O main executable has no slices to vouch for and must be rejected.
+        let script = work.appendingPathComponent("NanoParrot")
+        try Data("#!/bin/sh\n".utf8).write(to: script)
+        XCTAssertThrowsError(try SelfUpdater.verifyHardenedRuntime(of: script))
     }
+
+    func testBundleMetadataRequiresExpectedExecutableName() throws {
+        let app = try createMockAppBundle(in: try makeTempDir("executable"), executableName: "Other", sign: false)
+        XCTAssertThrowsError(try SelfUpdater.validateBundleMetadata(
+            at: app,
+            expectedVersion: SemVer(major: 0, minor: 3, patch: 0),
+            currentVersion: SemVer(major: 0, minor: 2, patch: 0)
+        )) { error in
+            XCTAssertEqual(error as? SelfUpdater.Failure, .invalidArchiveLayout("unexpected CFBundleExecutable: Other"))
+        }
+    }
+
+    func testRunProcessAllowsOutputToDrainAfterChildExitsBeforeDeadline() throws {
+        // The shell exits at once; its background child keeps the pipe open past the 1 s process deadline.
+        let result = try SelfUpdater.runProcess(
+            executablePath: "/bin/sh", arguments: ["-c", "(/bin/sleep 1.5; echo late) & echo early"], timeout: 1
+        )
+        XCTAssertEqual(result.status, 0)
+        XCTAssertEqual(result.output, "early\nlate")
+    }
+
+    func testRunProcessKillsHungChildAndCapturesLargeOutput() throws {
+        let pidFile = try makeTempDir("hung").appendingPathComponent("pid")
+        let start = ProcessInfo.processInfo.systemUptime
+        XCTAssertThrowsError(try SelfUpdater.runProcess(
+            executablePath: "/bin/sh",
+            arguments: ["-c", "trap '' TERM; echo $$ > \"$1\"; while :; do :; done", "sh", pidFile.path],
+            timeout: 1
+        )) { error in
+            guard case .processTimedOut(let detail) = error as? SelfUpdater.Failure else {
+                return XCTFail("Expected processTimedOut, got \(error)")
+            }
+            XCTAssertTrue(detail.contains("sh"), detail)
+        }
+        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - start, 10)
+        let pid = try XCTUnwrap(pid_t(String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+        XCTAssertFalse(SelfUpdater.isProcessAlive(pid), "Hung child must be killed and reaped")
+
+        // Output larger than the pipe buffer must neither deadlock nor be lost.
+        let large = try SelfUpdater.runProcess(
+            executablePath: "/bin/sh",
+            arguments: ["-c", "/usr/bin/head -c 300000 /dev/zero | /usr/bin/tr '\\0' x; echo oops >&2; exit 3"],
+            timeout: 20
+        )
+        XCTAssertEqual(large.status, 3)
+        XCTAssertGreaterThan(large.output.count, 300_000)
+        XCTAssertTrue(large.output.hasSuffix("oops"))
+    }
+
+    func testFailureDescriptionsKeepUnderlyingCauseWithoutSensitiveParts() {
+        let posix = NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC))
+        let cocoa = NSError(domain: NSCocoaErrorDomain, code: 640, userInfo: [NSUnderlyingErrorKey: posix])
+        let staging = SelfUpdater.Failure.stagingFailed(SelfUpdater.describe(cocoa)).localizedDescription
+        XCTAssertTrue(staging.hasPrefix("创建临时目录失败："), staging)
+        XCTAssertTrue(staging.contains("NSCocoaErrorDomain 640"), staging)
+        XCTAssertTrue(staging.contains("NSPOSIXErrorDomain 28"), staging)
+
+        XCTAssertEqual(
+            SelfUpdater.Failure.extractFailed("ditto:\n  \(NSHomeDirectory())/a.zip: bad").localizedDescription,
+            "解压更新包失败：ditto: ~/a.zip: bad"
+        )
+        XCTAssertEqual(
+            SelfUpdater.Failure.disallowedURL("https://cdn.example.com/a.zip?X-Amz-Signature=secret").localizedDescription,
+            "下载地址未通过官方 HTTPS 域名白名单校验：https://cdn.example.com"
+        )
+        XCTAssertEqual(
+            SelfUpdater.Failure.downloadFailed(
+                "GET \"https://user:pass@cdn.example.com:8443/a.zip?X-Amz-Signature=secret\" via HTTPS://b.example.com?t=1 failed"
+            ).localizedDescription,
+            "下载更新包失败，请检查网络连接：GET \"https://cdn.example.com\" via HTTPS://b.example.com failed"
+        )
+        XCTAssertEqual(
+            SelfUpdater.Failure.unexpected("https:///a?sig=secret").localizedDescription, "自动更新失败：https://"
+        )
+        XCTAssertLessThan(SelfUpdater.Failure.extractFailed(String(repeating: "x", count: 5000)).localizedDescription.count, 400)
+        XCTAssertEqual(SelfUpdater.Failure.invalidSignature.localizedDescription, "Ed25519 签名校验失败，已中止更新")
+    }
+
+    // MARK: - 8. Install State: Retry, Ordering, Hand-Off Recovery, SIGTERM
+
+    private func makeSignedUpdate() throws -> AvailableUpdate {
+        let base = "https://github.com/fatoncn/nanoparrot/releases"
+        let zip = "\(base)/download/v0.3.0/NanoParrot-v0.3.0-macos-universal.zip"
+        return AvailableUpdate(
+            version: SemVer(major: 0, minor: 3, patch: 0),
+            url: try XCTUnwrap(URL(string: "\(base)/tag/v0.3.0")),
+            archiveURL: try XCTUnwrap(URL(string: zip)),
+            signatureURL: try XCTUnwrap(URL(string: "\(zip).sig"))
+        )
+    }
+
+    @MainActor
+    func testFailedInstallPublishesProgressInOrderThenFailureAndCanBeRetried() async throws {
+        let update = try makeSignedUpdate()
+        let attempts = LockedCounter()
+        let lateProgress = LockedBox<UpdateInstallCoordinator.ProgressHandler>()
+        var states: [UpdateUIState] = []
+        let coordinator = UpdateInstallCoordinator(
+            publish: { states.append($0) },
+            install: { _, onProgress in
+                attempts.increment()
+                lateProgress.set(onProgress)
+                for stage in [SelfUpdater.Stage.downloading, .verifying, .staging] { onProgress(stage) }
+                throw SelfUpdater.Failure.targetDirectoryPermissionDenied("denied by system")
+            }
+        )
+
+        for attempt in 1...10 {
+            states.removeAll()
+            var reported: SelfUpdater.Failure?
+            let task = try XCTUnwrap(coordinator.start(update) { reported = $0 })
+            XCTAssertTrue(coordinator.isUpdating)
+            XCTAssertNil(coordinator.start(update) { _ in XCTFail("Concurrent install must be rejected") })
+            await task.value
+
+            let message = SelfUpdater.Failure.targetDirectoryPermissionDenied("denied by system").localizedDescription
+            let expected: [UpdateUIState] = [
+                .updating(SelfUpdater.Stage.downloading.statusText),
+                .updating(SelfUpdater.Stage.downloading.statusText),
+                .updating(SelfUpdater.Stage.verifying.statusText),
+                .updating(SelfUpdater.Stage.staging.statusText),
+                .failed(message, fallbackURL: update.url, retryUpdate: update)
+            ]
+            XCTAssertEqual(states, expected)
+            XCTAssertEqual(reported, .targetDirectoryPermissionDenied("denied by system"))
+            XCTAssertFalse(coordinator.isUpdating)
+            XCTAssertEqual(attempts.value, attempt)
+
+            // Progress arriving after the failure must be dropped.
+            lateProgress.get()?(.restarting)
+            await Task.yield()
+            XCTAssertEqual(states, expected)
+        }
+    }
+
+    @MainActor
+    func testHandoffWithoutExitRecoversToRetryableStateAndLeavesNoRemnants() async throws {
+        let key = Curve25519.Signing.PrivateKey()
+        let parentDir = try makeTempDir("handoff-parent")
+        let installedApp = try createMockAppBundle(in: parentDir, shortVersion: "0.2.0", markerText: "installed")
+        let srcDir = try makeTempDir("handoff-src")
+        _ = try createMockAppBundle(in: srcDir, shortVersion: "0.3.0")
+        let zipData = try zipDirectory(srcDir, to: try makeTempDir("handoff-zip").appendingPathComponent("a.zip"))
+        let sigData = Data(try signArchive(zipData, with: key).utf8)
+        let update = try makeSignedUpdate()
+
+        // currentPID defaults to this test process, which stays alive like an app that refused to quit.
+        let environment = SelfUpdater.ExecutionEnvironment(
+            targetAppURL: installedApp,
+            currentVersion: SemVer(major: 0, minor: 2, patch: 0),
+            publicKeyBase64: key.publicKey.rawRepresentation.base64EncodedString(),
+            downloader: { url, _ in url.pathExtension == "sig" ? sigData : zipData },
+            terminateApp: {},
+            openCommand: "/usr/bin/true",
+            maxWaitTenths: 3
+        )
+        var states: [UpdateUIState] = []
+        let coordinator = UpdateInstallCoordinator(
+            publish: { states.append($0) },
+            install: { update, onProgress in
+                let handoff = try await SelfUpdater.performUpdate(update: update, environment: environment, onProgress: onProgress)
+                await SelfUpdater.waitForHandoffToSettle(handoff)
+            }
+        )
+        for _ in 1...2 {
+            var reported: SelfUpdater.Failure?
+            await coordinator.start(update) { reported = $0 }?.value
+            XCTAssertEqual(reported, .appDidNotExit)
+            XCTAssertFalse(coordinator.isUpdating)
+            XCTAssertEqual(states.suffix(2), [
+                .updating(SelfUpdater.Stage.restarting.statusText),
+                .failed(SelfUpdater.Failure.appDidNotExit.localizedDescription, fallbackURL: update.url, retryUpdate: update)
+            ])
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: parentDir.path), ["NanoParrot.app"])
+        }
+
+        // A script that never gives up is killed at the deadline.
+        let stuck = Process()
+        stuck.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        stuck.arguments = ["30"]
+        try stuck.run()
+        await SelfUpdater.waitForHandoffToSettle(stuck, timeout: 0.3)
+        guard !stuck.isRunning else { return XCTFail("Stuck script must be killed and reaped on return") }
+        XCTAssertEqual(stuck.terminationReason, .uncaughtSignal)
+    }
+
+    @MainActor
+    func testSIGTERMIsHandledWhileFailureAlertIsOpen() throws {
+        let update = try makeSignedUpdate()
+        var signalReceived = false
+        let source = MainRunLoop.onSIGTERM { signalReceived = true }
+        defer {
+            source.cancel()
+            signal(SIGTERM, SIG_DFL)
+        }
+
+        var handledWhileOpen: Bool?
+        let coordinator = UpdateInstallCoordinator(
+            publish: { _ in },
+            install: { _, _ in throw SelfUpdater.Failure.invalidSignature }
+        )
+        coordinator.start(update) { _ in
+            MainRunLoop.present {
+                // Stands in for NSAlert.runModal(): a nested main run loop that has not returned yet.
+                kill(getpid(), SIGTERM)
+                let deadline = Date().addingTimeInterval(3)
+                while !signalReceived, Date() < deadline {
+                    RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
+                }
+                handledWhileOpen = signalReceived
+            }
+        }
+        let deadline = Date().addingTimeInterval(10)
+        while handledWhileOpen == nil, Date() < deadline {
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+        XCTAssertEqual(handledWhileOpen, true, "SIGTERM must be handled before the alert is dismissed")
+    }
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    var value: Int { lock.withLock { count } }
+    func increment() { lock.withLock { count += 1 } }
+}
+
+private final class LockedBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value?
+
+    func set(_ value: Value) { lock.withLock { stored = value } }
+    func get() -> Value? { lock.withLock { stored } }
 }
 
 private final class LockedFlag: @unchecked Sendable {

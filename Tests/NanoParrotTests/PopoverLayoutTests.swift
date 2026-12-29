@@ -362,6 +362,7 @@ final class PopoverLayoutTests: XCTestCase {
             .available(signedUpdate, canSelfUpdate: false),
             .updating("正在下载并验签…"),
             .failed("无权写入当前应用所在目录", fallbackURL: releaseURL),
+            .failed("无权写入当前应用所在目录，或被系统「App 管理」权限拦截：Permission denied", fallbackURL: releaseURL, retryUpdate: signedUpdate),
             .failed("检查更新失败，请稍后重试", fallbackURL: nil)
         ]
 
@@ -375,6 +376,78 @@ final class PopoverLayoutTests: XCTestCase {
             XCTAssertEqual(view.fittingSize.width, 358, accuracy: 0.5, "width for \(state)")
             XCTAssertLessThanOrEqual(view.fittingSize.height, PopoverView.maxPopoverHeight + 0.5, "height for \(state)")
         }
+    }
+
+    func testFailedInstallRowOffersBothRetryAndDownloadPage() throws {
+        let releaseURL = try XCTUnwrap(URL(string: "https://github.com/fatoncn/nanoparrot/releases/tag/v0.3.0"))
+        let update = AvailableUpdate(version: SemVer(major: 0, minor: 3, patch: 0), url: releaseURL)
+        // 单站点加空的代理层让设置页不超过封顶高度，「软件更新」行无需滚动即可点击。
+        let model = Monitor(defaults: makeSingleSiteDefaults())
+        model.selectedLayer = .proxy
+        var installs: [AvailableUpdate] = []
+        var opened: [URL] = []
+        var checks = 0
+        model.onInstallUpdate = { installs.append($0) }
+        model.onOpenUpdateURL = { opened.append($0) }
+        model.onCheckForUpdates = { checks += 1 }
+        model.updateState = .failed(
+            "无权写入当前应用所在目录，或被系统「App 管理」权限拦截：Permission denied", fallbackURL: releaseURL, retryUpdate: update
+        )
+
+        let anchorWindow = NSWindow(
+            contentRect: NSRect(x: 400, y: 700, width: 40, height: 24), styleMask: .borderless, backing: .buffered, defer: false
+        )
+        anchorWindow.isReleasedWhenClosed = false
+        let anchorView = NSView(frame: NSRect(x: 0, y: 0, width: 40, height: 24))
+        anchorWindow.contentView = anchorView
+        anchorWindow.orderFront(nil)
+        defer { anchorWindow.orderOut(nil) }
+        let controller = NSHostingController(rootView: PopoverView(model: model, expanded: true))
+        controller.sizingOptions = [.preferredContentSize, .intrinsicContentSize]
+        let popover = NSPopover()
+        popover.behavior = .applicationDefined
+        popover.contentViewController = controller
+        PopoverSizeSync.sync(controller: controller, popover: popover)
+        popover.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .minY)
+        defer { popover.close() }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        let view = controller.view
+        let window = try XCTUnwrap(view.window)
+
+        // 「软件更新」行中线距底边 29pt；「重试」贴右缘 334pt，「下载页」紧邻其左。
+        func click(x: CGFloat) throws {
+            let target = NSPoint(x: x, y: view.bounds.maxY - 29)
+            // macOS 14/15 的带边框按钮是真实 NSButton，合成 mouseDown 会进入跟踪循环一直等待 mouseUp，故直接触发。
+            func nativeButton(_ node: NSView) -> NSButton? {
+                if let button = node as? NSButton, button.convert(button.bounds, to: view).contains(target) { return button }
+                return node.subviews.lazy.compactMap(nativeButton).first
+            }
+            if let button = nativeButton(view) {
+                button.performClick(nil)
+            } else {
+                for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                    window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(
+                        with: type, location: view.convert(target, to: nil), modifierFlags: [],
+                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                        context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+                    )))
+                }
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        }
+
+        try click(x: 318)
+        XCTAssertEqual(installs, [update], "「重试」必须直接重新安装失败的版本")
+        try click(x: 270)
+        XCTAssertEqual(opened, [releaseURL], "「下载页」必须保留")
+        XCTAssertEqual(checks, 0)
+
+        // 仅检查失败时没有可安装版本，「重试」重新检查。
+        model.updateState = .failed("检查更新失败，请稍后重试", fallbackURL: nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        try click(x: 318)
+        XCTAssertEqual(checks, 1)
+        XCTAssertEqual(installs.count, 1)
     }
 
     func testPopoverHeightCappedAndScrollableWithPopulatedBuckets() throws {

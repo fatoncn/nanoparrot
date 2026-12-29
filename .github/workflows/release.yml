@@ -12,6 +12,7 @@ permissions:
 jobs:
   release:
     runs-on: macos-15
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -43,6 +44,10 @@ jobs:
 
       - name: Run unit tests
         run: swift test
+
+      # Release optimizations can expose lifetime bugs that debug tests miss.
+      - name: Run updater and core tests in release configuration
+        run: swift test -c release --filter 'SelfUpdaterTests|CoreTests'
 
       - name: Build universal release archive and installer
         run: ./scripts/build-app.sh --universal
