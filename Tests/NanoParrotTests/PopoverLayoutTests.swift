@@ -16,12 +16,16 @@ final class PopoverLayoutTests: XCTestCase {
         tempSuites.removeAll()
     }
 
-    private func makeDefaults(proxy: ProxyChoice = .systemAuto, extraSites: Int = 0) -> UserDefaults {
+    private func makeDefaults(
+        proxy: ProxyChoice = .systemAuto,
+        extraSites: Int = 0,
+        expandedMetrics: String = ""
+    ) -> UserDefaults {
         let suite = "com.fatoncn.nanoparrot.layout.\(UUID().uuidString)"
         tempSuites.append(suite)
         let defaults = UserDefaults(suiteName: suite)!
         defaults.set("iconOnlyAlertOnIssue", forKey: "display")
-        defaults.set("", forKey: "expandedMetrics")
+        defaults.set(expandedMetrics, forKey: "expandedMetrics")
         defaults.set(proxy.rawValue, forKey: "proxyMode")
         defaults.set("proxy.example.org", forKey: "proxyHost")
         defaults.set("8080", forKey: "proxyPort")
@@ -39,14 +43,63 @@ final class PopoverLayoutTests: XCTestCase {
         return defaults
     }
 
+    private func populateSampleChart(on model: Monitor) {
+        let end = Date(timeIntervalSince1970: 1_798_528_592)
+        model.end = end
+        model.buckets = (0..<60).map { idx in
+            let avg = 160.0 + Double(idx % 5) * 8.0
+            let peak = idx == 42 ? 878.0 : avg + 22.0
+            return Bucket(
+                date: end.addingTimeInterval(Double(idx - 60) * 15.0),
+                average: avg,
+                maximum: peak,
+                loss: idx == 42 ? 13.3 : 0,
+                samples: 5,
+                responses: idx == 42 ? 4 : 5
+            )
+        }
+        model.readings = model.sites.filter(\.isEnabled).map { site in
+            SiteReading(
+                site: site,
+                target: "直连 · example.com",
+                measurement: Measurement(avg: 48, max: 72, jitter: 6, loss: 0, disconnected: false, severity: .healthy)
+            )
+        }
+    }
+
     private func host(
         expanded: Bool,
         proxy: ProxyChoice = .systemAuto,
         extraSites: Int = 0,
-        editorMode: SiteEditorMode? = nil
+        editorMode: SiteEditorMode? = nil,
+        withBuckets: Bool = false,
+        expandedMetrics: String = ""
     ) -> NSView {
-        let defaults = makeDefaults(proxy: proxy, extraSites: extraSites)
-        let model = Monitor(defaults: defaults)
+        let defaults = makeDefaults(proxy: proxy, extraSites: extraSites, expandedMetrics: expandedMetrics)
+        var sys = SystemMetrics()
+        sys.cpu = 42
+        sys.cpuProcessesReady = true
+        sys.topCPUProcesses = [
+            ProcessUsage(pid: 1, name: "procA", value: "12.0%"),
+            ProcessUsage(pid: 2, name: "procB", value: "8.0%"),
+            ProcessUsage(pid: 3, name: "procC", value: "5.0%")
+        ]
+        sys.topMemoryProcesses = [
+            ProcessUsage(pid: 1, name: "procA", value: "2.1G"),
+            ProcessUsage(pid: 2, name: "procB", value: "1.4G"),
+            ProcessUsage(pid: 3, name: "procC", value: "900M")
+        ]
+        sys.applyDisk(DiskSnapshot(
+            used: 400_000_000_000,
+            available: 100_000_000_000,
+            strictAvailable: 80_000_000_000,
+            total: 500_000_000_000,
+            externalVolumes: [VolumeUsage(path: "/Volumes/Ext", name: "ExtSSD", used: 200_000_000_000, available: 300_000_000_000, total: 500_000_000_000, usage: 0.4)]
+        ))
+        let model = Monitor(metrics: LiveMetrics(current: sys), defaults: defaults)
+        if withBuckets {
+            populateSampleChart(on: model)
+        }
         let view = NSHostingView(rootView: PopoverView(model: model, expanded: expanded, initialEditorMode: editorMode))
         view.appearance = NSAppearance(named: .darkAqua)
         view.frame = NSRect(origin: .zero, size: view.fittingSize)
@@ -235,6 +288,69 @@ final class PopoverLayoutTests: XCTestCase {
             view.layoutSubtreeIfNeeded()
             XCTAssertEqual(view.fittingSize.width, 358, accuracy: 0.5, "width for \(state)")
             XCTAssertLessThan(view.fittingSize.height, 600, "height for \(state)")
+        }
+    }
+
+    func testPopoverHeightCappedAndScrollableWithPopulatedBuckets() throws {
+        // 注入真实非空图表桶后，验证 3 站 / 6 站、自动 / 手动代理、内联编辑展开及系统三项细项全开总高均 <= 620pt
+        let threeCollapsed = host(expanded: false, proxy: .systemAuto, extraSites: 0, withBuckets: true)
+        let threeAuto = host(expanded: true, proxy: .systemAuto, extraSites: 0, withBuckets: true)
+        let threeManual = host(expanded: true, proxy: .manual, extraSites: 0, withBuckets: true)
+        XCTAssertEqual(threeCollapsed.fittingSize.width, 358, accuracy: 0.5)
+        XCTAssertEqual(threeAuto.fittingSize.width, 358, accuracy: 0.5)
+        XCTAssertEqual(threeManual.fittingSize.width, 358, accuracy: 0.5)
+        // 自然高度 <= 600pt 时（折叠态与 3 站自动代理展开态）保持紧凑自适应高；超出上限时封顶 <= 620pt
+        XCTAssertLessThan(threeCollapsed.fittingSize.height, 400)
+        XCTAssertLessThanOrEqual(threeAuto.fittingSize.height, 600)
+        XCTAssertGreaterThan(threeAuto.fittingSize.height, threeCollapsed.fittingSize.height + 150)
+        XCTAssertLessThanOrEqual(threeManual.fittingSize.height, 620)
+
+        let tallCases: [(String, NSView)] = [
+            ("3站-手动代理", threeManual),
+            ("6站-自动代理", host(expanded: true, proxy: .systemAuto, extraSites: 3, withBuckets: true)),
+            ("6站-手动代理", host(expanded: true, proxy: .manual, extraSites: 3, withBuckets: true)),
+            ("6站-新增站点表单", host(expanded: true, proxy: .manual, extraSites: 3, editorMode: .adding, withBuckets: true)),
+            ("6站-编辑站点表单", host(expanded: true, proxy: .manual, extraSites: 3, editorMode: .editing("cn-direct"), withBuckets: true)),
+            ("6站-编辑+系统三项全展开", host(expanded: true, proxy: .manual, extraSites: 3, editorMode: .editing("cn-direct"), withBuckets: true, expandedMetrics: "cpu,memory,disk"))
+        ]
+
+        for (label, view) in tallCases {
+            XCTAssertEqual(view.fittingSize.width, 358, accuracy: 0.5, "\(label) width")
+            XCTAssertLessThanOrEqual(view.fittingSize.height, 620, "\(label) height must be capped <= 620pt")
+
+            // 触发一次离屏位图渲染，使 SwiftUI ScrollView 在无窗口模式下物化内部 documentView 尺寸
+            let warmRep = try XCTUnwrap(NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width * 2), pixelsHigh: Int(view.bounds.height * 2),
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+            ))
+            warmRep.size = view.bounds.size
+            view.cacheDisplay(in: view.bounds, to: warmRep)
+
+            // 查找外层按需滚动的 NSScrollView（区分于站点列表 57pt 局部滚动区），验证可顺滑滚到底部触达设置与保存/取消按钮
+            var outerScroll: NSScrollView?
+            func findOuterScroll(_ node: NSView) {
+                if let sv = node as? NSScrollView, sv.bounds.height >= 400 {
+                    outerScroll = sv
+                    return
+                }
+                node.subviews.forEach(findOuterScroll)
+            }
+            findOuterScroll(view)
+            let sv = try XCTUnwrap(outerScroll, "\(label) must provide outer vertical NSScrollView")
+            let doc = try XCTUnwrap(sv.documentView, "\(label) scrollView must have documentView")
+            doc.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(doc.bounds.height, sv.contentView.bounds.height, "\(label) document must exceed viewport")
+            let maxY = doc.bounds.height - sv.contentView.bounds.height
+            sv.contentView.scroll(to: sv.contentView.isFlipped ? NSPoint(x: 0, y: maxY) : .zero)
+            sv.reflectScrolledClipView(sv.contentView)
+            view.layoutSubtreeIfNeeded()
+            let visible = sv.contentView.documentVisibleRect
+            if sv.contentView.isFlipped {
+                XCTAssertEqual(visible.maxY, doc.bounds.height, accuracy: 1.0, "\(label) must reach bottom controls")
+            } else {
+                XCTAssertEqual(visible.minY, 0, accuracy: 1.0, "\(label) must reach bottom controls")
+            }
         }
     }
 }

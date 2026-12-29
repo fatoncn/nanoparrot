@@ -15,6 +15,10 @@ final class PopoverContrastTests: XCTestCase {
         var height: Int { rep.pixelsHigh }
 
         func rgba(_ x: Int, _ y: Int) -> [Int] {
+            guard x >= 0, x < width, y >= 0, y < height else {
+                XCTFail("Bitmap out-of-bounds pixel access (\(x), \(y)) in \(width)x\(height)")
+                return [0, 0, 0, 255]
+            }
             let start = rep.bitmapData! + y * rep.bytesPerRow + x * 4
             return (0..<4).map { Int(start[$0]) }
         }
@@ -272,11 +276,19 @@ final class PopoverContrastTests: XCTestCase {
         let allDown: [SiteReading] = sites.map {
             SiteReading(site: $0, target: $0.url, measurement: Measurement())
         }
+        let firstTickAllFailed: [SiteReading] = sites.map {
+            SiteReading(
+                site: $0,
+                target: $0.url,
+                measurement: Measurement(avg: nil, max: nil, jitter: nil, loss: 100, disconnected: false, severity: .healthy)
+            )
+        }
         let cases: [(String, [SiteReading], SystemMetrics, BadgeStyle)] = [
             ("healthy", healthy, SystemMetrics(), .healthy),
             ("warning", healthy, warning, .warning),
             ("critical", allDown, SystemMetrics(), .critical),
-            ("pending", [], SystemMetrics(), .pending)
+            ("pending", [], SystemMetrics(), .pending),
+            ("pending-first-tick-failed", firstTickAllFailed, SystemMetrics(), .pending)
         ]
         for scheme in Self.schemes {
             for (name, readings, system, style) in cases {
@@ -380,12 +392,34 @@ final class PopoverContrastTests: XCTestCase {
         }
     }
 
+    private func scrollToBottomIfNeeded(_ root: NSView) throws {
+        // 先触发一次离屏渲染让 SwiftUI ScrollView 物化 documentView 真实尺寸，再滚动到底部
+        _ = try snapshot(root)
+        func visit(_ node: NSView) {
+            if let scrollView = node as? NSScrollView,
+               scrollView.bounds.height >= 400,
+               let docView = scrollView.documentView {
+                docView.layoutSubtreeIfNeeded()
+                let maxY = max(0, docView.bounds.height - scrollView.contentView.bounds.height)
+                if maxY > 0 {
+                    let target = scrollView.contentView.isFlipped ? NSPoint(x: 0, y: maxY) : .zero
+                    scrollView.contentView.scroll(to: target)
+                    scrollView.reflectScrolledClipView(scrollView.contentView)
+                }
+            }
+            node.subviews.forEach(visit)
+        }
+        visit(root)
+        root.layoutSubtreeIfNeeded()
+    }
+
     /// 只覆盖自绘标签、分段、站点列表与输入框；`.borderedProminent`、复选框和禁用态等系统原生控件外观由系统决定，不在此断言。
     func testRenderedSettingsContrast() throws {
         for scheme in Self.schemes {
             let emptyProxyDefaults = makeDefaults(proxy: .manual, proxyHost: "")
             let model = sampleModel(defaults: emptyProxyDefaults)
             let view = host(PopoverView(model: model, expanded: true, initialEditorMode: .editing("cn-direct")), scheme.appearance)
+            try scrollToBottomIfNeeded(view)
             let bitmap = try snapshot(view)
             var siteNameMidY: CGFloat?
             var proxyPortMidY: CGFloat?
@@ -418,9 +452,11 @@ final class PopoverContrastTests: XCTestCase {
                 XCTAssertGreaterThanOrEqual(ratio, 4.5, "\(scheme.name) \(region.name)")
             }
 
-            // 代理设置有效时，更新行位于设置卡最底行（外底边距 10 + 卡片内边距 8 + 控件半高 11 = 29pt）。
+            // 代理设置有效且滚动到底部时，更新行位于设置卡最底行（外底边距 10 + 卡片内边距 8 + 控件半高 11 = 29pt）。
             let validDefaults = makeDefaults(proxy: .manual, proxyHost: "proxy.example.org")
-            let valid = try render(PopoverView(model: sampleModel(defaults: validDefaults), expanded: true), scheme.appearance)
+            let validView = host(PopoverView(model: sampleModel(defaults: validDefaults), expanded: true), scheme.appearance)
+            try scrollToBottomIfNeeded(validView)
+            let valid = try snapshot(validView)
             let mid = valid.height - 58
             XCTAssertGreaterThanOrEqual(
                 try textContrast(valid, x: 168..<310, y: (mid - 14)..<(mid + 14)), 4.5, "\(scheme.name) 当前版本"

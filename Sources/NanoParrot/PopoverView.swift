@@ -31,6 +31,8 @@ struct PopoverView: View {
     }
 
     static let appVersion: String = appVersion(bundle: .main)
+    static let popoverWidth: CGFloat = 358
+    static let maxPopoverHeight: CGFloat = 608
 
     @ObservedObject var model: Monitor
     @State private var expanded: Bool
@@ -43,6 +45,28 @@ struct PopoverView: View {
     }
 
     var body: some View {
+        ViewThatFits(in: .vertical) {
+            popoverContent
+            VerticalPopoverScrollView(width: Self.popoverWidth, maxHeight: Self.maxPopoverHeight) {
+                popoverContent
+            }
+            .frame(width: Self.popoverWidth, height: Self.maxPopoverHeight)
+        }
+        .frame(width: Self.popoverWidth)
+        .frame(maxHeight: Self.maxPopoverHeight)
+        .background {
+            PopoverBackdrop()
+            GeometryReader { proxy in
+                Color.clear.preference(key: PopoverSizePreferenceKey.self, value: proxy.size)
+            }
+        }
+        .onPreferenceChange(PopoverSizePreferenceKey.self) { size in
+            guard size.width > 0, size.height > 0 else { return }
+            model.onContentSizeChange?(size)
+        }
+    }
+
+    private var popoverContent: some View {
         VStack(spacing: 9) {
             SystemCard(metrics: model.metrics, defaults: model.defaults)
             NetworkSection(model: model)
@@ -73,18 +97,79 @@ struct PopoverView: View {
         .monospacedDigit()
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .frame(width: 358)
+        .frame(width: Self.popoverWidth)
         .fixedSize(horizontal: false, vertical: true)
-        .background {
-            PopoverBackdrop()
-            GeometryReader { proxy in
-                Color.clear.preference(key: PopoverSizePreferenceKey.self, value: proxy.size)
+    }
+}
+
+private final class AutoSizingHostingView<Content: View>: NSHostingView<Content> {
+    var fixedWidth: CGFloat = PopoverView.popoverWidth
+    var minViewportHeight: CGFloat = PopoverView.maxPopoverHeight
+    private var isSyncingFrame = false
+
+    override func invalidateIntrinsicContentSize() {
+        super.invalidateIntrinsicContentSize()
+        syncDocumentFrame()
+    }
+
+    override func layout() {
+        super.layout()
+        syncDocumentFrame()
+    }
+
+    func syncDocumentFrame() {
+        guard !isSyncingFrame else { return }
+        isSyncingFrame = true
+        defer { isSyncingFrame = false }
+        let fit = fittingSize
+        guard fit.height > 0 else { return }
+        let target = NSSize(width: fixedWidth, height: max(fit.height, minViewportHeight))
+        if abs(frame.width - target.width) > 0.5 || abs(frame.height - target.height) > 0.5 {
+            frame.size = target
+            if let clipView = superview as? NSClipView,
+               let scrollView = clipView.superview as? NSScrollView {
+                let maxOffsetY = max(0, target.height - clipView.bounds.height)
+                if clipView.bounds.origin.y > maxOffsetY {
+                    clipView.scroll(to: NSPoint(x: 0, y: maxOffsetY))
+                }
+                scrollView.reflectScrolledClipView(clipView)
             }
         }
-        .onPreferenceChange(PopoverSizePreferenceKey.self) { size in
-            guard size.width > 0, size.height > 0 else { return }
-            model.onContentSizeChange?(size)
-        }
+    }
+}
+
+private struct VerticalPopoverScrollView<Content: View>: NSViewRepresentable {
+    let width: CGFloat
+    let maxHeight: CGFloat
+    @ViewBuilder let content: () -> Content
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: width, height: maxHeight))
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.scrollerStyle = .overlay
+
+        let hosting = AutoSizingHostingView(rootView: content())
+        hosting.fixedWidth = width
+        hosting.minViewportHeight = maxHeight
+        let fit = hosting.fittingSize
+        hosting.frame = NSRect(x: 0, y: 0, width: width, height: max(fit.height, maxHeight))
+        scrollView.documentView = hosting
+        hosting.layoutSubtreeIfNeeded()
+        hosting.syncDocumentFrame()
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        guard let hosting = scrollView.documentView as? AutoSizingHostingView<Content> else { return }
+        hosting.fixedWidth = width
+        hosting.minViewportHeight = maxHeight
+        hosting.rootView = content()
+        hosting.layoutSubtreeIfNeeded()
+        hosting.syncDocumentFrame()
     }
 }
 
@@ -280,7 +365,6 @@ private struct NetworkSection: View {
                     Image(systemName: "arrow.clockwise")
                         .symbolEffect(.pulse, isActive: model.visible && model.busy)
                 }
-                .disabled(model.busy)
                 .buttonStyle(.plain)
                 .help("立即刷新")
             }
@@ -385,8 +469,7 @@ struct VerdictBadge: View {
 
     var body: some View {
         let verdict = NetworkVerdict(readings, system: metrics.systemAlert)
-        let hasMeasuredSite = readings.contains { $0.site.isEnabled && $0.measurement != nil }
-        let pending = !hasMeasuredSite && metrics.systemAlert == nil
+        let pending = NetworkVerdict.isPendingBootstrap(readings, system: metrics.systemAlert)
         let style: BadgeStyle = if pending { .pending } else {
             switch verdict.severity {
             case .healthy: .healthy
@@ -605,7 +688,7 @@ private struct SettingsStrip: View {
                         prefs.set(Int(cleanPort), forKey: "proxyPort")
                     }
                     model.refresh(manual: true)
-                }.disabled(!validProxy || model.busy)
+                }.disabled(!validProxy)
             }
             row("软件更新") {
                 updateControl
