@@ -93,7 +93,7 @@ final class CoreTests: XCTestCase {
             mock.rtt = 12
             mock.calls = 0
         }
-        let afterWake = await prober.probe(sites: sites, proxy: .disabled, refresh: true, wake: true)
+        let afterWake = await prober.probe(sites: sites, proxy: .disabled, wake: true)
         XCTAssertEqual(mock.calls, 3)
         for reading in afterWake {
             XCTAssertEqual(reading.measurement?.loss, 0)
@@ -443,38 +443,58 @@ final class CoreTests: XCTestCase {
         let base = Date(timeIntervalSince1970: 1_700_000_000)
         let firstTx = ProbeTransactionTiming(
             fetchStart: base,
+            requestStart: base.addingTimeInterval(0.15),
             responseStart: base.addingTimeInterval(0.18),
             responseEnd: base.addingTimeInterval(0.20)
         )
         let lastTx = ProbeTransactionTiming(
             fetchStart: base.addingTimeInterval(0.21),
+            requestStart: base.addingTimeInterval(0.35),
             responseStart: base.addingTimeInterval(0.44),
             responseEnd: base.addingTimeInterval(0.45)
         )
-        XCTAssertEqual(NetworkProber.endToEndRTTMs([firstTx, lastTx], fallback: 1800), 450, accuracy: 0.001)
+        // httpRTT = 100ms, preRequest = 350ms, HTTPS allowance = 2.5*100 + 40 = 290ms -> excess 60ms -> 160ms
+        XCTAssertEqual(
+            NetworkProber.calibratedRTTMs([firstTx, lastTx], isHTTPS: true, fallback: 1800),
+            160.0,
+            accuracy: 0.001
+        )
 
+        // 未取消正文时 responseEnd 缺失必须回退外层 fallback，不得偷偷回退 responseStart；取消正文时则取 responseStart
         let startOnlyResponse = ProbeTransactionTiming(
             fetchStart: base,
+            requestStart: base.addingTimeInterval(0.11),
             responseStart: base.addingTimeInterval(0.31),
             responseEnd: nil
         )
-        XCTAssertEqual(NetworkProber.endToEndRTTMs([startOnlyResponse], fallback: 1500), 310, accuracy: 0.001)
+        XCTAssertEqual(
+            NetworkProber.calibratedRTTMs([startOnlyResponse], isHTTPS: true, cancelledAfterHeaders: false, fallback: 1500),
+            1500.0,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            NetworkProber.calibratedRTTMs([startOnlyResponse], isHTTPS: true, cancelledAfterHeaders: true, fallback: 1500),
+            200.0,
+            accuracy: 0.001
+        )
 
         let missingFetch = ProbeTransactionTiming(
             fetchStart: nil,
+            requestStart: base.addingTimeInterval(0.1),
             responseStart: base.addingTimeInterval(0.2),
             responseEnd: base.addingTimeInterval(0.21)
         )
-        XCTAssertEqual(NetworkProber.endToEndRTTMs([missingFetch], fallback: 420), 420, accuracy: 0.001)
-        XCTAssertEqual(NetworkProber.endToEndRTTMs([], fallback: 380), 380, accuracy: 0.001)
+        XCTAssertEqual(NetworkProber.calibratedRTTMs([missingFetch], isHTTPS: true, fallback: 420), 420, accuracy: 0.001)
+        XCTAssertEqual(NetworkProber.calibratedRTTMs([], isHTTPS: true, fallback: 380), 380, accuracy: 0.001)
 
         let negativeDelta = ProbeTransactionTiming(
             fetchStart: base.addingTimeInterval(0.5),
+            requestStart: base.addingTimeInterval(0.42),
             responseStart: base.addingTimeInterval(0.4),
             responseEnd: base.addingTimeInterval(0.45)
         )
-        XCTAssertEqual(NetworkProber.endToEndRTTMs([negativeDelta], fallback: 500), 500, accuracy: 0.001)
-        XCTAssertEqual(NetworkProber.endToEndRTTMs([], fallback: -25), 0, accuracy: 0.001)
+        XCTAssertEqual(NetworkProber.calibratedRTTMs([negativeDelta], isHTTPS: true, fallback: 500), 500, accuracy: 0.001)
+        XCTAssertEqual(NetworkProber.calibratedRTTMs([], isHTTPS: false, fallback: -25), 0, accuracy: 0.001)
     }
 
     func testCPUAndCounters() {

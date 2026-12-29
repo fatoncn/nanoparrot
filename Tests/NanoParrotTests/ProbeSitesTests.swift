@@ -3,6 +3,7 @@ import Darwin
 import Foundation
 import SQLite3
 import SwiftUI
+import SystemConfiguration
 import XCTest
 @testable import NanoParrot
 @testable import NanoParrotCore
@@ -14,6 +15,8 @@ private final class LoopbackHTTPServer: @unchecked Sendable {
         case closeImmediately
         case status(Int, extraHeaders: [String: String] = [:], delayMs: Int = 0)
         case head405ThenGetRange(bodyBytes: Int, slowTailDelayMs: Int)
+        case head405ThenGetDelayedFirstBodyByte(firstByteDelayMs: Int)
+        case headRedirectThen405ThenGetRedirects(headHops: Int, getHops: Int, finalStatus: Int)
         case redirectChain(hops: Int, finalStatus: Int, downgradeToHTTPFromHTTPS: Bool = false)
     }
 
@@ -112,6 +115,8 @@ private final class LoopbackHTTPServer: @unchecked Sendable {
             }
             var noSigPipe: Int32 = 1
             _ = setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            var noDelay: Int32 = 1
+            _ = setsockopt(clientFD, IPPROTO_TCP, TCP_NODELAY, &noDelay, socklen_t(MemoryLayout<Int32>.size))
             let mode = lock.withLock { () -> Behavior in
                 acceptedConnections += 1
                 return behavior
@@ -199,6 +204,54 @@ private final class LoopbackHTTPServer: @unchecked Sendable {
                         Thread.sleep(forTimeInterval: Double(slowTailDelayMs) / 1000.0)
                         _ = writeAll(String(repeating: "Y", count: bodyBytes - 1))
                     }
+                }
+                Darwin.close(fd)
+            }
+
+        case .head405ThenGetDelayedFirstBodyByte(let firstByteDelayMs):
+            if method == "HEAD" {
+                let resp = "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                _ = writeAll(resp)
+                Darwin.close(fd)
+            } else {
+                let headers = [
+                    "HTTP/1.1 206 Partial Content",
+                    "Content-Type: application/octet-stream",
+                    "Content-Range: bytes 0-0/1024",
+                    "Content-Length: 1",
+                    "Connection: close"
+                ].joined(separator: "\r\n") + "\r\n\r\n"
+                if writeAll(headers) {
+                    Thread.sleep(forTimeInterval: Double(firstByteDelayMs) / 1000.0)
+                    _ = writeAll("Z")
+                }
+                Darwin.close(fd)
+            }
+
+        case .headRedirectThen405ThenGetRedirects(let headHops, let getHops, let finalStatus):
+            var currentStep = 0
+            if let range = path.range(of: "/hop/"),
+               let parsed = Int(path[range.upperBound...]) {
+                currentStep = parsed
+            }
+            if method == "HEAD" {
+                if currentStep < headHops {
+                    let nextURL = "http://127.0.0.1:\(port)/hop/\(currentStep + 1)"
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: \(nextURL)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    _ = writeAll(resp)
+                } else {
+                    let resp = "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    _ = writeAll(resp)
+                }
+                Darwin.close(fd)
+            } else {
+                if currentStep < getHops {
+                    let nextURL = "http://127.0.0.1:\(port)/hop/\(currentStep + 1)"
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: \(nextURL)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    _ = writeAll(resp)
+                } else {
+                    let resp = "HTTP/1.1 \(finalStatus) \(Self.reason(finalStatus))\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    _ = writeAll(resp)
                 }
                 Darwin.close(fd)
             }
@@ -400,22 +453,52 @@ final class ProbeSitesTests: XCTestCase {
             "HTTPEnable": 1, "HTTPProxy": "127.0.0.1", "HTTPPort": 8080
         ]
 
-        // 大陆直连与海外直连（global-direct）均显式注入全 0 禁代理字典，无视系统代理或手动代理
+        // 大陆直连与海外直连（global-direct）均显式注入空字典 [:] 绕过 macOS CFNetwork 系统代理，并对 isProxyConnection fail-closed
+        XCTAssertTrue(NetworkProber.directProxyDictionary.isEmpty)
         for site in [directSite, overseasDirectSite] {
             let directPlanAuto = NetworkProber.buildProbePlan(
                 for: site, proxyMode: .systemAuto, systemProxies: systemProxies
             )
             let directDict = try XCTUnwrap(directPlanAuto.proxyDictionary)
-            XCTAssertEqual(directDict["HTTPEnable"] as? Int, 0)
-            XCTAssertEqual(directDict["HTTPSEnable"] as? Int, 0)
-            XCTAssertEqual(directDict["SOCKSEnable"] as? Int, 0)
-            XCTAssertEqual(directDict["ProxyAutoConfigEnable"] as? Int, 0)
+            XCTAssertTrue(directDict.isEmpty, "CFNetwork requires empty dictionary [:] to bypass scutil --proxy")
 
             let directPlanManual = NetworkProber.buildProbePlan(
                 for: site, proxyMode: .manual("127.0.0.1", 8080), systemProxies: systemProxies
             )
             XCTAssertEqual(directPlanManual.proxyConfiguration, .direct)
+            XCTAssertEqual(directPlanManual.proxyDictionary?.isEmpty, true)
         }
+        let spoofedProxyTx = ProbeTransactionTiming(
+            fetchStart: Date(),
+            requestStart: Date(),
+            responseStart: Date(),
+            responseEnd: Date(),
+            isProxyConnection: true
+        )
+        XCTAssertTrue(NetworkProber.violatesDirectRoutePolicy(proxyConfiguration: .direct, transactions: [spoofedProxyTx]))
+        XCTAssertFalse(NetworkProber.violatesDirectRoutePolicy(proxyConfiguration: .httpProxy(host: "127.0.0.1", port: 8080), transactions: [spoofedProxyTx]))
+
+        // 即使 HTTP 返回 204，只要 .direct 策略观测到 isProxyConnection == true，executeHTTPProbeDetailed 必须 fail-closed 拒收为 nil
+        final class Direct204StubProtocol: URLProtocol {
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 204, httpVersion: "HTTP/1.1", headerFields: nil)!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+        let directPlanForFailClosed = NetworkProber.buildProbePlan(
+            for: directSite, proxyMode: .systemAuto, systemProxies: systemProxies
+        )
+        let leakedReport = await NetworkProber.executeHTTPProbeDetailed(
+            directPlanForFailClosed,
+            protocolClasses: [Direct204StubProtocol.self],
+            syntheticTransactions: [spoofedProxyTx]
+        )
+        XCTAssertNil(leakedReport.rttMs, ".direct must fail closed if transaction routed via proxy")
+        XCTAssertTrue(leakedReport.isProxyConnection)
 
         // 手动代理非法时，.proxy 站点直接判失败且不发起网络回退直连
         let invalidManualPlan = NetworkProber.buildProbePlan(
@@ -594,14 +677,116 @@ final class ProbeSitesTests: XCTestCase {
         let downgradeRTT = await NetworkProber.executeHTTPProbe(downgradePlan, protocolClasses: [SchemeRedirectProtocol.self])
         XCTAssertNil(downgradeRTT, "https -> http downgrade redirect must be strictly rejected")
 
-        // g) RTT 计时必须包含 fetchStart 到 responseEnd 的完整握手耗时（绝不回退旧 responseEnd - requestStart）
+        // g) 冷连接 1-RTT + 超额握手卡顿校准（A2 四组黄金用例）
         let t0 = Date(timeIntervalSince1970: 1_798_500_000)
-        let handshakeAndTransfer = ProbeTransactionTiming(
-            fetchStart: t0,                              // DNS + TCP + CONNECT + TLS 起点
-            responseStart: t0.addingTimeInterval(0.235), // requestStart 若在 +0.210，旧逻辑仅算 30ms
-            responseEnd: t0.addingTimeInterval(0.240)
+        func makeTiming(preRequestMs: Double, httpRTTMs: Double, isProxy: Bool = false) -> ProbeTransactionTiming {
+            let req = t0.addingTimeInterval(preRequestMs / 1000.0)
+            let end = req.addingTimeInterval(httpRTTMs / 1000.0)
+            return ProbeTransactionTiming(
+                fetchStart: t0,
+                requestStart: req,
+                responseStart: end.addingTimeInterval(-0.002),
+                responseEnd: end,
+                isProxyConnection: isProxy
+            )
+        }
+        // ① 健康美国代理（preRequest=251ms, httpRTT=238ms）-> 238ms < 500ms 不误报
+        let usProxyRTT = NetworkProber.calibratedRTTMs(
+            [makeTiming(preRequestMs: 251, httpRTTMs: 238, isProxy: true)], isHTTPS: true, fallback: 999
         )
-        XCTAssertEqual(NetworkProber.endToEndRTTMs([handshakeAndTransfer], fallback: 500), 240.0, accuracy: 0.001)
+        XCTAssertEqual(usProxyRTT, 238.0, accuracy: 0.01)
+        XCTAssertLessThan(usProxyRTT, 500.0)
+
+        // ② 跨海直连（preRequest=131ms, httpRTT=63ms）-> 63ms
+        let overseasDirectRTT = NetworkProber.calibratedRTTMs(
+            [makeTiming(preRequestMs: 131, httpRTTMs: 63)], isHTTPS: true, fallback: 999
+        )
+        XCTAssertEqual(overseasDirectRTT, 63.0, accuracy: 0.01)
+
+        // ③ TLS 握手丢包重传卡顿（preRequest=1200ms, httpRTT=95ms）-> 95 + (1200 - (2.5*95+40)) = 1017.5ms > 500ms
+        let stalledHandshakeRTT = NetworkProber.calibratedRTTMs(
+            [makeTiming(preRequestMs: 1200, httpRTTMs: 95)], isHTTPS: true, fallback: 999
+        )
+        XCTAssertEqual(stalledHandshakeRTT, 1017.5, accuracy: 0.01)
+        XCTAssertGreaterThan(stalledHandshakeRTT, 500.0)
+
+        // ④ 上游真高延迟（httpRTT=680ms）-> >= 680ms 触发告警
+        let upstreamHighRTT = NetworkProber.calibratedRTTMs(
+            [makeTiming(preRequestMs: 820, httpRTTMs: 680, isProxy: true)], isHTTPS: true, fallback: 999
+        )
+        XCTAssertEqual(upstreamHighRTT, 680.0, accuracy: 0.01)
+
+        // h) R3 专项：① 响应头立即返回但首字节延迟 3.5s 不发 -> 收到响应头第一时间截断返回，绝不拖到 3.0s 超时
+        let delayedFirstByteServer = try LoopbackHTTPServer(behavior: .head405ThenGetDelayedFirstBodyByte(firstByteDelayMs: 3500))
+        defer { delayedFirstByteServer.stop() }
+        let delayedFirstByteSite = ProbeSite(
+            id: "delayed-first-byte",
+            storageSlot: 9,
+            name: "首字节慢",
+            url: "http://127.0.0.1:\(delayedFirstByteServer.port)/portal",
+            routePolicy: .direct,
+            isEnabled: true
+        )
+        let delayedPlan = NetworkProber.buildProbePlan(
+            for: delayedFirstByteSite, proxyMode: .disabled, systemProxies: [:], timeoutSeconds: 1.5
+        )
+        let delayedStart = ProcessInfo.processInfo.systemUptime
+        let delayedReport = await NetworkProber.executeHTTPProbeDetailed(delayedPlan)
+        let delayedElapsed = ProcessInfo.processInfo.systemUptime - delayedStart
+        XCTAssertNotNil(delayedReport.rttMs, "Immediate headers with 3.5s delayed first body byte must succeed without timing out")
+        XCTAssertTrue(delayedReport.usedGETFallback)
+        XCTAssertEqual(delayedReport.isProxyConnection, false)
+        XCTAssertLessThan(delayedElapsed, 0.8, "Must cut off immediately upon response headers without waiting for first body byte")
+
+        // ② 记忆 405/501 站点：首拍 HEAD(405)+GET，第二拍直接发 GET Range（不再重复发失败 HEAD），配置变更后重置
+        let memory405Server = try LoopbackHTTPServer(behavior: .head405ThenGetRange(bodyBytes: 128, slowTailDelayMs: 0))
+        defer { memory405Server.stop() }
+        var memSite = ProbeSite(
+            id: "remember-405",
+            storageSlot: 10,
+            name: "记忆405",
+            url: "http://127.0.0.1:\(memory405Server.port)/check",
+            routePolicy: .direct,
+            isEnabled: true
+        )
+        let memProber = NetworkProber(proxySettingsReader: { [:] })
+        let firstMemReadings = await memProber.probe(sites: [memSite], proxy: .disabled)
+        XCTAssertNotNil(firstMemReadings.first?.measurement?.avgLatencyMs)
+        XCTAssertEqual(memory405Server.stats().requests.count, 2) // HEAD + GET
+
+        let secondMemReadings = await memProber.probe(sites: [memSite], proxy: .disabled)
+        XCTAssertNotNil(secondMemReadings.first?.measurement?.avgLatencyMs)
+        let allMemRequests = memory405Server.stats().requests
+        XCTAssertEqual(allMemRequests.count, 3, "Second tick must send GET Range directly without repeating failed HEAD")
+        XCTAssertTrue(allMemRequests[2].hasPrefix("GET "))
+        XCTAssertTrue(allMemRequests[2].localizedCaseInsensitiveContains("Range: bytes=0-0"))
+
+        // 修改站点 URL 后重置 405 记忆，重新先探 HEAD
+        memory405Server.setBehavior(.status(200))
+        memSite.url = "http://127.0.0.1:\(memory405Server.port)/updated"
+        _ = await memProber.probe(sites: [memSite], proxy: .disabled)
+        XCTAssertTrue(memory405Server.stats().requests.last?.hasPrefix("HEAD ") == true)
+
+        // ③ HEAD -> GET 回退共享总重定向上限 2：HEAD 跳 1 次 + GET 跳 1 次（共 2 次）成功；HEAD 跳 1 次 + GET 跳 2 次（共 3 次）拒绝
+        let sharedRedirServer = try LoopbackHTTPServer(
+            behavior: .headRedirectThen405ThenGetRedirects(headHops: 1, getHops: 1, finalStatus: 200)
+        )
+        defer { sharedRedirServer.stop() }
+        let sharedRedirSite = ProbeSite(
+            id: "shared-redir",
+            storageSlot: 11,
+            name: "共享跳转",
+            url: "http://127.0.0.1:\(sharedRedirServer.port)/start",
+            routePolicy: .direct,
+            isEnabled: true
+        )
+        let sharedPlan = NetworkProber.buildProbePlan(for: sharedRedirSite, proxyMode: .disabled, systemProxies: [:])
+        let shared2Total = await NetworkProber.executeHTTPProbe(sharedPlan)
+        XCTAssertNotNil(shared2Total, "1 HEAD redirect + 1 GET redirect (total 2) must succeed")
+
+        sharedRedirServer.setBehavior(.headRedirectThen405ThenGetRedirects(headHops: 1, getHops: 2, finalStatus: 200))
+        let shared3Total = await NetworkProber.executeHTTPProbe(sharedPlan)
+        XCTAssertNil(shared3Total, "1 HEAD redirect + 2 GET redirects (total 3 > 2) must be rejected")
     }
 
     // MARK: - 3. Issue #10 seq 706..741 非连续丢包回放、高延迟/尖峰与断开快速恢复
@@ -664,6 +849,37 @@ final class ProbeSitesTests: XCTestCase {
         let afterSecondSpike = spikeTracker.append([790])
         XCTAssertLessThan(afterSecondSpike.avgLatencyMs ?? 999, 500.0)
         XCTAssertEqual(afterSecondSpike.severity, .warning)
+
+        // R4 精确回归序列 ①：30×95ms -> 3×nil 断流 (.critical) -> 3×95ms 恢复 (.healthy) -> 单次 520ms（无新增丢包）绝不重报丢包 Warning
+        var postOutageTracker = SiteHealthTracker(capacity: 30, latencyLimitMs: 500.0)
+        _ = postOutageTracker.append(Array(repeating: 95.0, count: 30))
+        XCTAssertEqual(postOutageTracker.current.severity, .healthy)
+        XCTAssertEqual(postOutageTracker.append([nil, nil, nil]).severity, .critical)
+        XCTAssertEqual(postOutageTracker.append([95.0]).severity, .critical)
+        XCTAssertEqual(postOutageTracker.append([95.0]).severity, .warning)
+        XCTAssertEqual(postOutageTracker.append([95.0]).severity, .healthy)
+        let singleHighAfterRecoveredOutage = postOutageTracker.append([520.0])
+        XCTAssertEqual(
+            singleHighAfterRecoveredOutage.severity,
+            .healthy,
+            "Single 520ms packet without new packet loss must NOT resurrect resolved outage into loss warning"
+        )
+
+        // R4 精确回归序列 ②：30×95ms 后重复「810, 100, 100, 100」，第 2 峰与第 3 峰均必须触发严重尖峰 Warning，且 3 次 100ms 正常恢复
+        var periodicSpikeTracker = SiteHealthTracker(capacity: 30, latencyLimitMs: 500.0)
+        _ = periodicSpikeTracker.append(Array(repeating: 95.0, count: 30))
+        // 第 1 峰：最近 10 次仅 1 个 >= 750ms，保持 healthy
+        XCTAssertEqual(periodicSpikeTracker.append([810.0]).severity, .healthy)
+        XCTAssertEqual(periodicSpikeTracker.append([100.0, 100.0, 100.0]).severity, .healthy)
+        // 第 2 峰：最近 10 次含 2 个 810ms -> 立即进入 warning，随后 3 次 100ms 恢复 healthy
+        XCTAssertEqual(periodicSpikeTracker.append([810.0]).severity, .warning)
+        XCTAssertEqual(periodicSpikeTracker.append([100.0]).severity, .warning)
+        XCTAssertEqual(periodicSpikeTracker.append([100.0]).severity, .warning)
+        XCTAssertEqual(periodicSpikeTracker.append([100.0]).severity, .healthy)
+        // 恢复后继续正常 100ms 不回跳，但紧接着第 3 峰 810ms 与 10 次内第 2 峰组合必须立即告警！
+        XCTAssertEqual(periodicSpikeTracker.append([810.0]).severity, .warning)
+        XCTAssertEqual(periodicSpikeTracker.append([100.0, 100.0, 100.0]).severity, .healthy)
+        XCTAssertEqual(periodicSpikeTracker.append([100.0]).severity, .healthy)
     }
 
     // MARK: - 4. HistoryStore 老表无缝迁移、图表刻度上限与 24h 真实数据回放
@@ -796,7 +1012,7 @@ final class ProbeSitesTests: XCTestCase {
         let proxyWeightedAvg = slot2.reduce(0.0) { $0 + ($1.average ?? 0) * Double($1.responses) } / Double(proxyResponses)
         let proxyMaxBucketAvg = try XCTUnwrap(slot2.compactMap(\.average).max())
         let proxyPeak = try XCTUnwrap(slot2.compactMap(\.maximum).max())
-        let yAxisTop = ChartScale.niceUpperBound(peak: proxyPeak, minScale: ProbeRoutePolicy.proxy.chartMinScale)
+        let yAxisTop = ChartScale.niceUpperBound(peak: proxyPeak, minScale: ProbeSite.defaultSites[2].chartMinScale)
 
         XCTAssertEqual(proxyWeightedAvg, 210.913832, accuracy: 0.01)
         XCTAssertEqual(proxyMaxBucketAvg, 310.988676, accuracy: 0.01)
@@ -962,6 +1178,233 @@ final class ProbeSitesTests: XCTestCase {
                 XCTAssertGreaterThanOrEqual(topMarginPx, 2, "\(schemeName) \(regionLabel) 顶部像素留白不足 (\(topMarginPx)px)")
                 XCTAssertGreaterThanOrEqual(bottomMarginPx, 2, "\(schemeName) \(regionLabel) 底部像素留白不足 (\(bottomMarginPx)px)")
             }
+        }
+    }
+
+    // MARK: - 6. R1/R2/R6/R7/R8 调度隔离、在途慢探改配置防串线、HTTP/SOCKS 同端口签名与首拍 Pending 回归测试
+
+    @MainActor
+    func testMonitorPerSiteIndependentCadenceUnderSlowSite() async throws {
+        let defaults = try makeIsolatedDefaults()
+        let history = try HistoryStore(path: ":memory:")
+
+        final class CadenceRecorder: @unchecked Sendable {
+            let lock = NSLock()
+            var counts: [String: Int] = [:]
+            func record(_ siteID: String) {
+                lock.withLock { counts[siteID, default: 0] += 1 }
+            }
+            func snapshot() -> [String: Int] {
+                lock.withLock { counts }
+            }
+        }
+        let recorder = CadenceRecorder()
+        let prober = NetworkProber(
+            proxySettingsReader: { [:] },
+            executor: { plan in
+                recorder.record(plan.site.id)
+                if plan.site.id == "proxy-exit" {
+                    try? await Task.sleep(nanoseconds: 2_800_000_000)
+                    return 220.0
+                }
+                try? await Task.sleep(nanoseconds: 15_000_000)
+                return plan.site.id == "cn-direct" ? 16.0 : 185.0
+            }
+        )
+
+        let monitor = Monitor(defaults: defaults, prober: prober, history: history)
+        monitor.start()
+        defer { monitor.stop() }
+
+        // 运行约 6.5s（0s、2s、4s、6s 共 4 拍）：2.8s 慢站不应拖慢两个 15ms 快站的 2.0s 采样周期
+        try await Task.sleep(nanoseconds: 6_500_000_000)
+        let counts = recorder.snapshot()
+        XCTAssertGreaterThanOrEqual(counts["cn-direct", default: 0], 4, "Fast site cn-direct must keep 2.0s cadence")
+        XCTAssertGreaterThanOrEqual(counts["global-direct", default: 0], 4, "Fast site global-direct must keep 2.0s cadence")
+        XCTAssertEqual(counts["proxy-exit", default: 0], 2, "2.8s slow site skips only its own overlapping 2s ticks")
+
+        // readings 顺序必须严格保持 sites 配置顺序 [cn-direct, global-direct, proxy-exit]
+        XCTAssertEqual(monitor.readings.map(\.site.id), ["cn-direct", "global-direct", "proxy-exit"])
+    }
+
+    @MainActor
+    func testMonitorDiscardsStaleInFlightProbeAcrossRapidEditsAndDisable() async throws {
+        let defaults = try makeIsolatedDefaults()
+        let history = try HistoryStore(path: ":memory:")
+
+        // ① 慢探期间连续 A -> B -> C 改地址：旧 A (900ms) / B (850ms) 返回后绝不污染新配置 C (24ms) 的读数或历史库，且不打断未变更兄弟站点
+        _ = try ProbeSiteStore.updateSite(
+            id: "proxy-exit",
+            name: "代理",
+            url: "https://a.example.com/probe",
+            routePolicy: .proxy,
+            defaults: defaults
+        ).get()
+
+        let prober = NetworkProber(
+            proxySettingsReader: { [:] },
+            executor: { plan in
+                let host = plan.url.host ?? ""
+                if host == "a.example.com" {
+                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    return 900.0
+                }
+                if host == "b.example.com" {
+                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    return 850.0
+                }
+                if host == "c.example.com" {
+                    try? await Task.sleep(nanoseconds: 30_000_000)
+                    return 24.0
+                }
+                if host == "slow-disable.example.com" {
+                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    return 920.0
+                }
+                return 18.0
+            }
+        )
+
+        let monitor = Monitor(defaults: defaults, prober: prober, history: history)
+        defer { monitor.stop() }
+        monitor.refresh()
+        try await Task.sleep(nanoseconds: 80_000_000) // A 已在途，cn-direct/global-direct 已完成首拍
+
+        let sitesB = try ProbeSiteStore.updateSite(
+            id: "proxy-exit", name: "代理", url: "https://b.example.com/probe", routePolicy: .proxy, defaults: defaults
+        ).get()
+        monitor.applyUpdatedSites(sitesB)
+        try await Task.sleep(nanoseconds: 40_000_000) // B 也在途
+
+        let sitesC = try ProbeSiteStore.updateSite(
+            id: "proxy-exit", name: "代理", url: "https://c.example.com/probe", routePolicy: .proxy, defaults: defaults
+        ).get()
+        monitor.applyUpdatedSites(sitesC)
+
+        // 等待超过 450ms 让旧 A/B 任务全部走到末尾
+        try await Task.sleep(nanoseconds: 600_000_000)
+
+        let proxyReading = try XCTUnwrap(monitor.reading(for: "proxy-exit"))
+        XCTAssertTrue(proxyReading.target.contains("c.example.com"))
+        XCTAssertEqual(proxyReading.measurement?.avgLatencyMs ?? -1, 24.0, accuracy: 0.1)
+        XCTAssertEqual(proxyReading.severity, .healthy)
+
+        let slot2Buckets = try await history.buckets(slot: 2, window: .hour, now: Date().addingTimeInterval(5))
+        let maxRecorded = slot2Buckets.compactMap(\.maximum).max() ?? 0
+        XCTAssertEqual(maxRecorded, 24.0, accuracy: 0.1, "Stale 900ms/850ms probes from A/B must NEVER be written to HistoryStore")
+
+        // ② 慢探在途期间停用站点：迟到返回绝不让已停用站点重新出现在 readings 或复燃告警
+        let sitesBeforeDisable = try ProbeSiteStore.updateSite(
+            id: "proxy-exit", name: "代理", url: "https://slow-disable.example.com/probe", routePolicy: .proxy, defaults: defaults
+        ).get()
+        monitor.applyUpdatedSites(sitesBeforeDisable)
+        try await Task.sleep(nanoseconds: 80_000_000) // slow-disable 已在途
+
+        let disabledSites = try ProbeSiteStore.setSiteEnabled(id: "proxy-exit", isEnabled: false, defaults: defaults).get()
+        monitor.applyUpdatedSites(disabledSites)
+        XCTAssertNil(monitor.reading(for: "proxy-exit"))
+
+        try await Task.sleep(nanoseconds: 550_000_000)
+        XCTAssertNil(monitor.reading(for: "proxy-exit"), "Late probe for disabled site must be discarded")
+        XCTAssertEqual(NetworkVerdict(monitor.readings).severity, .healthy)
+    }
+
+    func testProxyProtocolSwitchBootstrapPendingAndNetworkCulpritUnderSystemAlert() async {
+        // R6：相同 host:port 在 HTTP 与 SOCKS 系统代理之间切换时，SiteContextKey 必须区分协议并重置旧失败窗口
+        final class ProxySwitchMock: @unchecked Sendable {
+            let lock = NSLock()
+            var socks = false
+            var rtt: Double? = nil
+        }
+        let state = ProxySwitchMock()
+        let prober = NetworkProber(
+            proxySettingsReader: {
+                let useSocks = state.lock.withLock { state.socks }
+                if useSocks {
+                    return ["SOCKSEnable": 1, "SOCKSProxy": "127.0.0.1", "SOCKSPort": 7890]
+                }
+                return ["HTTPSEnable": 1, "HTTPSProxy": "127.0.0.1", "HTTPSPort": 7890]
+            },
+            executor: { _ in state.lock.withLock { state.rtt } }
+        )
+        let proxySite = ProbeSite.defaultSites[2]
+        _ = await prober.probe(sites: [proxySite], proxy: .systemAuto)
+        let httpDown = await prober.probe(sites: [proxySite], proxy: .systemAuto)
+        XCTAssertEqual(httpDown.first?.severity, .critical)
+        XCTAssertEqual(httpDown.first?.measurement?.loss, 100)
+
+        // 切换同端口 127.0.0.1:7890 为 SOCKS 且恢复连通 -> 必须视为全新代理上下文，loss 归零且立即 healthy
+        state.lock.withLock {
+            state.socks = true
+            state.rtt = 85.0
+        }
+        let afterSocksSwitch = await prober.probe(sites: [proxySite], proxy: .systemAuto)
+        XCTAssertEqual(afterSocksSwitch.first?.measurement?.loss, 0)
+        XCTAssertEqual(afterSocksSwitch.first?.severity, .healthy)
+
+        // R7：冷启动/唤醒首拍全部失败（单拍防抖仍为 .healthy 但无任何非空 avgLatencyMs）保持 pending「探测中」
+        let sites = ProbeSite.defaultSites
+        let coldFirstTickFailed = sites.map {
+            SiteReading(
+                site: $0,
+                target: $0.url,
+                measurement: Measurement(avg: nil, max: nil, jitter: nil, loss: 100, disconnected: false, severity: .healthy)
+            )
+        }
+        XCTAssertTrue(NetworkVerdict.isPendingBootstrap(coldFirstTickFailed, system: nil))
+        XCTAssertFalse(NetworkVerdict.isPendingBootstrap(coldFirstTickFailed, system: .cpuSustained(95)))
+
+        let secondTickCritical = sites.map {
+            SiteReading(site: $0, target: $0.url, measurement: Measurement())
+        }
+        XCTAssertFalse(NetworkVerdict.isPendingBootstrap(secondTickCritical, system: nil))
+
+        var oneSiteMeasured = coldFirstTickFailed
+        oneSiteMeasured[0] = SiteReading(
+            site: sites[0],
+            target: sites[0].url,
+            measurement: Measurement(avg: 22, loss: 0, disconnected: false, severity: .healthy)
+        )
+        XCTAssertFalse(NetworkVerdict.isPendingBootstrap(oneSiteMeasured, system: nil))
+
+        // R8：存在 CPU / 内存系统告警时，读取 NetworkVerdict(readings, system: nil).culpritSiteID 仍精准定位故障网络站点
+        let mixedReadings = [
+            SiteReading(site: sites[0], target: sites[0].url, measurement: Measurement(avg: 18, loss: 0, disconnected: false, severity: .healthy)),
+            SiteReading(site: sites[1], target: sites[1].url, measurement: Measurement(avg: 190, loss: 0, disconnected: false, severity: .healthy)),
+            SiteReading(site: sites[2], target: sites[2].url, measurement: Measurement(avg: 540, loss: 13.3, disconnected: false, severity: .warning))
+        ]
+        XCTAssertEqual(NetworkVerdict(mixedReadings, system: .cpuSustained(96)).alert, "CPU")
+        XCTAssertNil(NetworkVerdict(mixedReadings, system: .cpuSustained(96)).culpritSiteID)
+        XCTAssertEqual(NetworkVerdict(mixedReadings, system: nil).culpritSiteID, "proxy-exit")
+    }
+
+    func testLiveSystemProxyThreeDefaultSitesWhenRequested() async throws {
+        guard ProcessInfo.processInfo.environment["NANOPARROT_RUN_LIVE_PROXY_CHECK"] == "1" else {
+            return
+        }
+        let systemProxies = SCDynamicStoreCopyProxies(nil) as? [String: Any] ?? [:]
+        XCTAssertNotNil(Endpoint.discover(systemProxies), "Expected active host system proxy for live verification")
+
+        for site in ProbeSite.defaultSites {
+            let plan = NetworkProber.buildProbePlan(for: site, proxyMode: .systemAuto, systemProxies: systemProxies)
+            let report = await NetworkProber.executeHTTPProbeDetailed(plan)
+            let rtt = try XCTUnwrap(report.rttMs, "Live probe failed for \(site.id) (\(plan.targetDescription))")
+            if site.routePolicy == .direct {
+                XCTAssertFalse(report.isProxyConnection, "\(site.id) must bypass system proxy")
+            } else {
+                XCTAssertTrue(report.isProxyConnection, "\(site.id) must traverse system proxy")
+            }
+            XCTAssertLessThan(rtt, site.latencyLimitMs, "\(site.id) calibrated 1-RTT \(rtt)ms exceeded \(site.latencyLimitMs)ms")
+            print(String(
+                format: "[LIVE-3SITES] id=%@ name=%@ policy=%@ isProxyConnection=%@ status=%d calibrated_rtt_ms=%.2f limit_ms=%.0f",
+                site.id,
+                site.name,
+                site.routePolicy.rawValue,
+                report.isProxyConnection ? "true" : "false",
+                report.statusCode ?? -1,
+                rtt,
+                site.latencyLimitMs
+            ))
         }
     }
 }

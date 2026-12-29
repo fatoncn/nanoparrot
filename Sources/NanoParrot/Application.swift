@@ -185,6 +185,14 @@ enum PopoverSizeSync {
 
 @MainActor
 final class Monitor: ObservableObject {
+    private struct InFlightProbe {
+        let token: Int
+        let context: SiteContextKey
+        let generation: Int
+        let epoch: Int
+        let task: Task<Void, Never>
+    }
+
     let metrics: LiveMetrics
     let defaults: UserDefaults
     @Published var sites: [ProbeSite]
@@ -217,12 +225,14 @@ final class Monitor: ObservableObject {
     private let prober: NetworkProber
     private var history: HistoryStore?
     private var isStarted = false
+    private var hasTriggeredProbe = false
+    private var timers: [Timer] = []
     private var chartRequest = 0
-    private var probeGeneration = 0
-    private var pendingManualRefresh = false
-    private var pendingWakeRefresh = false
-    private var hasRecordedInitial = false
-    private var lastRecordAt = Date.distantPast
+    private var nextTaskToken = 0
+    private var pendingForceWake = false
+    private var inFlightTasks: [String: InFlightProbe] = [:]
+    private var hasRecordedInitialBySite: Set<String> = []
+    private var lastRecordAtBySite: [String: Date] = [:]
 
     init(
         metrics: LiveMetrics? = nil,
@@ -259,23 +269,98 @@ final class Monitor: ObservableObject {
         readings.first(where: { $0.site.id == siteID })
     }
 
+    private func currentProxyMode() -> ProxyMode {
+        let choice = ProxyChoice(rawValue: defaults.string(forKey: "proxyMode") ?? "") ?? .systemAuto
+        return switch choice {
+        case .systemAuto: .systemAuto
+        case .disabled: .disabled
+        case .manual: .manual(defaults.string(forKey: "proxyHost") ?? "", defaults.integer(forKey: "proxyPort"))
+        }
+    }
+
+    private func cancelInFlightNotMatching(sites updated: [ProbeSite], proxy: ProxyMode? = nil) {
+        for (siteID, entry) in Array(inFlightTasks) {
+            let stillMatches: Bool
+            if let site = updated.first(where: { $0.id == siteID && $0.isEnabled }),
+               site.url == entry.context.url,
+               site.routePolicy == entry.context.routePolicy {
+                if let proxy, site.routePolicy == .proxy {
+                    switch (proxy, entry.context.proxyConfiguration) {
+                    case (.disabled, .direct):
+                        stillMatches = true
+                    case (.manual(let rawHost, let port), .httpProxy(let h, let p)):
+                        stillMatches = rawHost.trimmingCharacters(in: .whitespacesAndNewlines) == h && port == p
+                    case (.manual, .invalidManual):
+                        stillMatches = !NetworkProber.validProxySettings(
+                            manual: true,
+                            host: defaults.string(forKey: "proxyHost") ?? "",
+                            port: String(defaults.integer(forKey: "proxyPort"))
+                        )
+                    case (.systemAuto, .systemDefault), (.systemAuto, .httpProxy), (.systemAuto, .socksProxy):
+                        stillMatches = true
+                    default:
+                        stillMatches = false
+                    }
+                } else {
+                    stillMatches = true
+                }
+            } else {
+                stillMatches = false
+            }
+
+            if !stillMatches {
+                entry.task.cancel()
+                inFlightTasks.removeValue(forKey: siteID)
+                hasRecordedInitialBySite.remove(siteID)
+                lastRecordAtBySite.removeValue(forKey: siteID)
+            }
+        }
+        busy = !inFlightTasks.isEmpty
+    }
+
+    private func pruneReadingsToMatch(sites updated: [ProbeSite]) {
+        var nextReadings: [SiteReading] = []
+        nextReadings.reserveCapacity(updated.count)
+        for site in updated where site.isEnabled {
+            if let existing = readings.first(where: { $0.site.id == site.id }),
+               existing.site.isEnabled,
+               existing.site.url == site.url,
+               existing.site.routePolicy == site.routePolicy {
+                nextReadings.append(SiteReading(
+                    site: site,
+                    target: existing.target,
+                    measurement: existing.measurement
+                ))
+            }
+        }
+        readings = nextReadings
+    }
+
+    private func upsertReading(_ reading: SiteReading) {
+        var byID: [String: SiteReading] = Dictionary(
+            uniqueKeysWithValues: readings.map { ($0.site.id, $0) }
+        )
+        byID[reading.site.id] = reading
+        readings = sites.filter(\.isEnabled).compactMap { byID[$0.id] }
+    }
+
     func applyUpdatedSites(_ updated: [ProbeSite]) {
         sites = updated
+        cancelInFlightNotMatching(sites: updated, proxy: currentProxyMode())
+        pruneReadingsToMatch(sites: updated)
         if !updated.contains(where: { $0.id == selectedSiteID && $0.isEnabled }) {
             selectedSiteID = enabledSites[0].id
         } else if canQueryHistory {
             loadChart()
         }
-        readings = readings.filter { item in
-            updated.contains(where: { $0.id == item.site.id && $0.isEnabled })
-        }
         onUpdate?()
-        if isStarted {
-            refresh(manual: true)
+        if isStarted || hasTriggeredProbe {
+            scheduleProbes(manual: false, wake: false)
         }
     }
 
     func start() {
+        stop()
         isStarted = true
         sites = ProbeSiteStore.loadSites(defaults: defaults)
         if !sites.contains(where: { $0.id == selectedSiteID && $0.isEnabled }) {
@@ -291,8 +376,21 @@ final class Monitor: ObservableObject {
         }
     }
 
+    func stop() {
+        isStarted = false
+        for timer in timers {
+            timer.invalidate()
+        }
+        timers.removeAll()
+        for (_, entry) in inFlightTasks {
+            entry.task.cancel()
+        }
+        inFlightTasks.removeAll()
+        busy = false
+    }
+
     func handleWake() {
-        probeGeneration &+= 1
+        pendingForceWake = true
         metrics.resetAfterWake()
         refresh(manual: true, wake: true)
     }
@@ -311,15 +409,18 @@ final class Monitor: ObservableObject {
         timer.fireDate = Date().addingTimeInterval(interval)
         timer.tolerance = interval * 0.05
         RunLoop.main.add(timer, forMode: .common)
+        timers.append(timer)
     }
 
     func refresh(manual: Bool = false, wake: Bool = false) {
-        guard !busy else {
-            if wake { pendingWakeRefresh = true }
-            else if manual { pendingManualRefresh = true }
-            return
-        }
-        busy = true
+        scheduleProbes(manual: manual, wake: wake)
+    }
+
+    private func scheduleProbes(manual: Bool, wake: Bool) {
+        hasTriggeredProbe = true
+        let effectiveWake = wake || pendingForceWake
+        pendingForceWake = false
+
         let activeSites = ProbeSiteStore.loadSites(defaults: defaults)
         if sites != activeSites {
             sites = activeSites
@@ -327,67 +428,170 @@ final class Monitor: ObservableObject {
                 selectedSiteID = enabledSites[0].id
             }
         }
-        let choice = ProxyChoice(rawValue: defaults.string(forKey: "proxyMode") ?? "") ?? .systemAuto
-        let proxy: ProxyMode = switch choice {
-        case .systemAuto: .systemAuto
-        case .disabled: .disabled
-        case .manual: .manual(defaults.string(forKey: "proxyHost") ?? "", defaults.integer(forKey: "proxyPort"))
+        let proxy = currentProxyMode()
+
+        if effectiveWake {
+            for (_, entry) in inFlightTasks {
+                entry.task.cancel()
+            }
+            inFlightTasks.removeAll()
+            hasRecordedInitialBySite.removeAll()
+            lastRecordAtBySite.removeAll()
+            readings.removeAll()
+            onUpdate?()
+        } else if manual {
+            for (_, entry) in inFlightTasks {
+                entry.task.cancel()
+            }
+            inFlightTasks.removeAll()
+        } else {
+            cancelInFlightNotMatching(sites: activeSites, proxy: proxy)
         }
-        let generation = probeGeneration
-        let startedAt = Date()
-        Task {
-            let sampled = await prober.probe(
+        pruneReadingsToMatch(sites: activeSites)
+        busy = !inFlightTasks.isEmpty
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let prepared = await self.prober.prepareTick(
                 sites: activeSites,
                 proxy: proxy,
-                refresh: manual || wake,
-                wake: wake
+                forceRestartAll: manual || effectiveWake,
+                wake: effectiveWake
             )
-            let now = Date()
-            if NetworkProber.isProbeInterruptedBySleep(
-                generation: generation,
-                currentGeneration: probeGeneration,
-                wake: wake,
-                startedAt: startedAt,
-                now: now
-            ) {
-                await prober.discardPendingInterval()
-                busy = false
-                pendingWakeRefresh = false
-                pendingManualRefresh = false
-                refresh(manual: true, wake: true)
-                return
+            if prepared.didResetForWakeOrGap {
+                for (_, entry) in self.inFlightTasks {
+                    entry.task.cancel()
+                }
+                self.inFlightTasks.removeAll()
+                self.hasRecordedInitialBySite.removeAll()
+                self.lastRecordAtBySite.removeAll()
+                self.readings.removeAll()
+                self.onUpdate?()
             }
-            readings = sampled
-            onUpdate?()
-            let shouldRecord = NetworkProber.shouldRecordHistory(
-                manual: manual,
-                wake: wake,
-                hasRecordedInitial: hasRecordedInitial,
-                now: now,
-                lastRecordAt: lastRecordAt
-            )
-            if shouldRecord {
-                hasRecordedInitial = true
-                lastRecordAt = now
-                let drained = await prober.drainIntervalReadings()
-                let payload = drained.isEmpty ? readings : drained
-                do {
-                    let store = try ensureHistory()
-                    try await store.record(payload, at: now)
-                } catch {
-                    historyFailure(history == nil ? "open" : "record", error)
+
+            // 清理与最新代次/配置签名不一致的旧在途任务
+            for (siteID, entry) in Array(self.inFlightTasks) {
+                if !prepared.activeSiteIDs.contains(siteID)
+                    || entry.epoch != prepared.epoch
+                    || entry.generation != prepared.generations[siteID]
+                    || entry.context != prepared.contexts[siteID] {
+                    entry.task.cancel()
+                    self.inFlightTasks.removeValue(forKey: siteID)
                 }
             }
-            busy = false
-            if visible && shouldRecord { loadChart() }
-            if pendingWakeRefresh {
-                pendingWakeRefresh = false
-                pendingManualRefresh = false
-                refresh(manual: true, wake: true)
-            } else if pendingManualRefresh {
-                pendingManualRefresh = false
-                refresh(manual: true)
+            // 若站点代理签名发生变化（如系统代理切换 HTTP/SOCKS 或手动代理变更），同步移除旧签名读数
+            self.readings = self.readings.filter { item in
+                guard let ctx = prepared.contexts[item.site.id] else { return false }
+                return item.site.url == ctx.url
+                    && item.site.routePolicy == ctx.routePolicy
+                    && item.site.isEnabled == ctx.isEnabled
             }
+
+            for dispatch in prepared.dispatches {
+                guard self.currentProxyMode() == proxy,
+                      let currentSite = self.sites.first(where: { $0.id == dispatch.site.id && $0.isEnabled }),
+                      currentSite.url == dispatch.context.url,
+                      currentSite.routePolicy == dispatch.context.routePolicy else {
+                    continue
+                }
+                if let existing = self.inFlightTasks[dispatch.site.id],
+                   existing.epoch == dispatch.epoch,
+                   existing.generation == dispatch.generation,
+                   existing.context == dispatch.context {
+                    // 慢站上一拍同代次探测仍在途：仅跳过该慢站自己的重叠拍，绝不阻塞其他快站
+                    continue
+                }
+
+                self.nextTaskToken &+= 1
+                let token = self.nextTaskToken
+                let startedAt = Date()
+                let forceRecord = manual || effectiveWake
+                let siteTask = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let report = await self.prober.runSingleProbe(dispatch)
+                    guard !Task.isCancelled else { return }
+                    guard self.inFlightTasks[dispatch.site.id]?.token == token,
+                          self.currentProxyMode() == proxy,
+                          let activeSite = self.sites.first(where: { $0.id == dispatch.site.id && $0.isEnabled }),
+                          activeSite.url == dispatch.context.url,
+                          activeSite.routePolicy == dispatch.context.routePolicy else {
+                        if self.inFlightTasks[dispatch.site.id]?.token == token {
+                            self.inFlightTasks.removeValue(forKey: dispatch.site.id)
+                            self.busy = !self.inFlightTasks.isEmpty
+                        }
+                        return
+                    }
+
+                    let now = Date()
+                    let shouldRecord = NetworkProber.shouldRecordHistory(
+                        manual: forceRecord,
+                        wake: effectiveWake,
+                        hasRecordedInitial: self.hasRecordedInitialBySite.contains(dispatch.site.id),
+                        now: now,
+                        lastRecordAt: self.lastRecordAtBySite[dispatch.site.id] ?? .distantPast
+                    )
+
+                    let commitResult = await self.prober.commitSiteProbe(
+                        dispatch,
+                        report: report,
+                        startedAt: startedAt,
+                        wake: effectiveWake,
+                        shouldDrainHistory: shouldRecord
+                    )
+                    let stillOwned = (self.inFlightTasks[dispatch.site.id]?.token == token)
+                    if stillOwned {
+                        self.inFlightTasks.removeValue(forKey: dispatch.site.id)
+                        self.busy = !self.inFlightTasks.isEmpty
+                    }
+                    guard !Task.isCancelled else { return }
+
+                    switch commitResult {
+                    case .interruptedBySleep:
+                        guard stillOwned else { return }
+                        self.refresh(manual: true, wake: true)
+                    case .stale:
+                        return
+                    case .committed(let liveReading, let historyReading):
+                        guard stillOwned,
+                              self.currentProxyMode() == proxy,
+                              let latestSite = self.sites.first(where: { $0.id == dispatch.site.id && $0.isEnabled }),
+                              latestSite.url == dispatch.context.url,
+                              latestSite.routePolicy == dispatch.context.routePolicy else {
+                            return
+                        }
+                        let mergedReading = SiteReading(
+                            site: latestSite,
+                            target: liveReading.target,
+                            measurement: liveReading.measurement
+                        )
+                        self.upsertReading(mergedReading)
+                        self.onUpdate?()
+
+                        if shouldRecord, let historyReading {
+                            self.hasRecordedInitialBySite.insert(dispatch.site.id)
+                            self.lastRecordAtBySite[dispatch.site.id] = now
+                            do {
+                                let store = try self.ensureHistory()
+                                try await store.record([historyReading], at: now)
+                                if self.visible && self.selectedSite.id == dispatch.site.id {
+                                    self.loadChart()
+                                }
+                            } catch {
+                                self.historyFailure(self.history == nil ? "open" : "record", error)
+                            }
+                        }
+                    }
+                }
+
+                self.inFlightTasks[dispatch.site.id] = InFlightProbe(
+                    token: token,
+                    context: dispatch.context,
+                    generation: dispatch.generation,
+                    epoch: dispatch.epoch,
+                    task: siteTask
+                )
+            }
+            self.busy = !self.inFlightTasks.isEmpty
         }
     }
 
@@ -705,7 +909,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         removePopoverMonitors()
         monitor.visible = true
         monitor.metrics.onPopoverOpened()
-        if let culpritID = NetworkVerdict(monitor.readings, system: monitor.metrics.systemAlert).culpritSiteID,
+        if let culpritID = NetworkVerdict(monitor.readings, system: nil).culpritSiteID,
            monitor.selectedSiteID != culpritID {
             monitor.selectedSiteID = culpritID
         } else {

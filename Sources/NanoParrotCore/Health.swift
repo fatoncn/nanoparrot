@@ -6,8 +6,6 @@ public enum ProbeRoutePolicy: String, Codable, CaseIterable, Sendable {
 
     public var shortLabel: String { self == .direct ? "直连" : "代理" }
     public var formLabel: String { self == .direct ? "直连" : "跟随代理" }
-    public var latencyLimitMs: Double { self == .direct ? 300.0 : 500.0 }
-    public var chartMinScale: Double { self == .direct ? 100.0 : 400.0 }
 }
 
 public enum ProbeSiteValidationError: Error, Equatable, Sendable, LocalizedError {
@@ -525,6 +523,13 @@ public struct NetworkVerdict: Sendable, Equatable {
         alert = ""
         detail = ""
         culpritSiteID = nil
+    }
+
+    /// 冷启动或唤醒后尚未收到任何站点有效 RTT 样本且当前未进入告警态时，保持「探测中」状态。
+    public static func isPendingBootstrap(_ readings: [SiteReading], system: SystemAlert? = nil) -> Bool {
+        let verdict = NetworkVerdict(readings, system: system)
+        guard verdict.severity == .healthy else { return false }
+        return !readings.contains { $0.site.isEnabled && $0.measurement?.avgLatencyMs != nil }
     }
 
     private static func mostSevereWarning(in candidates: [SiteReading]) -> SiteReading? {
