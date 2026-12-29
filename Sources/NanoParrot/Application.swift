@@ -209,15 +209,20 @@ final class Monitor: ObservableObject {
     @Published var readings: [SiteReading] = []
     @Published var busy = false
     @Published var historyError = false
-    @Published var buckets: [Bucket] = []
+    @Published var gatewayReading = GatewayReading.pending
+    /// 当前层各站点的分桶与统计，按槽位对应。
+    @Published var series: [SlotSeries] = []
     @Published var end = Date()
-    @Published var selectedSiteID: String {
+    @Published var selectedLayer = Layer.direct {
         didSet {
-            if oldValue != selectedSiteID, canQueryHistory {
-                loadChart()
-            }
+            guard oldValue != selectedLayer else { return }
+            chartPage = 0
+            if canQueryHistory { loadChart() }
         }
     }
+    @Published var chartPage = 0
+    /// 图表空态请求在设置中为某层新增站点，由设置面板取走后清空。
+    @Published var addSiteRequest: ProbeRoutePolicy?
     @Published var window = HistoryWindow.quarter {
         didSet {
             if oldValue != window, canQueryHistory {
@@ -226,7 +231,14 @@ final class Monitor: ObservableObject {
         }
     }
     @Published var updateState: UpdateUIState = .idle
-    var visible = false
+    var visible = false {
+        didSet {
+            guard !visible else { return }
+            // 隐藏即取消已排队的刷新，否则快速重开时会在重新加载之后再查一次。
+            chartReloadTask?.cancel()
+            chartReloadTask = nil
+        }
+    }
     var measuredContentHeight: CGFloat = 0
     var onUpdate: (() -> Void)?
     var onContentSizeChange: ((CGSize) -> Void)?
@@ -239,6 +251,10 @@ final class Monitor: ObservableObject {
     }
 
     private let prober: NetworkProber
+    private let gatewayProber: GatewayProber
+    private var gatewayTask: Task<Void, Never>?
+    private var gatewayToken = 0
+    private var chartReloadTask: Task<Void, Never>?
     private var history: HistoryStore?
     private var isStarted = false
     private var hasTriggeredProbe = false
@@ -247,6 +263,9 @@ final class Monitor: ObservableObject {
     private var scheduleEpoch = 0
     private var scheduleTask: Task<Void, Never>?
     private var chartRequest = 0
+    private var chartLoadedAt = Date.distantPast
+    /// 图表时间窗使用的时钟。
+    private let chartNow: () -> Date
     private var nextTaskToken = 0
     private var inFlightTasks: [String: InFlightProbe] = [:]
     private var committedContexts: [String: SiteContextKey] = [:]
@@ -257,16 +276,19 @@ final class Monitor: ObservableObject {
         metrics: LiveMetrics? = nil,
         defaults: UserDefaults = .standard,
         prober: NetworkProber = NetworkProber(),
-        history: HistoryStore? = nil
+        gatewayProber: GatewayProber = GatewayProber(),
+        history: HistoryStore? = nil,
+        chartNow: @escaping () -> Date = { Date() }
     ) {
         self.metrics = metrics ?? LiveMetrics()
         self.defaults = defaults
         self.prober = prober
+        self.gatewayProber = gatewayProber
         self.history = history
+        self.chartNow = chartNow
         let loaded = ProbeSiteStore.loadSites(defaults: defaults)
         self.sites = loaded
         self.readings = Self.placeholderReadings(for: loaded)
-        self.selectedSiteID = loaded.first(where: \.isEnabled)?.id ?? ProbeSite.defaultSites[0].id
     }
 
     private static func placeholderReadings(for sites: [ProbeSite]) -> [SiteReading] {
@@ -279,16 +301,34 @@ final class Monitor: ObservableObject {
         isStarted || visible || history != nil
     }
 
-    var enabledSites: [ProbeSite] {
-        let active = sites.filter(\.isEnabled)
-        return active.isEmpty ? ProbeSite.defaultSites : active
+    static let chartPageSize = 3
+
+    func enabledSites(in layer: Layer) -> [ProbeSite] {
+        sites.filter { $0.isEnabled && $0.layer == layer }
     }
 
-    var selectedSite: ProbeSite {
-        if let matched = sites.first(where: { $0.id == selectedSiteID && $0.isEnabled }) {
-            return matched
+    var chartPageCount: Int {
+        max(1, (enabledSites(in: selectedLayer).count + Self.chartPageSize - 1) / Self.chartPageSize)
+    }
+
+    /// 站点停用后页数可能减少，读取时夹到有效范围。
+    var currentChartPage: Int { min(chartPage, chartPageCount - 1) }
+
+    func turnChartPage(by offset: Int) {
+        chartPage = (currentChartPage + offset + chartPageCount) % chartPageCount
+    }
+
+    /// 切到指定站点所在的层与页。
+    func focus(siteID: String) {
+        guard let site = sites.first(where: { $0.id == siteID && $0.isEnabled }) else { return }
+        selectedLayer = site.layer
+        if let index = enabledSites(in: site.layer).firstIndex(of: site) {
+            chartPage = index / Self.chartPageSize
         }
-        return enabledSites[0]
+    }
+
+    func layerStatus(_ layer: Layer) -> LayerStatus {
+        layer == .gateway ? gatewayReading.status : LayerStatus(readings.filter { $0.site.layer == layer })
     }
 
     func reading(for siteID: String) -> SiteReading? {
@@ -358,11 +398,7 @@ final class Monitor: ObservableObject {
                existing.site.isEnabled,
                existing.site.url == site.url,
                existing.site.routePolicy == site.routePolicy {
-                nextReadings.append(SiteReading(
-                    site: site,
-                    target: existing.target,
-                    measurement: existing.measurement
-                ))
+                nextReadings.append(existing.updating(site: site))
             } else {
                 committedContexts.removeValue(forKey: site.id)
                 hasRecordedInitialBySite.remove(site.id)
@@ -391,11 +427,7 @@ final class Monitor: ObservableObject {
         sites = updated
         cancelInFlightNotMatching(sites: updated, proxy: currentProxyMode())
         pruneReadingsToMatch(sites: updated)
-        if !updated.contains(where: { $0.id == selectedSiteID && $0.isEnabled }) {
-            selectedSiteID = enabledSites[0].id
-        } else if canQueryHistory {
-            loadChart()
-        }
+        if canQueryHistory { loadChart() }
         onUpdate?()
         if isStarted || hasTriggeredProbe {
             scheduleProbes(manual: false, wake: false)
@@ -405,11 +437,8 @@ final class Monitor: ObservableObject {
     func start() {
         stop()
         isStarted = true
-        sites = ProbeSiteStore.loadSites(defaults: defaults)
-        if !sites.contains(where: { $0.id == selectedSiteID && $0.isEnabled }) {
-            selectedSiteID = enabledSites[0].id
-        }
         do { _ = try ensureHistory() } catch { historyFailure("open", error) }
+        sites = ProbeSiteStore.loadSites(defaults: defaults)
         refresh()
         probeTimer = repeatEvery(NetworkProber.probeIntervalSeconds) { self.refresh() }
         pruneTimer = repeatEvery(3600) {
@@ -434,6 +463,9 @@ final class Monitor: ObservableObject {
         }
         inFlightTasks.removeAll()
         busy = false
+        cancelGatewayProbe()
+        chartReloadTask?.cancel()
+        chartReloadTask = nil
     }
 
     func handleWake() {
@@ -442,9 +474,10 @@ final class Monitor: ObservableObject {
     }
 
     private func ensureHistory() throws -> HistoryStore {
-        if let history { return history }
-        let store = try HistoryStore()
+        let store = try history ?? HistoryStore()
         history = store
+        // 槽位分配要避开库内旧历史，只能在打开历史库之后迁移；已迁移过时只核对槽位下限。
+        ProbeSiteStore.migrateIfNeeded(defaults: defaults, highestHistorySlot: store.highestSlotAtOpen)
         return store
     }
 
@@ -461,6 +494,42 @@ final class Monitor: ObservableObject {
 
     func refresh(manual: Bool = false, wake: Bool = false) {
         scheduleProbes(manual: manual, wake: wake)
+        scheduleGatewayProbe(manual: manual, wake: wake)
+        advanceStaleChart()
+    }
+
+    private func cancelGatewayProbe() {
+        gatewayToken &+= 1
+        gatewayTask?.cancel()
+        gatewayTask = nil
+    }
+
+    /// 网关独立单飞：常规拍遇到在途探测就跳过，手动与唤醒取代旧探测。不等待也不阻塞 HTTP 站点。
+    private func scheduleGatewayProbe(manual: Bool, wake: Bool) {
+        if manual || wake { cancelGatewayProbe() }
+        guard gatewayTask == nil else { return }
+        if wake { gatewayReading = .pending }
+        gatewayToken &+= 1
+        let token = gatewayToken
+        gatewayTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            let result = await self.gatewayProber.probe(manual: manual, wake: wake)
+            guard self.gatewayToken == token else { return }
+            self.gatewayTask = nil
+            let reading = result?.reading ?? .pending
+            if self.gatewayReading != reading {
+                self.gatewayReading = reading
+                self.onUpdate?()
+            }
+            guard let measurement = result?.history else { return }
+            do {
+                let store = try self.ensureHistory()
+                try await store.record(slots: [(GatewayReading.storageSlot, measurement)])
+                self.chartDataChanged(in: .gateway)
+            } catch {
+                self.historyFailure(self.history == nil ? "open" : "record", error)
+            }
+        }
     }
 
     private func scheduleProbes(manual: Bool, wake: Bool) {
@@ -469,9 +538,6 @@ final class Monitor: ObservableObject {
         let activeSites = ProbeSiteStore.loadSites(defaults: defaults)
         if sites != activeSites {
             sites = activeSites
-            if !activeSites.contains(where: { $0.id == selectedSiteID && $0.isEnabled }) {
-                selectedSiteID = enabledSites[0].id
-            }
         }
         let proxy = currentProxyMode()
 
@@ -557,17 +623,18 @@ final class Monitor: ObservableObject {
                         self.lastRecordAtBySite.removeValue(forKey: site.id)
                         nextReadings.append(SiteReading(site: site, target: "探测中", measurement: nil))
                     } else if let existing = existingByID[site.id] {
-                        nextReadings.append(SiteReading(
-                            site: site,
-                            target: existing.target,
-                            measurement: existing.measurement
-                        ))
+                        nextReadings.append(existing.updating(site: site))
                     } else {
                         nextReadings.append(SiteReading(site: site, target: "探测中", measurement: nil))
                     }
                 } else {
                     nextReadings.append(SiteReading(site: site, target: "探测中", measurement: nil))
                 }
+            }
+            // 限流状态以探测器为准：唤醒重置后仍需显示，到期后随下一次探测清除。
+            nextReadings = nextReadings.map { reading in
+                guard let until = prepared.rateLimitedUntil[reading.id] else { return reading }
+                return SiteReading(site: reading.site, target: reading.target, measurement: nil, rateLimitedUntil: until)
             }
             if nextReadings != self.readings || didResetAnySiteContext {
                 self.readings = nextReadings
@@ -659,23 +726,19 @@ final class Monitor: ObservableObject {
                               latestSite.routePolicy == dispatch.context.routePolicy else {
                             return
                         }
-                        let mergedReading = SiteReading(
-                            site: latestSite,
-                            target: liveReading.target,
-                            measurement: liveReading.measurement
-                        )
-                        self.upsertReading(mergedReading)
+                        self.upsertReading(liveReading.updating(site: latestSite))
                         self.onUpdate?()
 
-                        if shouldRecord, let historyReading {
+                        if let historyReading {
                             self.hasRecordedInitialBySite.insert(dispatch.site.id)
                             self.lastRecordAtBySite[dispatch.site.id] = now
                             do {
                                 let store = try self.ensureHistory()
-                                try await store.record([historyReading], at: now)
-                                if self.visible && self.selectedSite.id == dispatch.site.id {
-                                    self.loadChart()
-                                }
+                                // 打开历史库可能刚完成迁移，槽位以最新配置为准。
+                                let slotSite = ProbeSiteStore.loadSites(defaults: self.defaults)
+                                    .first { $0.id == latestSite.id } ?? latestSite
+                                try await store.record([historyReading.updating(site: slotSite)], at: now)
+                                self.chartDataChanged(in: latestSite.layer)
                             } catch {
                                 self.historyFailure(self.history == nil ? "open" : "record", error)
                             }
@@ -701,18 +764,51 @@ final class Monitor: ObservableObject {
         historyError = true
     }
 
+    /// 略长于约 15 秒的落库节奏，正常落库时由落库触发刷新，不会重复查询。
+    static let chartStaleInterval: TimeInterval = 16
+
+    /// 当前层没有新记录（无网关、整层限流等）时也要推进时间窗，否则旧样本会一直留在图表和统计里。
+    private func advanceStaleChart() {
+        let elapsed = chartNow().timeIntervalSince(chartLoadedAt)
+        guard elapsed >= Self.chartStaleInterval || elapsed < 0 else { return }
+        chartDataChanged(in: selectedLayer)
+    }
+
+    /// 同层站点几乎同时落库，合并成一次图表刷新。
+    private func chartDataChanged(in layer: Layer) {
+        guard visible, layer == selectedLayer, chartReloadTask == nil else { return }
+        chartReloadTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.chartReloadTask = nil
+            self.loadChart()
+        }
+    }
+
+    /// 弹窗打开时先定位到告警站点；切层已触发加载时不再重复查询。
+    func loadChartForOpening() {
+        let request = chartRequest
+        if let culpritID = NetworkVerdict(readings, system: nil).culpritSiteID {
+            focus(siteID: culpritID)
+        }
+        if chartRequest == request { loadChart() }
+    }
+
     func loadChart() {
         chartRequest += 1
         let request = chartRequest
-        let slot = selectedSite.storageSlot
         let targetWindow = window
-        let now = Date()
+        let layer = selectedLayer
+        let now = chartNow()
+        chartLoadedAt = now
         Task {
             do {
                 let store = try ensureHistory()
-                let data = try await store.buckets(slot: slot, window: targetWindow, now: now)
+                let slots = layer == .gateway
+                    ? [GatewayReading.storageSlot] : enabledSites(in: layer).map(\.storageSlot)
+                let data = try await store.series(slots: slots, window: targetWindow, now: now)
                 guard chartRequest == request else { return }
-                buckets = data
+                series = data
                 end = now
                 historyError = false
             } catch {
@@ -941,11 +1037,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func syncStatus() {
         let system = monitor.metrics.systemAlert
-        let verdict = NetworkVerdict(monitor.readings, system: system)
+        let status = NetworkStatus(monitor.readings, gateway: monitor.gatewayReading, system: system)
         updateTitle(system: system)
-        let tip = verdict.detail.isEmpty ? "NanoParrot" : verdict.detail
-        if item.button?.toolTip != tip { item.button?.toolTip = tip }
-        if animator.setSeverity(verdict.severity) { showFrame() }
+        if item.button?.toolTip != status.tooltip { item.button?.toolTip = status.tooltip }
+        if animator.setSeverity(status.verdict.severity) { showFrame() }
         // 定时器从未启动或意外失效时在此恢复。
         if animation?.isValid != true { animate() }
     }
@@ -986,12 +1081,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         removePopoverMonitors()
         monitor.visible = true
         monitor.metrics.onPopoverOpened()
-        if let culpritID = NetworkVerdict(monitor.readings, system: nil).culpritSiteID,
-           monitor.selectedSiteID != culpritID {
-            monitor.selectedSiteID = culpritID
-        } else {
-            monitor.loadChart()
-        }
+        monitor.loadChartForOpening()
         syncPopoverSize()
         NSRunningApplication.current.activate(options: [.activateAllWindows])
         NSApp.activate(ignoringOtherApps: true)

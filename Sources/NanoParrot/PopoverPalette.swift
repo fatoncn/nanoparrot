@@ -42,6 +42,13 @@ enum Palette {
     static let orangeText = Tone(light: .init(0x823F00), dark: .init(0xFFB85C))
     static let redText = Tone(light: .init(0xAE1420), dark: .init(0xFFB0AA))
 
+    /// 多折线配色，按层内站点顺序取用。
+    static let series = [
+        blueText, orangeText,
+        Tone(light: .init(0x006558), dark: .init(0x64E4CB)),
+        Tone(light: .init(0x6B2FA0), dark: .init(0xD6A8FF))
+    ]
+
     static let segment = Tone(light: .init(0x000000, 0.06), dark: .init(0xFFFFFF, 0.09))
     static let selectedFill = Tone(light: .init(0xCFE2FF), dark: .init(0x1D4378))
     static let selectedBorder = Tone(light: .init(0x3B7DDD), dark: .init(0x5C9DF0))
