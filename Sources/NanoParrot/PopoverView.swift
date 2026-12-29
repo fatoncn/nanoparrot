@@ -485,7 +485,10 @@ struct TrendsChart: View {
 
     private func detail(target: String, _ measurement: NanoParrotCore.Measurement?, until: Date? = nil) -> String {
         var parts = [target]
-        if let until { parts.append("站点限流，\(until.formatted(date: .omitted, time: .shortened)) 后恢复探测") }
+        if let until {
+            let day: Date.FormatStyle.DateStyle = Calendar.current.isDateInToday(until) ? .omitted : .abbreviated
+            parts.append("站点限流，\(until.formatted(date: day, time: .shortened)) 后恢复探测")
+        }
         if let measurement {
             parts.append("抖动 ±\(ms(measurement.jitterMs))")
             parts.append(String(format: "近1分丢包 %.0f%%", measurement.loss))
@@ -754,6 +757,11 @@ private struct SettingsStrip: View {
                     InlineActionChip(title: "恢复默认站点", enabled: true, action: restoreDefaultSites)
                 }
                 .frame(height: settingsControlHeight)
+            }
+
+            if ProbeSiteStore.hasUnreadableSites(defaults: model.defaults) {
+                Text("站点配置无法读取，暂用默认站点。原配置仍保留，修改站点或点「恢复默认站点」后会被替换。")
+                    .font(.caption).foregroundStyle(Palette.orangeText.color).fixedSize(horizontal: false, vertical: true)
             }
 
             ForEach([Layer.direct, .proxy], id: \.self) { siteGroup($0) }

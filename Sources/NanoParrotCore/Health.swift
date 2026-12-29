@@ -273,10 +273,15 @@ public enum ProbeSiteStore {
         return decoded
     }
 
+    /// 存有站点配置但解析或校验失败：运行时改用默认站点，原值保留到用户主动修改站点或恢复默认。
+    public static func hasUnreadableSites(defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: sitesKey) != nil && storedSites(defaults: defaults) == nil
+    }
+
     /// 后两个代理默认站沿用已分配的槽位；从未分配时取高水位之上的新槽位，不占用已有历史。
-    private static func resolvedDefaultSites(defaults: UserDefaults, slotFloor: Int = initialCustomSlot) -> [ProbeSite] {
+    private static func resolvedDefaultSites(defaults: UserDefaults) -> [ProbeSite] {
         let assigned = defaults.dictionary(forKey: defaultSlotsKey) as? [String: Int] ?? [:]
-        var next = max(initialCustomSlot, slotFloor, defaults.integer(forKey: nextSlotKey))
+        var next = max(initialCustomSlot, defaults.integer(forKey: nextSlotKey))
         func slot(_ id: String) -> Int {
             if let known = assigned[id], known >= initialCustomSlot { return known }
             defer { next += 1 }
@@ -287,23 +292,36 @@ public enum ProbeSiteStore {
         )
     }
 
-    /// 一次性迁移：从未改动过 v0.2.4 默认配置的用户补上两个代理站点，其余配置原样保留。
+    /// 每次打开历史库都把下一个可用槽位抬到库内最大槽位之上，之后新增站点或恢复默认都不会接到别的站点历史上。
+    /// 站点迁移只做一次：从未改动过 v0.2.4 默认配置的用户补上两个代理站点，其余配置原样保留；
     /// 完成后写入标记，用户之后删除或停用的站点不会被加回。
     @discardableResult
     public static func migrateIfNeeded(defaults: UserDefaults = .standard, highestHistorySlot: Int) -> Bool {
+        let slotFloor = max(initialCustomSlot, highestHistorySlot + 1)
+        if defaults.integer(forKey: nextSlotKey) < slotFloor { defaults.set(slotFloor, forKey: nextSlotKey) }
+
         guard !defaults.bool(forKey: migrationKey) else { return false }
         defer { defaults.set(true, forKey: migrationKey) }
+        if hasUnreadableSites(defaults: defaults) {
+            // 只固定默认站点的槽位，避免每次启动换槽；不改写原配置。
+            NSLog("module=NanoParrot component=probe_sites operation=migrate status=fallback reason=unreadable_config")
+            reserveSlots(for: resolvedDefaultSites(defaults: defaults), defaults: defaults)
+            return false
+        }
         if let stored = storedSites(defaults: defaults), stored != ProbeSite.legacyDefaultSites { return false }
-        let migrated = resolvedDefaultSites(defaults: defaults, slotFloor: highestHistorySlot + 1)
-        persistDefaults(migrated, defaults: defaults)
+        persistDefaults(resolvedDefaultSites(defaults: defaults), defaults: defaults)
         return true
     }
 
     private static func persistDefaults(_ sites: [ProbeSite], defaults: UserDefaults) {
+        reserveSlots(for: sites, defaults: defaults)
+        saveSites(sites, defaults: defaults)
+    }
+
+    private static func reserveSlots(for sites: [ProbeSite], defaults: UserDefaults) {
         let slots = sites.filter { [ProbeSite.cloudflareID, ProbeSite.githubID].contains($0.id) }
         defaults.set(Dictionary(uniqueKeysWithValues: slots.map { ($0.id, $0.storageSlot) }), forKey: defaultSlotsKey)
         defaults.set(nextSlot(defaults: defaults, existingSites: sites), forKey: nextSlotKey)
-        saveSites(sites, defaults: defaults)
     }
 
     public static func canAddSite(to policy: ProbeRoutePolicy, in sites: [ProbeSite]) -> Bool {
@@ -802,9 +820,10 @@ public enum DisplayMode: String, CaseIterable {
     public func title(_ readings: [SiteReading], download: Double, system: SystemAlert? = nil) -> String {
         let verdict = NetworkVerdict(readings, system: system)
         guard verdict.severity == .healthy, self != .iconOnlyAlertOnIssue else { return verdict.alert }
-        // 只取大陆（停用时取首个直连站点）与首个启用的代理站点，站点再多标题也不变长。
+        // 按实际通道各取一站：直连优先大陆，代理取首个启用的站点。站点再多标题也不变长，同一站不会占两个位置。
         let enabled = readings.filter(\.site.isEnabled)
-        let direct = enabled.first { $0.site.id == "cn-direct" } ?? enabled.first { $0.site.layer == .direct }
+        let directSites = enabled.filter { $0.site.layer == .direct }
+        let direct = directSites.first { $0.site.id == "cn-direct" } ?? directSites.first
         let proxy = enabled.first { $0.site.layer == .proxy }
         let times = [direct, proxy].compactMap { $0?.measurement?.avgLatencyMs }
         guard !times.isEmpty else { return "" }

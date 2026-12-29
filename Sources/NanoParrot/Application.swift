@@ -250,6 +250,9 @@ final class Monitor: ObservableObject {
     private var scheduleEpoch = 0
     private var scheduleTask: Task<Void, Never>?
     private var chartRequest = 0
+    private var chartLoadedAt = Date.distantPast
+    /// 图表时间窗使用的时钟。
+    private let chartNow: () -> Date
     private var nextTaskToken = 0
     private var inFlightTasks: [String: InFlightProbe] = [:]
     private var committedContexts: [String: SiteContextKey] = [:]
@@ -261,13 +264,15 @@ final class Monitor: ObservableObject {
         defaults: UserDefaults = .standard,
         prober: NetworkProber = NetworkProber(),
         gatewayProber: GatewayProber = GatewayProber(),
-        history: HistoryStore? = nil
+        history: HistoryStore? = nil,
+        chartNow: @escaping () -> Date = { Date() }
     ) {
         self.metrics = metrics ?? LiveMetrics()
         self.defaults = defaults
         self.prober = prober
         self.gatewayProber = gatewayProber
         self.history = history
+        self.chartNow = chartNow
         let loaded = ProbeSiteStore.loadSites(defaults: defaults)
         self.sites = loaded
         self.readings = Self.placeholderReadings(for: loaded)
@@ -458,7 +463,7 @@ final class Monitor: ObservableObject {
     private func ensureHistory() throws -> HistoryStore {
         let store = try history ?? HistoryStore()
         history = store
-        // 槽位分配要避开库内旧历史，只能在打开历史库之后迁移；已迁移过时直接返回。
+        // 槽位分配要避开库内旧历史，只能在打开历史库之后迁移；已迁移过时只核对槽位下限。
         ProbeSiteStore.migrateIfNeeded(defaults: defaults, highestHistorySlot: store.highestSlotAtOpen)
         return store
     }
@@ -477,6 +482,7 @@ final class Monitor: ObservableObject {
     func refresh(manual: Bool = false, wake: Bool = false) {
         scheduleProbes(manual: manual, wake: wake)
         scheduleGatewayProbe(manual: manual, wake: wake)
+        advanceStaleChart()
     }
 
     private func cancelGatewayProbe() {
@@ -745,6 +751,16 @@ final class Monitor: ObservableObject {
         historyError = true
     }
 
+    /// 略长于约 15 秒的落库节奏，正常落库时由落库触发刷新，不会重复查询。
+    static let chartStaleInterval: TimeInterval = 16
+
+    /// 当前层没有新记录（无网关、整层限流等）时也要推进时间窗，否则旧样本会一直留在图表和统计里。
+    private func advanceStaleChart() {
+        let elapsed = chartNow().timeIntervalSince(chartLoadedAt)
+        guard elapsed >= Self.chartStaleInterval || elapsed < 0 else { return }
+        chartDataChanged(in: selectedLayer)
+    }
+
     /// 同层站点几乎同时落库，合并成一次图表刷新。
     private func chartDataChanged(in layer: Layer) {
         guard visible, layer == selectedLayer, chartReloadTask == nil else { return }
@@ -752,6 +768,7 @@ final class Monitor: ObservableObject {
             try? await Task.sleep(nanoseconds: 250_000_000)
             guard let self, !Task.isCancelled else { return }
             self.chartReloadTask = nil
+            guard self.visible else { return }
             self.loadChart()
         }
     }
@@ -761,7 +778,8 @@ final class Monitor: ObservableObject {
         let request = chartRequest
         let targetWindow = window
         let layer = selectedLayer
-        let now = Date()
+        let now = chartNow()
+        chartLoadedAt = now
         Task {
             do {
                 let store = try ensureHistory()

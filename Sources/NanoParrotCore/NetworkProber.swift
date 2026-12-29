@@ -348,16 +348,17 @@ public struct PreparedProbeTick: Sendable {
 /// 429 之后按站点暂停探测。优先遵守 `Retry-After`，否则指数退避；两者都加抖动，避免多站同时恢复。
 struct RateLimitBackoff: Sendable, Equatable {
     static let baseDelay: TimeInterval = 15
+    /// 指数退避的基准上限；叠加 ±25% 抖动后实际最长 1125 秒。
     static let maxDelay: TimeInterval = 900
-    /// 防止异常响应头让站点长期停摆。
-    static let maxRetryAfter: TimeInterval = 86_400
+    /// 7 天以内的 `Retry-After` 完整遵守；更长的按 7 天处理，防止异常响应头让站点长期停摆。
+    static let maxRetryAfter: TimeInterval = 7 * 86_400
 
     let context: SiteContextKey
     let strikes: Int
     let startedAt: Date
     let until: Date
 
-    /// `jitter` 取 0...1。`Retry-After` 只会延后，不会提前。
+    /// `jitter` 取 0...1。上限以内的 `Retry-After` 只会延后，不会提前。
     init(context: SiteContextKey, strikes: Int, retryAfter: Double?, now: Date, jitter: Double) {
         self.context = context
         self.strikes = strikes

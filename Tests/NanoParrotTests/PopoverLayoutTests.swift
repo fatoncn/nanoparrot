@@ -169,10 +169,12 @@ final class PopoverLayoutTests: XCTestCase {
     }
 
     /// 在 2x 离屏位图上取一行中线，返回给定横向搜索区间内首末个异于卡片底色的位置（pt）。
+    /// `contentX` 是内容区在视图中的横向偏移，搜索区间与返回值都相对内容区。
     private func controlEdges(
         in view: NSView,
         rowMidY: CGFloat,
-        scanX: Range<Int> = 160..<680
+        scanX: Range<Int> = 160..<680,
+        contentX: CGFloat = 0
     ) throws -> (left: CGFloat, right: CGFloat) {
         let rep = try XCTUnwrap(NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width * 2), pixelsHigh: Int(view.bounds.height * 2),
@@ -182,9 +184,10 @@ final class PopoverLayoutTests: XCTestCase {
         rep.size = view.bounds.size
         view.cacheDisplay(in: view.bounds, to: rep)
         let row = Int(rowMidY * 2)
+        let shift = Int((contentX * 2).rounded())
         func pixel(_ x: Int) -> [Int] {
             var value = [Int](repeating: 0, count: 4)
-            rep.getPixel(&value, atX: x, y: row)
+            rep.getPixel(&value, atX: x + shift, y: row)
             return value
         }
         // x=32px (16pt) 位于外边距 14pt 与卡片内边距 24pt 之间的纯卡片底色带。
@@ -258,6 +261,63 @@ final class PopoverLayoutTests: XCTestCase {
         try OffscreenPopover.scrollToBottom(fallbackView, naturalHeight: fallbackModel.measuredContentHeight)
         let fallbackUpdateEdges = try controlEdges(in: fallbackView, rowMidY: fallbackView.bounds.maxY - 29)
         XCTAssertEqual(fallbackUpdateEdges.right, 334, accuracy: 0.5, "软件更新(下载页回退) 按钮右缘")
+    }
+
+    /// 不改系统给出的滚动条样式，另加常驻样式各测一遍：内容区整体平移后，列边缘仍与叠加样式的基准一致。
+    func testSettingsColumnsAndBottomWithNativeScrollers() throws {
+        for forcesLegacy in [false, true] {
+            let model = Monitor(defaults: makeDefaults(proxy: .manual))
+            let view = NSHostingView(rootView: PopoverView(model: model, expanded: true))
+            view.appearance = NSAppearance(named: .darkAqua)
+            let window = NSWindow(
+                contentRect: NSRect(origin: NSPoint(x: -4000, y: -4000), size: view.fittingSize),
+                styleMask: [.borderless], backing: .buffered, defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.alphaValue = 0
+            window.contentView = view
+            window.orderBack(nil)
+            defer { window.close() }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+
+            var found: NSScrollView?
+            func visit(_ node: NSView) {
+                if let scroll = node as? NSScrollView, scroll.bounds.height >= 400 { found = scroll }
+                node.subviews.forEach(visit)
+            }
+            visit(view)
+            let scroll = try XCTUnwrap(found)
+            XCTAssertEqual(scroll.scrollerStyle, NSScroller.preferredScrollerStyle)
+            if forcesLegacy {
+                scroll.scrollerStyle = .legacy
+                RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+            }
+            let label = scroll.scrollerStyle == .legacy ? "常驻" : "叠加"
+            let clip = scroll.contentView
+            let document = try XCTUnwrap(scroll.documentView)
+            XCTAssertEqual(document.bounds.height, model.measuredContentHeight, accuracy: 1, label)
+
+            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: document.bounds.height - clip.bounds.height))
+            scroll.reflectScrolledClipView(clip)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            XCTAssertGreaterThan(document.bounds.height, clip.bounds.height)
+            XCTAssertEqual(clip.documentVisibleRect.maxY, document.bounds.height, accuracy: 0.5, "\(label) 滚到底部")
+
+            // 常驻滚动条把滚动视图撑宽，内容区随之左移；坐标一律相对内容区。
+            let contentX = document.convert(document.bounds, to: view).minX
+            let clipFrame = clip.convert(clip.bounds, to: view)
+            let host = try XCTUnwrap(fieldFrames(in: view)["proxy.example.org"])
+            for (name, offset) in [("菜单栏", -234.0), ("系统代理", -28.0), ("代理地址", 0.0)] {
+                let edges = try controlEdges(in: view, rowMidY: host.midY + offset, contentX: contentX)
+                XCTAssertEqual(edges.left, 84, accuracy: 0.5, "\(label) \(name) 左缘")
+                XCTAssertEqual(edges.right, 334, accuracy: 0.5, "\(label) \(name) 右缘")
+            }
+            // 最底行左侧是文字，左缘随字形变化，这里只核对按钮右缘，同时证明底行已滚入可视区。
+            let updateRow = try controlEdges(in: view, rowMidY: view.bounds.maxY - 29, contentX: contentX)
+            XCTAssertEqual(updateRow.right, 334, accuracy: 0.5, "\(label) 软件更新 按钮右缘")
+            XCTAssertGreaterThanOrEqual(contentX + 24, 0, "\(label) 标签左侧不被裁切")
+            XCTAssertLessThanOrEqual(contentX + 334, min(clipFrame.maxX, view.bounds.maxX), "\(label) 控件不被滚动条遮住")
+        }
     }
 
     func testAppVersionIgnoresExternalHostBundleAndReadsOfficialBundle() throws {
