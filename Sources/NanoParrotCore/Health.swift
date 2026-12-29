@@ -447,24 +447,30 @@ public struct NetworkVerdict: Sendable, Equatable {
     }
 
     public init(_ readings: [SiteReading], system: SystemAlert? = nil) {
-        let enabled = readings.filter { $0.site.isEnabled && $0.measurement != nil }
-        let downSites = enabled.filter { $0.severity == .critical }
-        let warningSites = enabled.filter { $0.severity == .warning }
-        let healthySites = enabled.filter { $0.severity == .healthy }
-        let enabledDirect = enabled.filter { $0.site.routePolicy == .direct }
+        let allEnabled = readings.filter(\.site.isEnabled)
+        let isExplicitlyDown: (SiteReading) -> Bool = { reading in
+            guard let m = reading.measurement else { return false }
+            return m.disconnected || m.severity == .critical
+        }
+        let downSites = allEnabled.filter(isExplicitlyDown)
+        let warningSites = allEnabled.filter { !isExplicitlyDown($0) && $0.measurement?.severity == .warning }
+        let healthySites = allEnabled.filter { !isExplicitlyDown($0) && $0.measurement?.severity == .healthy }
 
-        if !enabled.isEmpty && downSites.count == enabled.count {
+        // 仅当全部已启用站点均显式断开（无待测、无正常/警告站点）时判整网断开
+        if !allEnabled.isEmpty && downSites.count == allEnabled.count {
             severity = .critical
             alert = "断网"
-            detail = enabled.count == 1 ? "\(enabled[0].site.name)断开" : "所有探测站点均断开"
+            detail = allEnabled.count == 1 ? "\(allEnabled[0].site.name)断开" : "所有探测站点均断开"
             culpritSiteID = downSites.first?.site.id
             return
         }
 
-        // 基础国内直连（cn-direct；若用户删/停了 cn-direct 则回退为全部已启用 .direct 站点）断开即判 Critical「断网」
-        let cnDirectSites = enabled.filter { $0.site.id == "cn-direct" }
-        let baseDirectSites = cnDirectSites.isEmpty ? enabledDirect : cnDirectSites
-        if !baseDirectSites.isEmpty && baseDirectSites.allSatisfy({ $0.severity == .critical }) {
+        // 基础国内直连（只要启用了 cn-direct 就固定以 cn-direct 为准，绝不因 cn-direct 待测而把海外直连冒充为基础站；
+        // 仅当用户删/停了 cn-direct 时回退为全部已启用 .direct 站点）全部显式断开时判 Critical「断网」
+        let configuredCNDirect = allEnabled.filter { $0.site.id == "cn-direct" }
+        let configuredDirect = allEnabled.filter { $0.site.routePolicy == .direct }
+        let baseDirectSites = configuredCNDirect.isEmpty ? configuredDirect : configuredCNDirect
+        if !baseDirectSites.isEmpty && baseDirectSites.allSatisfy(isExplicitlyDown) {
             severity = .critical
             alert = "断网"
             detail = baseDirectSites.count == 1 ? "\(baseDirectSites[0].site.name)断开" : "直连站点均断开"

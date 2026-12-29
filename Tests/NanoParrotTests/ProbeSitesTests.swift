@@ -1487,6 +1487,114 @@ final class ProbeSitesTests: XCTestCase {
         XCTAssertFalse(monitor2.busy)
     }
 
+    @MainActor
+    func testSystemAutoMidProbeProtocolSwitchAndPartialPendingVerdict() async throws {
+        // ① 复审 #2：.systemAuto 在探测途中同 host:port 从 HTTP (900ms) 切换为 SOCKS (30ms)：
+        //    旧 HTTP 900ms 既不得发布也不得写入 SQLite，切换后新 SOCKS 首拍 30ms 正常发布并写入 SQLite
+        let defaults1 = try makeIsolatedDefaults()
+        defaults1.set(ProxyChoice.systemAuto.rawValue, forKey: "proxyMode")
+        let history1 = try HistoryStore(path: ":memory:")
+
+        final class LiveProxyState: @unchecked Sendable {
+            let lock = NSLock()
+            var useSocks = false
+            var observed900InUI = false
+        }
+        let proxyState = LiveProxyState()
+        let prober1 = NetworkProber(
+            proxySettingsReader: {
+                let socks = proxyState.lock.withLock { proxyState.useSocks }
+                if socks {
+                    return ["SOCKSEnable": 1, "SOCKSProxy": "127.0.0.1", "SOCKSPort": 7890]
+                }
+                return ["HTTPSEnable": 1, "HTTPSProxy": "127.0.0.1", "HTTPSPort": 7890]
+            },
+            executor: { plan in
+                if plan.site.routePolicy == .direct {
+                    return 18.0
+                }
+                switch plan.proxyConfiguration {
+                case .httpProxy:
+                    try? await Task.sleep(nanoseconds: 220_000_000)
+                    return 900.0
+                case .socksProxy:
+                    try? await Task.sleep(nanoseconds: 30_000_000)
+                    return 30.0
+                default:
+                    return nil
+                }
+            }
+        )
+
+        let monitor1 = Monitor(defaults: defaults1, prober: prober1, history: history1)
+        defer { monitor1.stop() }
+        monitor1.onUpdate = { [weak monitor1] in
+            if let avg = monitor1?.reading(for: "proxy-exit")?.measurement?.avgLatencyMs, avg > 500 {
+                proxyState.lock.withLock { proxyState.observed900InUI = true }
+            }
+        }
+
+        // 启动首拍（HTTP 代理 220ms 在途），60ms 后将底层系统代理热切换为同端口 SOCKS
+        monitor1.refresh()
+        try await Task.sleep(nanoseconds: 60_000_000)
+        proxyState.lock.withLock { proxyState.useSocks = true }
+
+        // 等待旧 HTTP (220ms) 返回被拒收并自动触发 SOCKS 新上下文首探 (30ms) 完成落库
+        try await Task.sleep(nanoseconds: 360_000_000)
+
+        XCTAssertFalse(proxyState.lock.withLock { proxyState.observed900InUI }, "Stale HTTP 900ms must never publish after mid-probe SOCKS switch")
+        let socksReading = try XCTUnwrap(monitor1.reading(for: "proxy-exit"))
+        XCTAssertEqual(socksReading.measurement?.avgLatencyMs ?? -1, 30.0, accuracy: 0.1)
+        XCTAssertEqual(socksReading.severity, .healthy)
+
+        let slot2Buckets = try await history1.buckets(slot: 2, window: .hour, now: Date().addingTimeInterval(5))
+        XCTAssertFalse(slot2Buckets.isEmpty, "First probe under newly switched SOCKS context must record to SQLite")
+        XCTAssertEqual(slot2Buckets.compactMap(\.maximum).max() ?? -1, 30.0, accuracy: 0.1, "SQLite must contain only SOCKS 30ms, never stale HTTP 900ms")
+
+        // 再验证已落库一次后，下一拍前再次切换系统代理端口时立即清空旧 UI 读数并重置首拍写库标志
+        proxyState.lock.withLock { proxyState.useSocks = false }
+        let proberResetCheck = NetworkProber(
+            proxySettingsReader: { ["HTTPSEnable": 1, "HTTPSProxy": "127.0.0.1", "HTTPSPort": 7891] },
+            executor: { _ in
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                return 42.0
+            }
+        )
+        let monitorReset = Monitor(defaults: defaults1, prober: proberResetCheck, history: try HistoryStore(path: ":memory:"))
+        defer { monitorReset.stop() }
+        XCTAssertEqual(monitorReset.readings.map(\.site.id), ["cn-direct", "global-direct", "proxy-exit"])
+        XCTAssertTrue(monitorReset.readings.allSatisfy { $0.measurement == nil })
+
+        // ② 复审 #3：冷启动代理连败两拍、两路直连各需 2.8s 尚未返回时，第 2 拍代理断开必须判 Warning「代理断」而非 Critical「断网」
+        let defaults2 = try makeIsolatedDefaults()
+        let history2 = try HistoryStore(path: ":memory:")
+        let slowDirectProber = NetworkProber(
+            proxySettingsReader: { [:] },
+            executor: { plan in
+                if plan.site.id == "proxy-exit" {
+                    return nil
+                }
+                try? await Task.sleep(nanoseconds: 2_800_000_000)
+                return plan.site.id == "cn-direct" ? 20.0 : 180.0
+            }
+        )
+        let monitor2 = Monitor(defaults: defaults2, prober: slowDirectProber, history: history2)
+        monitor2.start()
+        defer { monitor2.stop() }
+
+        // 2.25s 时：proxy-exit 已完成第 1 拍 (0s) 与第 2 拍 (2.0s) 连败进入 .critical，而两路直连首拍 (2.8s) 仍在途待测
+        try await Task.sleep(nanoseconds: 2_250_000_000)
+        XCTAssertEqual(monitor2.readings.map(\.site.id), ["cn-direct", "global-direct", "proxy-exit"])
+        XCTAssertNil(monitor2.reading(for: "cn-direct")?.measurement)
+        XCTAssertNil(monitor2.reading(for: "global-direct")?.measurement)
+        XCTAssertEqual(monitor2.reading(for: "proxy-exit")?.severity, .critical)
+
+        let partialVerdict = NetworkVerdict(monitor2.readings)
+        XCTAssertEqual(partialVerdict.severity, .warning, "Pending direct sites must NOT be treated as down or omitted")
+        XCTAssertEqual(partialVerdict.alert, "代理断")
+        XCTAssertEqual(partialVerdict.culpritSiteID, "proxy-exit")
+    }
+
     func testProxyProtocolSwitchBootstrapPendingAndNetworkCulpritUnderSystemAlert() async {
         // R6：相同 host:port 在 HTTP 与 SOCKS 系统代理之间切换时，SiteContextKey 必须区分协议并重置旧失败窗口
         final class ProxySwitchMock: @unchecked Sendable {

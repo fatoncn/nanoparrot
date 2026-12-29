@@ -323,6 +323,7 @@ public struct HTTPProbeReport: Sendable, Equatable {
 public struct PreparedSiteProbe: Sendable, Equatable {
     public let site: ProbeSite
     public let plan: HTTPProbePlan
+    public let proxyMode: ProxyMode
     public let context: SiteContextKey
     public let generation: Int
     public let epoch: Int
@@ -1008,6 +1009,7 @@ public actor NetworkProber {
             dispatches.append(PreparedSiteProbe(
                 site: site,
                 plan: finalPlan,
+                proxyMode: proxy,
                 context: key,
                 generation: gen,
                 epoch: epoch
@@ -1053,7 +1055,22 @@ public actor NetworkProber {
             return .interruptedBySleep
         }
 
+        let liveSystemProxies = proxySettingsReader()
+        let livePlan = Self.buildProbePlan(
+            for: dispatch.site,
+            proxyMode: dispatch.proxyMode,
+            systemProxies: liveSystemProxies
+        )
+        let liveKey = SiteContextKey(
+            siteID: dispatch.site.id,
+            url: dispatch.site.url,
+            routePolicy: dispatch.site.routePolicy,
+            isEnabled: dispatch.site.isEnabled,
+            proxyConfiguration: livePlan.proxyConfiguration
+        )
+
         guard dispatch.epoch == epoch,
+              liveKey == dispatch.context,
               contexts[dispatch.site.id] == dispatch.context,
               siteGenerations[dispatch.site.id] == dispatch.generation else {
             return .stale

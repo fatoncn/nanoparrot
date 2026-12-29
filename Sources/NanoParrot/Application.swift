@@ -235,6 +235,7 @@ final class Monitor: ObservableObject {
     private var nextTaskToken = 0
     private var pendingForceWake = false
     private var inFlightTasks: [String: InFlightProbe] = [:]
+    private var committedContexts: [String: SiteContextKey] = [:]
     private var hasRecordedInitialBySite: Set<String> = []
     private var lastRecordAtBySite: [String: Date] = [:]
 
@@ -250,7 +251,14 @@ final class Monitor: ObservableObject {
         self.history = history
         let loaded = ProbeSiteStore.loadSites(defaults: defaults)
         self.sites = loaded
+        self.readings = Self.placeholderReadings(for: loaded)
         self.selectedSiteID = loaded.first(where: \.isEnabled)?.id ?? ProbeSite.defaultSites[0].id
+    }
+
+    private static func placeholderReadings(for sites: [ProbeSite]) -> [SiteReading] {
+        sites.filter(\.isEnabled).map {
+            SiteReading(site: $0, target: "探测中", measurement: nil)
+        }
     }
 
     private var canQueryHistory: Bool {
@@ -322,7 +330,13 @@ final class Monitor: ObservableObject {
         busy = !inFlightTasks.isEmpty
     }
 
-    private func pruneReadingsToMatch(sites updated: [ProbeSite]) {
+    @discardableResult
+    private func pruneReadingsToMatch(sites updated: [ProbeSite]) -> Bool {
+        let enabledIDs = Set(updated.filter(\.isEnabled).map(\.id))
+        committedContexts = committedContexts.filter { enabledIDs.contains($0.key) }
+        hasRecordedInitialBySite = hasRecordedInitialBySite.filter { enabledIDs.contains($0) }
+        lastRecordAtBySite = lastRecordAtBySite.filter { enabledIDs.contains($0.key) }
+
         var nextReadings: [SiteReading] = []
         nextReadings.reserveCapacity(updated.count)
         for site in updated where site.isEnabled {
@@ -335,9 +349,18 @@ final class Monitor: ObservableObject {
                     target: existing.target,
                     measurement: existing.measurement
                 ))
+            } else {
+                committedContexts.removeValue(forKey: site.id)
+                hasRecordedInitialBySite.remove(site.id)
+                lastRecordAtBySite.removeValue(forKey: site.id)
+                nextReadings.append(SiteReading(site: site, target: "探测中", measurement: nil))
             }
         }
-        readings = nextReadings
+        let changed = nextReadings != readings
+        if changed {
+            readings = nextReadings
+        }
+        return changed
     }
 
     private func upsertReading(_ reading: SiteReading) {
@@ -345,7 +368,9 @@ final class Monitor: ObservableObject {
             uniqueKeysWithValues: readings.map { ($0.site.id, $0) }
         )
         byID[reading.site.id] = reading
-        readings = sites.filter(\.isEnabled).compactMap { byID[$0.id] }
+        readings = sites.filter(\.isEnabled).map { site in
+            byID[site.id] ?? SiteReading(site: site, target: "探测中", measurement: nil)
+        }
     }
 
     func applyUpdatedSites(_ updated: [ProbeSite]) {
@@ -446,19 +471,25 @@ final class Monitor: ObservableObject {
                 entry.task.cancel()
             }
             inFlightTasks.removeAll()
+            committedContexts.removeAll()
             hasRecordedInitialBySite.removeAll()
             lastRecordAtBySite.removeAll()
-            readings.removeAll()
+            readings = Self.placeholderReadings(for: activeSites)
             onUpdate?()
         } else if manual {
             for (_, entry) in inFlightTasks {
                 entry.task.cancel()
             }
             inFlightTasks.removeAll()
+            if pruneReadingsToMatch(sites: activeSites) {
+                onUpdate?()
+            }
         } else {
             cancelInFlightNotMatching(sites: activeSites, proxy: proxy)
+            if pruneReadingsToMatch(sites: activeSites) {
+                onUpdate?()
+            }
         }
-        pruneReadingsToMatch(sites: activeSites)
         busy = !inFlightTasks.isEmpty
 
         let capturedScheduleEpoch = scheduleEpoch
@@ -483,9 +514,10 @@ final class Monitor: ObservableObject {
                     entry.task.cancel()
                 }
                 self.inFlightTasks.removeAll()
+                self.committedContexts.removeAll()
                 self.hasRecordedInitialBySite.removeAll()
                 self.lastRecordAtBySite.removeAll()
-                self.readings.removeAll()
+                self.readings = Self.placeholderReadings(for: self.sites)
                 self.onUpdate?()
             }
 
@@ -499,12 +531,44 @@ final class Monitor: ObservableObject {
                     self.inFlightTasks.removeValue(forKey: siteID)
                 }
             }
-            // 若站点代理签名发生变化（如系统代理切换 HTTP/SOCKS 或手动代理变更），同步移除旧签名读数
-            self.readings = self.readings.filter { item in
-                guard let ctx = prepared.contexts[item.site.id] else { return false }
-                return item.site.url == ctx.url
-                    && item.site.routePolicy == ctx.routePolicy
-                    && item.site.isEnabled == ctx.isEnabled
+
+            // 按站点同步 committedContexts：一旦完整配置签名（含 .systemAuto 底层 HTTP/SOCKS 变更）与先前不一致，
+            // 立即将该站读数重置为「探测中」占位并清空首条落库标记，随后触发 onUpdate?()
+            self.committedContexts = self.committedContexts.filter { prepared.activeSiteIDs.contains($0.key) }
+            self.hasRecordedInitialBySite = self.hasRecordedInitialBySite.filter { prepared.activeSiteIDs.contains($0) }
+            self.lastRecordAtBySite = self.lastRecordAtBySite.filter { prepared.activeSiteIDs.contains($0.key) }
+
+            let existingByID = Dictionary(uniqueKeysWithValues: self.readings.map { ($0.site.id, $0) })
+            var nextReadings: [SiteReading] = []
+            var didResetAnySiteContext = false
+            for site in self.sites where site.isEnabled {
+                if let latestCtx = prepared.contexts[site.id],
+                   site.url == latestCtx.url,
+                   site.routePolicy == latestCtx.routePolicy {
+                    if self.committedContexts[site.id] != latestCtx {
+                        if self.committedContexts[site.id] != nil || existingByID[site.id]?.measurement != nil {
+                            didResetAnySiteContext = true
+                        }
+                        self.committedContexts[site.id] = latestCtx
+                        self.hasRecordedInitialBySite.remove(site.id)
+                        self.lastRecordAtBySite.removeValue(forKey: site.id)
+                        nextReadings.append(SiteReading(site: site, target: "探测中", measurement: nil))
+                    } else if let existing = existingByID[site.id] {
+                        nextReadings.append(SiteReading(
+                            site: site,
+                            target: existing.target,
+                            measurement: existing.measurement
+                        ))
+                    } else {
+                        nextReadings.append(SiteReading(site: site, target: "探测中", measurement: nil))
+                    }
+                } else {
+                    nextReadings.append(SiteReading(site: site, target: "探测中", measurement: nil))
+                }
+            }
+            if nextReadings != self.readings || didResetAnySiteContext {
+                self.readings = nextReadings
+                self.onUpdate?()
             }
 
             for dispatch in prepared.dispatches {
@@ -570,10 +634,14 @@ final class Monitor: ObservableObject {
                         guard stillOwned else { return }
                         self.refresh(manual: true, wake: true)
                     case .stale:
+                        if stillOwned && (self.isStarted || self.hasTriggeredProbe) {
+                            self.scheduleProbes(manual: false, wake: false)
+                        }
                         return
                     case .committed(let liveReading, let historyReading):
                         guard stillOwned,
                               self.currentProxyMode() == proxy,
+                              self.committedContexts[dispatch.site.id] == dispatch.context,
                               let latestSite = self.sites.first(where: { $0.id == dispatch.site.id && $0.isEnabled }),
                               latestSite.url == dispatch.context.url,
                               latestSite.routePolicy == dispatch.context.routePolicy else {
