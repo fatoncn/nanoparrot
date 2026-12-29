@@ -4,13 +4,38 @@ import Darwin
 public enum ProbeRoutePolicy: String, Codable, CaseIterable, Sendable {
     case direct, proxy
 
-    public var shortLabel: String { self == .direct ? "直连" : "代理" }
     public var formLabel: String { self == .direct ? "直连" : "跟随代理" }
+}
+
+/// 弹窗与图表的三层分组。内网由 `GatewayProber` 自动识别，另外两层是用户可配置的 HTTP 站点。
+public enum Layer: Int, CaseIterable, Sendable {
+    case gateway, direct, proxy
+
+    public var label: String {
+        switch self {
+        case .gateway: "内网"
+        case .direct: "宽带"
+        case .proxy: "代理"
+        }
+    }
+
+    /// 该层新增站点时预设的通道；内网不接受自定义站点。
+    public var routePolicy: ProbeRoutePolicy? {
+        switch self {
+        case .gateway: nil
+        case .direct: .direct
+        case .proxy: .proxy
+        }
+    }
+}
+
+extension ProbeRoutePolicy {
+    public var layer: Layer { self == .direct ? .direct : .proxy }
 }
 
 public enum ProbeSiteValidationError: Error, Equatable, Sendable, LocalizedError {
     case invalidName, emptyURL, urlContainsWhitespace, invalidScheme, credentialsNotAllowed
-    case invalidHost, invalidPort, tooManySites, cannotDeleteLastSite, cannotDisableAllSites, siteNotFound
+    case invalidHost, invalidPort, tooManySites, tooManySitesInLayer, cannotDeleteLastSite, cannotDisableAllSites, siteNotFound
 
     public var errorDescription: String? {
         switch self {
@@ -21,7 +46,8 @@ public enum ProbeSiteValidationError: Error, Equatable, Sendable, LocalizedError
         case .credentialsNotAllowed: "地址不能包含账号或密码"
         case .invalidHost: "地址主机名无效"
         case .invalidPort: "端口需在 1–65535 之间"
-        case .tooManySites: "最多配置 6 个探测站点"
+        case .tooManySites: "最多配置 \(ProbeSiteStore.maxSites) 个探测站点"
+        case .tooManySitesInLayer: "每层最多配置 \(ProbeSiteStore.maxSitesPerLayer) 个探测站点"
         case .cannotDeleteLastSite: "至少保留 1 个探测站点"
         case .cannotDisableAllSites: "至少保留 1 个启用站点"
         case .siteNotFound: "未找到对应探测站点"
@@ -51,7 +77,8 @@ public struct ProbeSite: Codable, Equatable, Identifiable, Sendable {
         self.isBuiltIn = isBuiltIn
     }
 
-    public static let defaultSites: [ProbeSite] = [
+    /// v0.2.4 的默认配置；仅用于识别从未改动过的存量配置。
+    static let legacyDefaultSites: [ProbeSite] = [
         ProbeSite(id: "cn-direct", storageSlot: 1, name: "大陆",
                   url: "https://connect.rom.miui.com/generate_204", routePolicy: .direct, isBuiltIn: true),
         ProbeSite(id: "global-direct", storageSlot: 3, name: "海外",
@@ -60,13 +87,30 @@ public struct ProbeSite: Codable, Equatable, Identifiable, Sendable {
                   url: "https://www.gstatic.com/generate_204", routePolicy: .proxy, isBuiltIn: true)
     ]
 
+    /// 全新安装时的默认配置。Cloudflare 与 GitHub 的槽位由 `ProbeSiteStore` 按高水位分配，存量用户可能不是 4 / 5。
+    public static let defaultSites = defaultSites(cloudflareSlot: 4, githubSlot: 5)
+
+    static func defaultSites(cloudflareSlot: Int, githubSlot: Int) -> [ProbeSite] {
+        [
+            legacyDefaultSites[0],
+            legacyDefaultSites[1],
+            ProbeSite(id: "proxy-exit", storageSlot: 2, name: "Google",
+                      url: "https://www.gstatic.com/generate_204", routePolicy: .proxy, isBuiltIn: true),
+            ProbeSite(id: cloudflareID, storageSlot: cloudflareSlot, name: "Cloudflare",
+                      url: "https://cp.cloudflare.com/generate_204", routePolicy: .proxy, isBuiltIn: true),
+            ProbeSite(id: githubID, storageSlot: githubSlot, name: "GitHub",
+                      url: "https://github.githubassets.com/favicons/favicon.svg", routePolicy: .proxy, isBuiltIn: true)
+        ]
+    }
+
+    static let cloudflareID = "proxy-cloudflare"
+    static let githubID = "proxy-github"
+
+    public var layer: Layer { routePolicy.layer }
+
     /// 国内基础直连站点 300ms，海外直连、代理出口及自定义站点统一 500ms。
     public var latencyLimitMs: Double {
         id == "cn-direct" ? 300.0 : 500.0
-    }
-
-    public var chartMinScale: Double {
-        id == "cn-direct" ? 100.0 : 400.0
     }
 
     public var compactName: String {
@@ -204,10 +248,18 @@ public struct ProbeSite: Codable, Equatable, Identifiable, Sendable {
 public enum ProbeSiteStore {
     public static let sitesKey = "probeSitesJSON"
     public static let nextSlotKey = "nextProbeSiteSlot"
-    public static let maxSites = 6
+    static let migrationKey = "probeSitesThreeLayerMigrated"
+    static let defaultSlotsKey = "probeDefaultSiteSlots"
+    public static let maxSites = 8
+    public static let maxSitesPerLayer = 4
+    /// 槽位 0 固定属于内网网关，1 / 2 / 3 属于原有默认站点。
     public static let initialCustomSlot = 4
 
     public static func loadSites(defaults: UserDefaults = .standard) -> [ProbeSite] {
+        storedSites(defaults: defaults) ?? resolvedDefaultSites(defaults: defaults)
+    }
+
+    private static func storedSites(defaults: UserDefaults) -> [ProbeSite]? {
         let jsonData: Data? = if let str = defaults.string(forKey: sitesKey) {
             Data(str.utf8)
         } else {
@@ -216,9 +268,46 @@ public enum ProbeSiteStore {
         guard let jsonData,
               let decoded = try? JSONDecoder().decode([ProbeSite].self, from: jsonData),
               isValidSiteList(decoded) else {
-            return ProbeSite.defaultSites
+            return nil
         }
         return decoded
+    }
+
+    /// 后两个代理默认站沿用已分配的槽位；从未分配时取高水位之上的新槽位，不占用已有历史。
+    private static func resolvedDefaultSites(defaults: UserDefaults, slotFloor: Int = initialCustomSlot) -> [ProbeSite] {
+        let assigned = defaults.dictionary(forKey: defaultSlotsKey) as? [String: Int] ?? [:]
+        var next = max(initialCustomSlot, slotFloor, defaults.integer(forKey: nextSlotKey))
+        func slot(_ id: String) -> Int {
+            if let known = assigned[id], known >= initialCustomSlot { return known }
+            defer { next += 1 }
+            return next
+        }
+        return ProbeSite.defaultSites(
+            cloudflareSlot: slot(ProbeSite.cloudflareID), githubSlot: slot(ProbeSite.githubID)
+        )
+    }
+
+    /// 一次性迁移：从未改动过 v0.2.4 默认配置的用户补上两个代理站点，其余配置原样保留。
+    /// 完成后写入标记，用户之后删除或停用的站点不会被加回。
+    @discardableResult
+    public static func migrateIfNeeded(defaults: UserDefaults = .standard, highestHistorySlot: Int) -> Bool {
+        guard !defaults.bool(forKey: migrationKey) else { return false }
+        defer { defaults.set(true, forKey: migrationKey) }
+        if let stored = storedSites(defaults: defaults), stored != ProbeSite.legacyDefaultSites { return false }
+        let migrated = resolvedDefaultSites(defaults: defaults, slotFloor: highestHistorySlot + 1)
+        persistDefaults(migrated, defaults: defaults)
+        return true
+    }
+
+    private static func persistDefaults(_ sites: [ProbeSite], defaults: UserDefaults) {
+        let slots = sites.filter { [ProbeSite.cloudflareID, ProbeSite.githubID].contains($0.id) }
+        defaults.set(Dictionary(uniqueKeysWithValues: slots.map { ($0.id, $0.storageSlot) }), forKey: defaultSlotsKey)
+        defaults.set(nextSlot(defaults: defaults, existingSites: sites), forKey: nextSlotKey)
+        saveSites(sites, defaults: defaults)
+    }
+
+    public static func canAddSite(to policy: ProbeRoutePolicy, in sites: [ProbeSite]) -> Bool {
+        sites.count < maxSites && sites.filter { $0.routePolicy == policy }.count < maxSitesPerLayer
     }
 
     public static func nextSlot(defaults: UserDefaults = .standard, existingSites: [ProbeSite]? = nil) -> Int {
@@ -234,6 +323,7 @@ public enum ProbeSiteStore {
     ) -> Result<[ProbeSite], ProbeSiteValidationError> {
         var sites = loadSites(defaults: defaults)
         guard sites.count < maxSites else { return .failure(.tooManySites) }
+        guard canAddSite(to: routePolicy, in: sites) else { return .failure(.tooManySitesInLayer) }
         switch (ProbeSite.validateName(name), ProbeSite.validateURL(url)) {
         case (.failure(let err), _), (_, .failure(let err)):
             return .failure(err)
@@ -258,6 +348,11 @@ public enum ProbeSiteStore {
     ) -> Result<[ProbeSite], ProbeSiteValidationError> {
         var sites = loadSites(defaults: defaults)
         guard let index = sites.firstIndex(where: { $0.id == id }) else { return .failure(.siteNotFound) }
+        // 换层等于往目标层新增；存量配置里已超出单层上限的站点仍可原地编辑。
+        if sites[index].routePolicy != routePolicy,
+           sites.filter({ $0.routePolicy == routePolicy }).count >= maxSitesPerLayer {
+            return .failure(.tooManySitesInLayer)
+        }
         switch (ProbeSite.validateName(name), ProbeSite.validateURL(url)) {
         case (.failure(let err), _), (_, .failure(let err)):
             return .failure(err)
@@ -297,10 +392,9 @@ public enum ProbeSiteStore {
 
     @discardableResult
     public static func resetToDefaults(defaults: UserDefaults = .standard) -> [ProbeSite] {
-        let highWaterNext = nextSlot(defaults: defaults)
-        let restored = ProbeSite.defaultSites
-        defaults.set(highWaterNext, forKey: nextSlotKey)
-        saveSites(restored, defaults: defaults)
+        defaults.set(nextSlot(defaults: defaults), forKey: nextSlotKey)
+        let restored = resolvedDefaultSites(defaults: defaults)
+        persistDefaults(restored, defaults: defaults)
         return restored
     }
 
@@ -357,28 +451,125 @@ public struct SiteReading: Sendable, Equatable, Identifiable {
     public let site: ProbeSite
     public let target: String
     public let measurement: Measurement?
+    /// 站点返回 429 后暂停探测到该时刻；期间不计入丢包或断开。
+    public let rateLimitedUntil: Date?
 
     public var id: String { site.id }
 
-    public init(site: ProbeSite, target: String, measurement: Measurement?) {
+    public init(site: ProbeSite, target: String, measurement: Measurement?, rateLimitedUntil: Date? = nil) {
         self.site = site
         self.target = target
         self.measurement = measurement
+        self.rateLimitedUntil = rateLimitedUntil
+    }
+
+    public func updating(site: ProbeSite) -> SiteReading {
+        SiteReading(site: site, target: target, measurement: measurement, rateLimitedUntil: rateLimitedUntil)
+    }
+
+    public var isRateLimited: Bool { rateLimitedUntil != nil }
+
+    public var isDown: Bool {
+        guard site.isEnabled, !isRateLimited, let measurement else { return false }
+        return measurement.disconnected || measurement.severity == .critical
     }
 
     public var severity: Severity {
-        guard site.isEnabled, let measurement else { return .healthy }
+        guard site.isEnabled, !isRateLimited, let measurement else { return .healthy }
         return measurement.severity
     }
 
-    public func tabStatus() -> (text: String, severity: Severity) {
-        guard site.isEnabled else { return ("关", .healthy) }
-        guard let measurement else { return ("…", .healthy) }
-        if measurement.disconnected || measurement.severity == .critical {
-            return ("断", .critical)
+    /// 摘要表「当前」列与层分段共用的状态文案。
+    public var status: LayerStatus {
+        if isRateLimited { return LayerStatus(text: "限流", severity: .warning) }
+        guard let measurement else { return .pending }
+        if isDown { return LayerStatus(text: "断", severity: .critical) }
+        return LayerStatus(text: LayerStatus.latency(measurement.avgLatencyMs), severity: measurement.severity)
+    }
+}
+
+/// 自动识别的默认 IPv4 网关读数。只描述内网，不参与公网判定。
+public struct GatewayReading: Sendable, Equatable {
+    public enum State: Sendable, Equatable {
+        case pending, noRoute
+        case active(address: String)
+    }
+
+    public static let storageSlot = 0
+    public static let latencyLimitMs = 80.0
+    public static let pending = GatewayReading(state: .pending)
+    public static let noRoute = GatewayReading(state: .noRoute)
+
+    public let state: State
+    public let measurement: Measurement?
+
+    public init(state: State, measurement: Measurement? = nil) {
+        self.state = state
+        self.measurement = measurement
+    }
+
+    public var address: String? {
+        if case .active(let address) = state { return address }
+        return nil
+    }
+
+    public var isUnresponsive: Bool {
+        address != nil && (measurement.map { $0.disconnected || $0.severity == .critical } ?? false)
+    }
+
+    public var status: LayerStatus {
+        switch state {
+        case .pending: return .pending
+        case .noRoute: return LayerStatus(text: "未检出", severity: .healthy)
+        case .active:
+            guard let measurement else { return .pending }
+            if isUnresponsive { return LayerStatus(text: "无响应", severity: .warning) }
+            return LayerStatus(text: LayerStatus.latency(measurement.avgLatencyMs), severity: measurement.severity)
         }
-        let text = measurement.avgLatencyMs.map { "\(Int($0.rounded()))ms" } ?? "—"
-        return (text, measurement.severity)
+    }
+
+    /// 需要在详情里单独说明的内网状态；正常或待测时为空。
+    public var note: String? {
+        if state == .noRoute { return "未检出网关" }
+        return isUnresponsive ? "内网无响应" : nil
+    }
+}
+
+public struct LayerStatus: Sendable, Equatable {
+    public static let pending = LayerStatus(text: "…", severity: .healthy)
+
+    public let text: String
+    public let severity: Severity
+
+    public init(text: String, severity: Severity) {
+        self.text = text
+        self.severity = severity
+    }
+
+    static func latency(_ value: Double?) -> String {
+        value.map { "\(Int($0.rounded()))ms" } ?? "—"
+    }
+
+    /// 合并一层内全部启用站点的状态。
+    public init(_ readings: [SiteReading]) {
+        let enabled = readings.filter(\.site.isEnabled)
+        let down = enabled.filter(\.isDown)
+        let warning = enabled.first { !$0.isRateLimited && !$0.isDown && $0.measurement?.severity == .warning }
+        if enabled.isEmpty {
+            self.init(text: "未启用", severity: .healthy)
+        } else if down.count == enabled.count {
+            self.init(text: "断", severity: .critical)
+        } else if !down.isEmpty {
+            self.init(text: "部分断", severity: .warning)
+        } else if let warning {
+            self = warning.status
+        } else if let measured = enabled.first(where: { $0.measurement?.avgLatencyMs != nil }) {
+            self = measured.status
+        } else if let limited = enabled.first(where: \.isRateLimited) {
+            self = limited.status
+        } else {
+            self = .pending
+        }
     }
 }
 
@@ -448,13 +639,12 @@ public struct NetworkVerdict: Sendable, Equatable {
 
     public init(_ readings: [SiteReading], system: SystemAlert? = nil) {
         let allEnabled = readings.filter(\.site.isEnabled)
-        let isExplicitlyDown: (SiteReading) -> Bool = { reading in
-            guard let m = reading.measurement else { return false }
-            return m.disconnected || m.severity == .critical
+        let downSites = allEnabled.filter(\.isDown)
+        let warningSites = allEnabled.filter { !$0.isDown && $0.severity == .warning }
+        // 429 也是站点的有效应答，说明该通道可达。
+        let healthySites = allEnabled.filter {
+            $0.isRateLimited || (!$0.isDown && $0.measurement?.severity == .healthy)
         }
-        let downSites = allEnabled.filter(isExplicitlyDown)
-        let warningSites = allEnabled.filter { !isExplicitlyDown($0) && $0.measurement?.severity == .warning }
-        let healthySites = allEnabled.filter { !isExplicitlyDown($0) && $0.measurement?.severity == .healthy }
 
         // 仅当全部已启用站点均显式断开（无待测、无正常/警告站点）时判整网断开
         if !allEnabled.isEmpty && downSites.count == allEnabled.count {
@@ -470,7 +660,7 @@ public struct NetworkVerdict: Sendable, Equatable {
         let configuredCNDirect = allEnabled.filter { $0.site.id == "cn-direct" }
         let configuredDirect = allEnabled.filter { $0.site.routePolicy == .direct }
         let baseDirectSites = configuredCNDirect.isEmpty ? configuredDirect : configuredCNDirect
-        if !baseDirectSites.isEmpty && baseDirectSites.allSatisfy(isExplicitlyDown) {
+        if !baseDirectSites.isEmpty && baseDirectSites.allSatisfy(\.isDown) {
             severity = .critical
             alert = "断网"
             detail = baseDirectSites.count == 1 ? "\(baseDirectSites[0].site.name)断开" : "直连站点均断开"
@@ -535,7 +725,7 @@ public struct NetworkVerdict: Sendable, Equatable {
     public static func isPendingBootstrap(_ readings: [SiteReading], system: SystemAlert? = nil) -> Bool {
         let verdict = NetworkVerdict(readings, system: system)
         guard verdict.severity == .healthy else { return false }
-        return !readings.contains { $0.site.isEnabled && $0.measurement?.avgLatencyMs != nil }
+        return !readings.contains { $0.site.isEnabled && ($0.isRateLimited || $0.measurement?.avgLatencyMs != nil) }
     }
 
     private static func mostSevereWarning(in candidates: [SiteReading]) -> SiteReading? {
@@ -575,6 +765,29 @@ public struct NetworkVerdict: Sendable, Equatable {
     }
 }
 
+/// 菜单栏与弹窗胶囊共用的状态文案。网关状态只作补充说明，不改变公网判定。
+public struct NetworkStatus: Sendable, Equatable {
+    public let verdict: NetworkVerdict
+    public let isPending: Bool
+    public let gatewayNote: String?
+
+    public init(_ readings: [SiteReading], gateway: GatewayReading = .pending, system: SystemAlert? = nil) {
+        verdict = NetworkVerdict(readings, system: system)
+        isPending = NetworkVerdict.isPendingBootstrap(readings, system: system)
+        gatewayNote = gateway.note
+    }
+
+    public var badgeText: String {
+        if isPending { return "探测中" }
+        return verdict.detail.isEmpty ? "网络正常" : verdict.detail
+    }
+
+    public var tooltip: String {
+        [verdict.detail.isEmpty ? "NanoParrot" : verdict.detail, gatewayNote]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
+}
+
 public enum DisplayMode: String, CaseIterable {
     case iconOnlyAlertOnIssue, iconAndLatency, iconLatencyAndSpeed
 
@@ -589,9 +802,11 @@ public enum DisplayMode: String, CaseIterable {
     public func title(_ readings: [SiteReading], download: Double, system: SystemAlert? = nil) -> String {
         let verdict = NetworkVerdict(readings, system: system)
         guard verdict.severity == .healthy, self != .iconOnlyAlertOnIssue else { return verdict.alert }
-        let times = readings.filter(\.site.isEnabled)
-            .compactMap { $0.measurement?.avgLatencyMs }
-            .prefix(3)
+        // 只取大陆（停用时取首个直连站点）与首个启用的代理站点，站点再多标题也不变长。
+        let enabled = readings.filter(\.site.isEnabled)
+        let direct = enabled.first { $0.site.id == "cn-direct" } ?? enabled.first { $0.site.layer == .direct }
+        let proxy = enabled.first { $0.site.layer == .proxy }
+        let times = [direct, proxy].compactMap { $0?.measurement?.avgLatencyMs }
         guard !times.isEmpty else { return "" }
         let latency = times.map { String(Int($0.rounded())) }.joined(separator: "/") + "ms"
         return self == .iconAndLatency ? latency : latency + " ↓" + Self.speed(download)
@@ -607,14 +822,13 @@ public enum DisplayMode: String, CaseIterable {
 
 public enum ChartScale {
     public static let steps: [Double] = [
-        50, 100, 150, 200, 300, 400, 500, 600, 800,
+        10, 20, 30, 50, 100, 150, 200, 300, 400, 500, 600, 800,
         1000, 1200, 1500, 2000, 2500, 3000, 4000, 5000
     ]
 
-    public static func niceUpperBound(peak: Double, minScale: Double) -> Double {
-        let safePeak = peak.isFinite ? max(0, peak) : 0
-        let safeMin = minScale.isFinite ? max(50, minScale) : 100
-        let target = max(safeMin, safePeak * 1.10)
+    /// `peak` 是可见折线分桶均值的最大值，不含单次尖峰。
+    public static func niceUpperBound(peak: Double) -> Double {
+        let target = peak.isFinite ? max(0, peak) * 1.10 : 0
         if let matched = steps.first(where: { $0 >= target }) {
             return matched
         }
@@ -623,5 +837,40 @@ public enum ChartScale {
 
     public static func yAxisValues(scale: Double) -> [Double] {
         [0, scale / 2, scale]
+    }
+}
+
+public struct ChartPoint: Sendable, Equatable {
+    public let date: Date
+    public let value: Double
+    /// 同一段内的点相连；段与段之间断开。
+    public let segment: Int
+    /// 前后都断开的单点画不出折线，需用小圆点表示。
+    public let isIsolated: Bool
+
+    /// 无均值的分桶与缺失的分桶都会断开折线。
+    public static func points(from buckets: [Bucket], window: HistoryWindow) -> [ChartPoint] {
+        // 每约 16 秒落库一次，15 秒分桶会周期性空出一格，不算中断。
+        let maxGap = max(Double(window.step) * 1.5, 40)
+        var segments: [[Bucket]] = []
+        var previous: Bucket?
+        for bucket in buckets {
+            if bucket.average != nil {
+                if let last = previous, last.average != nil,
+                   bucket.date.timeIntervalSince(last.date) <= maxGap {
+                    segments[segments.count - 1].append(bucket)
+                } else {
+                    segments.append([bucket])
+                }
+            }
+            previous = bucket
+        }
+        return segments.enumerated().flatMap { index, items in
+            items.compactMap { bucket in
+                bucket.average.map {
+                    ChartPoint(date: bucket.date, value: $0, segment: index, isIsolated: items.count == 1)
+                }
+            }
+        }
     }
 }

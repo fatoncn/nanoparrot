@@ -416,27 +416,28 @@ final class ProbeSitesTests: XCTestCase {
     func testDefaultSitesCRUDMonotonicSlotsAndValidation() throws {
         let defaults = try makeIsolatedDefaults()
 
-        // 默认预置三类公网站点及固定 storageSlot (1, 3, 2)：大陆直连、海外直连（排除 github.com）、代理出口
+        // 默认宽带 2 站、代理 3 站；前三站沿用固定槽位 1 / 3 / 2，全新安装时后两站从 4 起分配
         let initial = ProbeSiteStore.loadSites(defaults: defaults)
-        XCTAssertEqual(initial.count, 3)
-        XCTAssertEqual(initial.map(\.id), ["cn-direct", "global-direct", "proxy-exit"])
-        XCTAssertEqual(initial.map(\.storageSlot), [1, 3, 2])
-        XCTAssertEqual(initial.map(\.name), ["大陆", "海外", "代理"])
+        XCTAssertEqual(initial, ProbeSite.defaultSites)
+        XCTAssertEqual(initial.map(\.id), ["cn-direct", "global-direct", "proxy-exit", "proxy-cloudflare", "proxy-github"])
+        XCTAssertEqual(initial.map(\.storageSlot), [1, 3, 2, 4, 5])
+        XCTAssertEqual(initial.map(\.name), ["大陆", "海外", "Google", "Cloudflare", "GitHub"])
         XCTAssertEqual(initial.map(\.url), [
             "https://connect.rom.miui.com/generate_204",
             "https://detectportal.firefox.com/success.txt",
-            "https://www.gstatic.com/generate_204"
+            "https://www.gstatic.com/generate_204",
+            "https://cp.cloudflare.com/generate_204",
+            "https://github.githubassets.com/favicons/favicon.svg"
         ])
-        XCTAssertEqual(initial.map(\.routePolicy), [.direct, .direct, .proxy])
-        XCTAssertEqual(initial.map(\.latencyLimitMs), [300.0, 500.0, 500.0])
-        XCTAssertEqual(initial.map(\.chartMinScale), [100.0, 400.0, 400.0])
-        XCTAssertEqual(ProbeSiteStore.nextSlot(defaults: defaults), 4)
+        XCTAssertEqual(initial.map(\.routePolicy), [.direct, .direct, .proxy, .proxy, .proxy])
+        XCTAssertEqual(initial.map(\.latencyLimitMs), [300.0, 500.0, 500.0, 500.0, 500.0])
+        XCTAssertEqual(ProbeSiteStore.nextSlot(defaults: defaults), 6)
 
-        // 新增 3 个自定义站点（槽位 4, 5, 6），自定义 .direct/.proxy 站点均使用 500ms 高延迟阈值，达上限 6 个后拒绝第 7 个
+        // 新增 3 个自定义站点（槽位 6, 7, 8），自定义 .direct/.proxy 站点均使用 500ms 高延迟阈值，达上限 8 个后拒绝第 9 个
         let s4 = try ProbeSiteStore.addSite(
             name: "  Cloudflare ", url: "https://1.1.1.1/cdn-cgi/trace", routePolicy: .direct, defaults: defaults
         ).get()
-        XCTAssertEqual(s4.last?.storageSlot, 4)
+        XCTAssertEqual(s4.last?.storageSlot, 6)
         XCTAssertEqual(s4.last?.name, "Cloudflare")
         XCTAssertEqual(s4.last?.compactName, "Cloudf")
         XCTAssertEqual(s4.last?.latencyLimitMs, 500.0)
@@ -444,31 +445,31 @@ final class ProbeSitesTests: XCTestCase {
         let s5 = try ProbeSiteStore.addSite(
             name: "海外开发测试站", url: "https://[::1]:8443/health", routePolicy: .proxy, defaults: defaults
         ).get()
-        XCTAssertEqual(s5.last?.storageSlot, 5)
+        XCTAssertEqual(s5.last?.storageSlot, 7)
         XCTAssertEqual(s5.last?.compactName, "海外开发")
 
         let s6 = try ProbeSiteStore.addSite(
             name: "Punycode", url: "https://xn--fiqs8s.cn/status_204", routePolicy: .direct, defaults: defaults
         ).get()
-        XCTAssertEqual(s6.count, 6)
-        XCTAssertEqual(s6.last?.storageSlot, 6)
+        XCTAssertEqual(s6.count, 8)
+        XCTAssertEqual(s6.last?.storageSlot, 8)
 
-        // 超过 6 个站点被拒
+        // 超过 8 个站点被拒
         XCTAssertEqual(
-            ProbeSiteStore.addSite(name: "第七站", url: "https://example.org", routePolicy: .direct, defaults: defaults),
+            ProbeSiteStore.addSite(name: "第九站", url: "https://example.org", routePolicy: .direct, defaults: defaults),
             .failure(.tooManySites)
         )
 
-        // 删除槽位 4 和 5 后再新增，槽位必须为 7（绝不复用 4 或 5）
-        let id4 = try XCTUnwrap(s6.first(where: { $0.storageSlot == 4 })?.id)
-        let id5 = try XCTUnwrap(s6.first(where: { $0.storageSlot == 5 })?.id)
+        // 删除槽位 6 和 7 后再新增，槽位必须为 9（绝不复用 6 或 7）
+        let id4 = try XCTUnwrap(s6.first(where: { $0.storageSlot == 6 })?.id)
+        let id5 = try XCTUnwrap(s6.first(where: { $0.storageSlot == 7 })?.id)
         _ = try ProbeSiteStore.deleteSite(id: id4, defaults: defaults).get()
         _ = try ProbeSiteStore.deleteSite(id: id5, defaults: defaults).get()
         let afterReAdd = try ProbeSiteStore.addSite(
             name: "新自定义", url: "http://example.com:8080/ping", routePolicy: .proxy, defaults: defaults
         ).get()
-        XCTAssertEqual(afterReAdd.last?.storageSlot, 7)
-        XCTAssertEqual(ProbeSiteStore.nextSlot(defaults: defaults), 8)
+        XCTAssertEqual(afterReAdd.last?.storageSlot, 9)
+        XCTAssertEqual(ProbeSiteStore.nextSlot(defaults: defaults), 10)
 
         // 编辑站点并验证持久化重新加载一致
         let editID = try XCTUnwrap(afterReAdd.last?.id)
@@ -480,19 +481,24 @@ final class ProbeSitesTests: XCTestCase {
         XCTAssertEqual(edited.name, "已改名站点")
         XCTAssertEqual(edited.url, "https://example.com/ok")
         XCTAssertEqual(edited.routePolicy, .direct)
-        XCTAssertEqual(edited.storageSlot, 7)
+        XCTAssertEqual(edited.storageSlot, 9)
 
-        // 恢复默认：还原 3 个默认站点，且 nextProbeSiteSlot 保持 8 单调不倒退
+        // 恢复默认：还原 5 个默认站点，槽位只增不减；未经迁移登记的代理站取新槽位，重复恢复不再增长
         let restored = ProbeSiteStore.resetToDefaults(defaults: defaults)
-        XCTAssertEqual(restored, ProbeSite.defaultSites)
-        XCTAssertEqual(ProbeSiteStore.nextSlot(defaults: defaults), 8)
+        XCTAssertEqual(restored.map(\.id), ProbeSite.defaultSites.map(\.id))
+        XCTAssertEqual(restored.map(\.storageSlot), [1, 3, 2, 10, 11])
+        XCTAssertEqual(ProbeSiteStore.resetToDefaults(defaults: defaults), restored)
+        XCTAssertEqual(ProbeSiteStore.nextSlot(defaults: defaults), 12)
         let postResetAdd = try ProbeSiteStore.addSite(
             name: "重置后首站", url: "https://example.net", routePolicy: .proxy, defaults: defaults
         ).get()
-        XCTAssertEqual(postResetAdd.last?.storageSlot, 8)
+        XCTAssertEqual(postResetAdd.last?.storageSlot, 12)
 
         // 强约束：至少保留 1 个启用站点、至少保留 1 个站点
         _ = ProbeSiteStore.resetToDefaults(defaults: defaults)
+        for id in ["proxy-cloudflare", "proxy-github"] {
+            _ = try ProbeSiteStore.deleteSite(id: id, defaults: defaults).get()
+        }
         _ = try ProbeSiteStore.setSiteEnabled(id: "cn-direct", isEnabled: false, defaults: defaults).get()
         _ = try ProbeSiteStore.setSiteEnabled(id: "global-direct", isEnabled: false, defaults: defaults).get()
         // 停用最后一个启用站点 -> 拒绝
@@ -515,6 +521,7 @@ final class ProbeSitesTests: XCTestCase {
 
         // 非法输入校验矩阵
         _ = ProbeSiteStore.resetToDefaults(defaults: defaults)
+        _ = try ProbeSiteStore.deleteSite(id: "proxy-github", defaults: defaults).get()
         let invalidInputs: [(String, String, ProbeSiteValidationError)] = [
             ("", "https://example.com", .invalidName),
             ("   \t\n ", "https://example.com", .invalidName),
@@ -1104,13 +1111,15 @@ final class ProbeSitesTests: XCTestCase {
         let overallPeak = try XCTUnwrap(hourBuckets.compactMap(\.maximum).max())
         XCTAssertEqual(overallPeak, 941.3, accuracy: 0.01)
 
-        // 验证 ChartScale 对 877.91ms 与 941.3ms 尖峰显式覆盖
-        let scale878 = ChartScale.niceUpperBound(peak: 877.913237, minScale: 400)
+        // 纵轴只看折线均值：941.3ms 尖峰不参与，均值接近 878ms 时仍完整覆盖
+        let lineTop = try XCTUnwrap(ChartPoint.points(from: hourBuckets, window: .hour).map(\.value).max())
+        XCTAssertLessThan(lineTop, overallPeak)
+        let scale878 = ChartScale.niceUpperBound(peak: 877.913237)
         XCTAssertEqual(scale878, 1000)
         XCTAssertEqual(ChartScale.yAxisValues(scale: scale878), [0, 500, 1000])
         XCTAssertGreaterThanOrEqual(scale878, 877.913237)
 
-        let scale941 = ChartScale.niceUpperBound(peak: 941.3, minScale: 400)
+        let scale941 = ChartScale.niceUpperBound(peak: 941.3)
         XCTAssertEqual(scale941, 1200)
         XCTAssertEqual(ChartScale.yAxisValues(scale: scale941), [0, 600, 1200])
         XCTAssertGreaterThanOrEqual(scale941, 941.3)
@@ -1196,13 +1205,12 @@ final class ProbeSitesTests: XCTestCase {
         let proxyWeightedAvg = slot2.reduce(0.0) { $0 + ($1.average ?? 0) * Double($1.responses) } / Double(proxyResponses)
         let proxyMaxBucketAvg = try XCTUnwrap(slot2.compactMap(\.average).max())
         let proxyPeak = try XCTUnwrap(slot2.compactMap(\.maximum).max())
-        let yAxisTop = ChartScale.niceUpperBound(peak: proxyPeak, minScale: ProbeSite.defaultSites[2].chartMinScale)
+        let yAxisTop = ChartScale.niceUpperBound(peak: proxyMaxBucketAvg)
 
         XCTAssertEqual(proxyWeightedAvg, 210.913832, accuracy: 0.01)
         XCTAssertEqual(proxyMaxBucketAvg, 310.988676, accuracy: 0.01)
         XCTAssertEqual(proxyPeak, 877.913237, accuracy: 0.01)
-        XCTAssertEqual(yAxisTop, 1000.0)
-        XCTAssertGreaterThanOrEqual(yAxisTop, proxyPeak)
+        XCTAssertEqual(yAxisTop, 400.0)
         print(String(
             format: "[REPLAY-24H] total_rows=%d slot0=%d slot1=%d(resp=%d) slot2=%d(resp=%d) proxy_avg=%.2fms proxy_max_bucket_avg=%.2fms proxy_peak=%.2fms y_axis_top=%.0fms",
             numericRows.count + 2,
@@ -1225,7 +1233,7 @@ final class ProbeSitesTests: XCTestCase {
         let defaults = try makeIsolatedDefaults()
         let model = Monitor(defaults: defaults)
         let sites = ProbeSite.defaultSites
-        model.selectedSiteID = sites[2].id // 代理 (.proxy)
+        model.selectedLayer = .proxy
 
         let anchorWindow = NSWindow(
             contentRect: NSRect(x: -4000, y: -4000, width: 240, height: 60),
@@ -1257,7 +1265,7 @@ final class ProbeSitesTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         let initialEmptyHeight = popover.contentSize.height
 
-        // 注入含代理地址与非零丢包（渲染「127.0.0.1:8080 · www.gstatic.com」与「±119ms 近1分丢包 13%」）及历史分桶
+        // 注入带告警的代理读数及三条折线的历史分桶
         model.readings = [
             SiteReading(site: sites[0], target: "直连 · connect.rom.miui.com", measurement: Measurement(avg: 14, jitter: 1.5, loss: 0, disconnected: false, severity: .healthy)),
             SiteReading(site: sites[1], target: "直连 · detectportal.firefox.com", measurement: Measurement(avg: 198, jitter: 14, loss: 0, disconnected: false, severity: .healthy)),
@@ -1265,24 +1273,15 @@ final class ProbeSitesTests: XCTestCase {
         ]
         let end = Date(timeIntervalSince1970: 1_798_528_592)
         model.end = end
-        model.buckets = (0..<24).map { (idx: Int) -> Bucket in
-            let maxVal: Double = idx == 18 ? 878.0 : 240.0
-            let lossVal: Double = idx == 18 ? 13.3 : 0.0
-            return Bucket(
-                date: end.addingTimeInterval(Double(idx - 24) * 900.0),
-                average: 210.0,
-                maximum: maxVal,
-                loss: lossVal,
-                samples: 60,
-                responses: 59
-            )
+        model.series = [2, 4, 5].map {
+            ChartFixture.series(slot: $0, level: 210, end: end, outageAt: 18)
         }
         RunLoop.main.run(until: Date().addingTimeInterval(0.08))
         PopoverSizeSync.sync(controller: controller, popover: popover)
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
 
         let syncedFitting = controller.view.fittingSize
-        XCTAssertGreaterThan(syncedFitting.height, initialEmptyHeight, "Chart + summary must expand height beyond empty placeholder")
+        XCTAssertEqual(syncedFitting.height, initialEmptyHeight, accuracy: 1.0, "有无采样不改变弹窗高度")
         XCTAssertEqual(popover.contentSize.height, syncedFitting.height, accuracy: 1.0)
         XCTAssertEqual(controller.view.bounds.height, syncedFitting.height, accuracy: 1.0)
 
@@ -1325,7 +1324,7 @@ final class ProbeSitesTests: XCTestCase {
                 return abs(px[0] - wantedSel[0]) <= 14 && abs(px[1] - wantedSel[1]) <= 14 && abs(px[2] - wantedSel[2]) <= 14
             }
 
-            // 定位上下两排选中分段（站点分段 与 时间窗分段，各高 >= 30px，排除下方折线图蓝色细线），其间的独立单行即为 selectedLayerStrip
+            // 定位上下两排选中分段（层分段与时间窗分段，各高 >= 30px）；时间窗分段下方依次为图表与摘要表
             var rawBands: [Range<Int>] = []
             var startRow: Int?
             for y in 0...rep.pixelsHigh {
@@ -1338,13 +1337,11 @@ final class ProbeSitesTests: XCTestCase {
                 }
             }
             let bands = rawBands.filter { $0.count >= 30 }
-            XCTAssertEqual(bands.count, 2, "\(schemeName) 应定位到站点分段与时间分段")
-            // NetworkSection VStack spacing = 7pt (14px @ 2x)
-            let stripTop = bands[0].upperBound + 14
-            let stripBottom = bands[1].lowerBound - 14
-            XCTAssertGreaterThan(stripBottom - stripTop, 30, "\(schemeName) selectedLayerStrip 容器高度充足")
-
-            let bg = rgba(8, stripTop)
+            XCTAssertEqual(bands.count, 2, "\(schemeName) 应定位到层分段与时间分段")
+            // 间距 7pt + 图表 100pt + 间距 5pt 后是摘要表：表头 14pt，三行各 16pt，行距 2pt
+            let tableTop = bands[1].upperBound + (7 + 100 + 5) * 2
+            let rows = [("表头", tableTop, 28)] + (0..<3).map { ("第\($0 + 1)行", tableTop + 32 + $0 * 36, 32) }
+            let bg = rgba(8, tableTop)
             func hasInk(inCols cols: Range<Int>, row: Int) -> Bool {
                 cols.contains { x in
                     let px = rgba(x, row)
@@ -1352,17 +1349,47 @@ final class ProbeSitesTests: XCTestCase {
                 }
             }
 
-            // 左侧代理地址区（28..<320px）与右侧抖动+「近1分丢包 13%」区（360..<688px）均须检出完整字形且顶底留白 >= 2px (>= 1pt)
-            for (regionLabel, cols) in [("代理地址", 28..<320), ("抖动与近1分丢包", 360..<688)] {
-                let inkedRows = (stripTop..<stripBottom).filter { hasInk(inCols: cols, row: $0) }
-                let firstInk = try XCTUnwrap(inkedRows.first, "\(schemeName) \(regionLabel) 未检出文字像素")
-                let lastInk = try XCTUnwrap(inkedRows.last, "\(schemeName) \(regionLabel) 未检出文字像素")
-                let topMarginPx = firstInk - stripTop
-                let bottomMarginPx = (stripBottom - 1) - lastInk
-                XCTAssertGreaterThanOrEqual(topMarginPx, 2, "\(schemeName) \(regionLabel) 顶部像素留白不足 (\(topMarginPx)px)")
-                XCTAssertGreaterThanOrEqual(bottomMarginPx, 2, "\(schemeName) \(regionLabel) 底部像素留白不足 (\(bottomMarginPx)px)")
+            // 名称列与四个数字列都须检出完整字形，且顶底各留白 >= 1px
+            for (rowLabel, top, height) in rows {
+                for (columnLabel, cols) in [("名称", 28..<300), ("数字", 340..<688)] {
+                    let label = "\(schemeName) \(rowLabel) \(columnLabel)"
+                    let inkedRows = (top..<(top + height)).filter { hasInk(inCols: cols, row: $0) }
+                    let firstInk = try XCTUnwrap(inkedRows.first, "\(label) 未检出文字像素")
+                    let lastInk = try XCTUnwrap(inkedRows.last)
+                    XCTAssertGreaterThan(inkedRows.count, 10, "\(label) 字形不完整")
+                    XCTAssertGreaterThanOrEqual(firstInk - top, 1, "\(label) 顶部被裁")
+                    XCTAssertGreaterThanOrEqual(top + height - 1 - lastInk, 1, "\(label) 底部被裁")
+                }
             }
         }
+    }
+
+    // MARK: - 429 限流
+
+    func testRateLimitedResponseIsNotAFailure() async throws {
+        let server = try LoopbackHTTPServer(behavior: .status(429, extraHeaders: ["Retry-After": "120"]))
+        defer { server.stop() }
+        func report(path: String, preferGETRange: Bool = false) async -> HTTPProbeReport {
+            let site = ProbeSite(
+                id: "limited", storageSlot: 9, name: "限流站", url: "http://127.0.0.1:\(server.port)/\(path)", routePolicy: .direct
+            )
+            return await NetworkProber.executeHTTPProbeDetailed(NetworkProber.buildProbePlan(
+                for: site, proxyMode: .disabled, systemProxies: [:], preferGETRange: preferGETRange
+            ))
+        }
+        for item in [await report(path: "generate_204"), await report(path: "ok"), await report(path: "ok", preferGETRange: true)] {
+            XCTAssertTrue(item.isRateLimited)
+            XCTAssertEqual(item.statusCode, 429)
+            XCTAssertNil(item.rttMs)
+            XCTAssertEqual(item.retryAfterSeconds, 120)
+        }
+        server.setBehavior(.status(429, extraHeaders: ["Retry-After": "0"]))
+        let zero = await report(path: "ok")
+        XCTAssertTrue(zero.isRateLimited)
+        XCTAssertNil(zero.retryAfterSeconds)
+        server.setBehavior(.status(503, extraHeaders: ["Retry-After": "120"]))
+        let unavailable = await report(path: "ok")
+        XCTAssertFalse(unavailable.isRateLimited)
     }
 
     // MARK: - 6. R1/R2/R6/R7/R8 调度隔离、在途慢探改配置防串线、HTTP/SOCKS 同端口签名与首拍 Pending 回归测试
@@ -1396,7 +1423,7 @@ final class ProbeSitesTests: XCTestCase {
             }
         )
 
-        let monitor = Monitor(defaults: defaults, prober: prober, history: history)
+        let monitor = Monitor(defaults: defaults, prober: prober, gatewayProber: .stub, history: history)
         monitor.start()
         defer { monitor.stop() }
 
@@ -1407,8 +1434,8 @@ final class ProbeSitesTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(counts["global-direct", default: 0], 4, "Fast site global-direct must keep 2.0s cadence")
         XCTAssertEqual(counts["proxy-exit", default: 0], 2, "2.8s slow site skips only its own overlapping 2s ticks")
 
-        // readings 顺序必须严格保持 sites 配置顺序 [cn-direct, global-direct, proxy-exit]
-        XCTAssertEqual(monitor.readings.map(\.site.id), ["cn-direct", "global-direct", "proxy-exit"])
+        // readings 顺序必须严格保持 sites 配置顺序
+        XCTAssertEqual(monitor.readings.map(\.site.id), ProbeSite.defaultSites.map(\.id))
     }
 
     @MainActor
@@ -1449,7 +1476,7 @@ final class ProbeSitesTests: XCTestCase {
             }
         )
 
-        let monitor = Monitor(defaults: defaults, prober: prober, history: history)
+        let monitor = Monitor(defaults: defaults, prober: prober, gatewayProber: .stub, history: history)
         defer { monitor.stop() }
         monitor.refresh()
         try await Task.sleep(nanoseconds: 80_000_000) // A 已在途，cn-direct/global-direct 已完成首拍
@@ -1499,7 +1526,7 @@ final class ProbeSitesTests: XCTestCase {
         let defaults1 = try makeIsolatedDefaults()
         let history1 = try HistoryStore(path: ":memory:")
         let fastProber = NetworkProber(proxySettingsReader: { [:] }, executor: { _ in 18.0 })
-        let monitor1 = Monitor(defaults: defaults1, prober: fastProber, history: history1)
+        let monitor1 = Monitor(defaults: defaults1, prober: fastProber, gatewayProber: .stub, history: history1)
         var externalTicks = 0
         let externalTimer = monitor1.repeatEvery(0.05) {
             externalTicks += 1
@@ -1543,7 +1570,7 @@ final class ProbeSitesTests: XCTestCase {
                 return 25.0
             }
         )
-        let monitor2 = Monitor(defaults: defaults2, prober: fencedProber, history: history2)
+        let monitor2 = Monitor(defaults: defaults2, prober: fencedProber, gatewayProber: .stub, history: history2)
         monitor2.refresh()
         monitor2.stop()
         try await Task.sleep(nanoseconds: 160_000_000)
@@ -1612,7 +1639,7 @@ final class ProbeSitesTests: XCTestCase {
             }
         )
 
-        let monitor1 = Monitor(defaults: defaults1, prober: prober1, history: history1)
+        let monitor1 = Monitor(defaults: defaults1, prober: prober1, gatewayProber: .stub, history: history1)
         defer { monitor1.stop() }
         var sawNilProxyTransitionOnPortChange = false
         var trackingPortChangeTransition = false
@@ -1692,7 +1719,7 @@ final class ProbeSitesTests: XCTestCase {
                 return 25.0
             }
         )
-        let flapMonitor = Monitor(defaults: flapDefaults, prober: flapProber, history: try HistoryStore(path: ":memory:"))
+        let flapMonitor = Monitor(defaults: flapDefaults, prober: flapProber, gatewayProber: .stub, history: try HistoryStore(path: ":memory:"))
         defer { flapMonitor.stop() }
         flapMonitor.refresh()
         try await Task.sleep(nanoseconds: 250_000_000)
@@ -1715,20 +1742,20 @@ final class ProbeSitesTests: XCTestCase {
                 return plan.site.id == "cn-direct" ? 20.0 : 180.0
             }
         )
-        let monitor2 = Monitor(defaults: defaults2, prober: slowDirectProber, history: history2)
+        let monitor2 = Monitor(defaults: defaults2, prober: slowDirectProber, gatewayProber: .stub, history: history2)
         monitor2.start()
         defer { monitor2.stop() }
 
         // 2.25s 时：proxy-exit 已完成第 1 拍 (0s) 与第 2 拍 (2.0s) 连败进入 .critical，而两路直连首拍 (2.8s) 仍在途待测
         try await Task.sleep(nanoseconds: 2_250_000_000)
-        XCTAssertEqual(monitor2.readings.map(\.site.id), ["cn-direct", "global-direct", "proxy-exit"])
+        XCTAssertEqual(monitor2.readings.map(\.site.id), ProbeSite.defaultSites.map(\.id))
         XCTAssertNil(monitor2.reading(for: "cn-direct")?.measurement)
         XCTAssertNil(monitor2.reading(for: "global-direct")?.measurement)
         XCTAssertEqual(monitor2.reading(for: "proxy-exit")?.severity, .critical)
 
         let partialVerdict = NetworkVerdict(monitor2.readings)
         XCTAssertEqual(partialVerdict.severity, .warning, "Pending direct sites must NOT be treated as down or omitted")
-        XCTAssertEqual(partialVerdict.alert, "代理断")
+        XCTAssertEqual(partialVerdict.alert, "Google断")
         XCTAssertEqual(partialVerdict.culpritSiteID, "proxy-exit")
     }
 
@@ -1801,10 +1828,14 @@ final class ProbeSitesTests: XCTestCase {
         XCTAssertEqual(NetworkVerdict(mixedReadings, system: nil).culpritSiteID, "proxy-exit")
     }
 
-    func testLiveSystemProxyThreeDefaultSitesWhenRequested() async throws {
+    func testLiveSystemProxyDefaultSitesWhenRequested() async throws {
         guard ProcessInfo.processInfo.environment["NANOPARROT_RUN_LIVE_PROXY_CHECK"] == "1" else {
             return
         }
+        let gateway = await GatewayProber().probe()
+        XCTAssertNotNil(gateway?.reading.address, "Expected a default IPv4 route")
+        print("[LIVE-GATEWAY] status=\(gateway?.reading.status.text ?? "nil")")
+
         let systemProxies = SCDynamicStoreCopyProxies(nil) as? [String: Any] ?? [:]
         XCTAssertNotNil(Endpoint.discover(systemProxies), "Expected active host system proxy for live verification")
 
@@ -1819,7 +1850,7 @@ final class ProbeSitesTests: XCTestCase {
             }
             XCTAssertLessThan(rtt, site.latencyLimitMs, "\(site.id) calibrated 1-RTT \(rtt)ms exceeded \(site.latencyLimitMs)ms")
             print(String(
-                format: "[LIVE-3SITES] id=%@ name=%@ policy=%@ isProxyConnection=%@ status=%d calibrated_rtt_ms=%.2f limit_ms=%.0f",
+                format: "[LIVE-SITES] id=%@ name=%@ policy=%@ isProxyConnection=%@ status=%d calibrated_rtt_ms=%.2f limit_ms=%.0f",
                 site.id,
                 site.name,
                 site.routePolicy.rawValue,

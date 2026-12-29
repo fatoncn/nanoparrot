@@ -34,6 +34,28 @@ public struct Bucket: Sendable, Equatable {
     }
 }
 
+/// 一个站点在时间窗内的分桶与统计。历史库每约 15 秒存一行区间均值，统计以行为单位，不是逐次探测明细。
+public struct SlotSeries: Sendable, Equatable {
+    public let slot: Int
+    public let buckets: [Bucket]
+    public let average: Double?
+    public let p95: Double?
+    public let loss: Double?
+
+    public init(slot: Int, buckets: [Bucket], average: Double?, p95: Double?, loss: Double?) {
+        self.slot = slot
+        self.buckets = buckets
+        self.average = average
+        self.p95 = p95
+        self.loss = loss
+    }
+
+    /// 升序第 `ceil(0.95 × N)` 项。
+    static func p95(sorted values: [Double]) -> Double? {
+        values.isEmpty ? nil : values[(95 * values.count + 99) / 100 - 1]
+    }
+}
+
 public actor HistoryStore {
     public struct Failure: Error, Sendable, Equatable {
         public let code: Int32
@@ -52,6 +74,8 @@ public actor HistoryStore {
     }
 
     private let db: OpaquePointer
+    /// 打开时库内已用过的最大槽位，供配置迁移避开旧历史。
+    public nonisolated let highestSlotAtOpen: Int
 
     public init(path: String? = nil, now: Date = Date()) throws {
         let location: String
@@ -82,6 +106,7 @@ public actor HistoryStore {
                 CREATE INDEX IF NOT EXISTS layer_time ON history(layer, time);
                 """)
             try Self.ensureMaxLatencyColumn(handle)
+            highestSlotAtOpen = try Self.highestSlot(handle)
             try Self.prune(handle, now)
         } catch {
             sqlite3_close(handle)
@@ -115,6 +140,16 @@ public actor HistoryStore {
         if !hasMaxLatency {
             try run(db, "ALTER TABLE history ADD COLUMN max_latency REAL;")
         }
+    }
+
+    private static func highestSlot(_ db: OpaquePointer) throws -> Int {
+        var statement: OpaquePointer?
+        let prepCode = sqlite3_prepare_v2(db, "SELECT max(layer) FROM history", -1, &statement, nil)
+        guard prepCode == SQLITE_OK else { throw Failure(db, fallbackCode: prepCode) }
+        defer { sqlite3_finalize(statement) }
+        let stepCode = sqlite3_step(statement)
+        guard stepCode == SQLITE_ROW else { throw Failure(db, fallbackCode: stepCode) }
+        return Int(sqlite3_column_int(statement, 0))
     }
 
     private static func prune(_ db: OpaquePointer, _ now: Date) throws {
@@ -189,5 +224,46 @@ public actor HistoryStore {
             default: throw Failure(db, fallbackCode: stepCode)
             }
         }
+    }
+
+    /// 以同一个截止时间返回一层内全部站点的分桶与统计。
+    public func series(slots: [Int], window: HistoryWindow, now: Date = Date()) throws -> [SlotSeries] {
+        try slots.map { slot in
+            let buckets = try buckets(slot: slot, window: window, now: now)
+            let rows = try statistics(slot: slot, window: window, now: now)
+            return SlotSeries(slot: slot, buckets: buckets, average: rows.average, p95: rows.p95, loss: rows.loss)
+        }
+    }
+
+    private func statistics(
+        slot: Int, window: HistoryWindow, now: Date
+    ) throws -> (average: Double?, p95: Double?, loss: Double?) {
+        let sql = "SELECT latency, loss FROM history WHERE layer = ?1 AND time > ?2 AND time <= ?3 AND loss IS NOT NULL"
+        var statement: OpaquePointer?
+        let prepCode = sqlite3_prepare_v2(db, sql, -1, &statement, nil)
+        guard prepCode == SQLITE_OK else { throw Failure(db, fallbackCode: prepCode) }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int(statement, 1, Int32(slot))
+        sqlite3_bind_double(statement, 2, now.timeIntervalSince1970 - Double(window.rawValue))
+        sqlite3_bind_double(statement, 3, now.timeIntervalSince1970)
+        var latencies: [Double] = []
+        var lossTotal = 0.0
+        var rows = 0
+        while true {
+            let stepCode = sqlite3_step(statement)
+            if stepCode == SQLITE_DONE { break }
+            guard stepCode == SQLITE_ROW else { throw Failure(db, fallbackCode: stepCode) }
+            if sqlite3_column_type(statement, 0) != SQLITE_NULL {
+                latencies.append(sqlite3_column_double(statement, 0))
+            }
+            lossTotal += sqlite3_column_double(statement, 1)
+            rows += 1
+        }
+        latencies.sort()
+        return (
+            latencies.isEmpty ? nil : latencies.reduce(0, +) / Double(latencies.count),
+            SlotSeries.p95(sorted: latencies),
+            rows == 0 ? nil : lossTotal / Double(rows)
+        )
     }
 }

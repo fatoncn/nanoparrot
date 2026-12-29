@@ -57,7 +57,7 @@ final class CoreTests: XCTestCase {
                 }
             }
         )
-        let sites = ProbeSite.defaultSites
+        let sites = Array(ProbeSite.defaultSites.prefix(3))
         func runTick(
             wake: Bool = false,
             drain: Bool = false,
@@ -198,7 +198,9 @@ final class CoreTests: XCTestCase {
         let sites = ProbeSite.defaultSites
         let cn = sites[0]     // cn-direct (.direct, 大陆)
         let intl = sites[1]   // global-direct (.direct, 海外)
-        let px = sites[2]     // proxy-exit (.proxy, 代理)
+        let px = ProbeSite(   // v0.2.4 起沿用旧名称的代理出口
+            id: "proxy-exit", storageSlot: 2, name: "代理", url: sites[2].url, routePolicy: .proxy, isBuiltIn: true
+        )
         let px2 = ProbeSite(
             id: "custom-proxy-2", storageSlot: 4, name: "备用代理",
             url: "https://example.com/generate_204", routePolicy: .proxy
@@ -297,8 +299,8 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(healthy.severity, .healthy)
         XCTAssertEqual(healthy.alert, "")
         XCTAssertNil(healthy.culpritSiteID)
-        XCTAssertEqual(DisplayMode.iconAndLatency.title(readings, download: 0), "14/198/182ms")
-        XCTAssertEqual(DisplayMode.iconLatencyAndSpeed.title(readings, download: 1_200_000), "14/198/182ms ↓1.2M")
+        XCTAssertEqual(DisplayMode.iconAndLatency.title(readings, download: 0), "14/182ms")
+        XCTAssertEqual(DisplayMode.iconLatencyAndSpeed.title(readings, download: 1_200_000), "14/182ms ↓1.2M")
     }
 
     func testSystemAlertTracker() {
@@ -838,7 +840,7 @@ final class CoreTests: XCTestCase {
         XCTAssertNil(UpdateChecker.parseAvailableUpdate(data: releaseJSON(tag: "v0.1.0"), current: base))
         // 非正式构建用兜底版本手动检查，遇到同版 Release 不应提示更新。
         XCTAssertNil(UpdateChecker.parseAvailableUpdate(
-            data: releaseJSON(tag: "v0.2.4"), current: UpdateChecker.fallbackVersion
+            data: releaseJSON(tag: "v0.2.5"), current: UpdateChecker.fallbackVersion
         ))
         XCTAssertNil(UpdateChecker.parseAvailableUpdate(data: releaseJSON(tag: "v0.0.9"), current: base))
         XCTAssertNil(UpdateChecker.parseAvailableUpdate(data: releaseJSON(tag: "v0.2.0", draft: true), current: base))

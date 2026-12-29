@@ -54,7 +54,7 @@ final class PopoverContrastTests: XCTestCase {
 
     // MARK: - 样本
 
-    private func sampleModel(defaults: UserDefaults? = nil) -> Monitor {
+    private func sampleModel(defaults: UserDefaults? = nil, alert: SystemAlert? = .cpuSustained(98)) -> Monitor {
         let prefs = defaults ?? makeDefaults()
         let gib = 1_073_741_824.0
         var system = SystemMetrics()
@@ -85,26 +85,28 @@ final class PopoverContrastTests: XCTestCase {
         ))
         system.download = 2_400_000
         system.upload = 310_000
-        system.systemAlert = .cpuSustained(98)
+        system.systemAlert = alert
 
         let sites = ProbeSite.defaultSites
         let model = Monitor(metrics: LiveMetrics(current: system), defaults: prefs)
-        model.selectedSiteID = sites[1].id // 选中中间分段 海外
+        model.gatewayReading = GatewayReading(
+            state: .active(address: "192.0.2.1"),
+            measurement: Measurement(avg: 3, jitter: 0.6, loss: 0, disconnected: false, severity: .healthy)
+        )
         model.readings = [
             SiteReading(site: sites[0], target: "直连 · connect.rom.miui.com", measurement: Measurement(avg: 14, jitter: 1.8, loss: 0, disconnected: false, severity: .healthy)),
             SiteReading(site: sites[1], target: "直连 · detectportal.firefox.com", measurement: Measurement(avg: 198, jitter: 12, loss: 0, disconnected: false, severity: .healthy)),
-            SiteReading(site: sites[2], target: "proxy.example.org:8080 · www.gstatic.com", measurement: Measurement(avg: 182, jitter: 12, loss: 0, disconnected: false, severity: .healthy))
+            SiteReading(site: sites[2], target: "proxy.example.org:8080 · www.gstatic.com", measurement: Measurement(avg: 182, jitter: 12, loss: 0, disconnected: false, severity: .healthy)),
+            SiteReading(site: sites[3], target: "proxy.example.org:8080 · cp.cloudflare.com", measurement: Measurement(avg: 164, jitter: 9, loss: 0, disconnected: false, severity: .healthy)),
+            SiteReading(site: sites[4], target: "proxy.example.org:8080 · github.githubassets.com", measurement: Measurement(avg: 236, jitter: 15, loss: 0, disconnected: false, severity: .healthy))
         ]
-        let end = Date(timeIntervalSince1970: 1_798_467_000)
-        model.end = end
-        model.buckets = (0..<60).map { index in
-            let average = 180 + 20 * sin(Double(index) / 4) + (index == 41 ? 110 : 0)
-            let peak = index == 41 ? 878 : average + 18
-            return Bucket(
-                date: end.addingTimeInterval(Double(index - 60) * 15), average: average, maximum: peak,
-                loss: index == 41 ? 40 : 0, samples: 5, responses: index == 41 ? 3 : 5
-            )
-        }
+        model.end = Date(timeIntervalSince1970: 1_798_467_000)
+        model.series = [
+            ChartFixture.series(slot: 0, level: 3, end: model.end), ChartFixture.series(slot: 1, level: 24, end: model.end),
+            ChartFixture.series(slot: 3, level: 198, end: model.end, outageAt: 41),
+            ChartFixture.series(slot: 2, level: 182, end: model.end), ChartFixture.series(slot: 4, level: 160, end: model.end),
+            ChartFixture.series(slot: 5, level: 236, end: model.end)
+        ]
         return model
     }
 
@@ -259,6 +261,11 @@ final class PopoverContrastTests: XCTestCase {
                     check("橙字/\(name)", solid(Palette.orangeText), surface)
                     check("红字/\(name)", solid(Palette.redText), surface)
                 }
+                // 折线与图例只画在底板上，卡片一并校验以便挪动。
+                for (index, tone) in Palette.series.enumerated() {
+                    check("折线\(index + 1)/底板", solid(tone), base)
+                    check("折线\(index + 1)/卡片", solid(tone), card)
+                }
                 check("输入框描边", solid(Palette.fieldBorder), card, atLeast: 3)
             }
         }
@@ -318,7 +325,7 @@ final class PopoverContrastTests: XCTestCase {
                 return abs(Int(pixel[0]) - wanted[0]) <= 12 && abs(Int(pixel[1]) - wanted[1]) <= 12
                     && abs(Int(pixel[2]) - wanted[2]) <= 12
             }
-            // 选中项填充连成的行段：第一段是「宽带」，第二段是「15分」。
+            // 选中项填充连成的行段：第一段是「宽带」层，第二段是「15分」。
             var bands: [(rows: Range<Int>, columns: Range<Int>)] = []
             var start: Int?
             var columns = (Int.max, 0)
@@ -349,6 +356,11 @@ final class PopoverContrastTests: XCTestCase {
         // 三个分段等宽：内容区 28…688px，间距 12px。
         let tabs = [28..<240, 252..<464, 476..<688]
         let sites = ProbeSite.defaultSites
+        func gateway(_ avg: Double?) -> GatewayReading {
+            GatewayReading(state: .active(address: "192.0.2.1"), measurement: avg.map {
+                Measurement(avg: $0, jitter: 1, loss: 0, disconnected: false, severity: .healthy)
+            } ?? Measurement())
+        }
         func ok(_ site: ProbeSite, _ value: Double) -> SiteReading {
             SiteReading(site: site, target: site.url, measurement: Measurement(avg: value, jitter: 2, loss: 0, disconnected: false, severity: .healthy))
         }
@@ -358,15 +370,16 @@ final class PopoverContrastTests: XCTestCase {
         func down(_ site: ProbeSite) -> SiteReading {
             SiteReading(site: site, target: site.url, measurement: Measurement())
         }
-        let cases: [(name: String, gh: SiteReading, gg: SiteReading, tones: [Tone])] = [
-            ("正常", ok(sites[1], 215), ok(sites[2], 182), [Palette.secondaryText, Palette.selectedText, Palette.secondaryText]),
-            ("选中告警", warn(sites[1], 560), down(sites[2]), [Palette.secondaryText, Palette.orangeText, Palette.redText]),
-            ("选中断开", down(sites[1]), warn(sites[2], 620), [Palette.secondaryText, Palette.redText, Palette.orangeText])
+        let cases: [(name: String, gateway: GatewayReading, readings: [SiteReading], tones: [Tone])] = [
+            ("正常", gateway(12), [ok(sites[0], 215), ok(sites[2], 182)], [Palette.secondaryText, Palette.selectedText, Palette.secondaryText]),
+            ("选中告警", gateway(nil), [ok(sites[0], 20), warn(sites[1], 560), down(sites[2])], [Palette.orangeText, Palette.orangeText, Palette.redText]),
+            ("选中断开", .noRoute, [down(sites[0]), down(sites[1]), warn(sites[2], 620)], [Palette.secondaryText, Palette.redText, Palette.orangeText])
         ]
         for scheme in Self.schemes {
             for item in cases {
                 let model = sampleModel()
-                model.readings = [ok(sites[0], 14), item.gh, item.gg]
+                model.gatewayReading = item.gateway
+                model.readings = item.readings
                 let bitmap = try render(PopoverView(model: model), scheme.appearance)
                 let fill = over(value(Palette.selectedFill, scheme.isDark), [0, 0, 0])
                 // 「宽带」左内边距内没有文字，首段连续的选中底色即分段行。
@@ -392,38 +405,13 @@ final class PopoverContrastTests: XCTestCase {
         }
     }
 
-    private func scrollToBottomIfNeeded(_ root: NSView, naturalHeight: CGFloat) throws {
-        // 先触发一次离屏渲染让 SwiftUI ScrollView 物化内部视图与高度偏好，再按真实内容高度滚到底部
-        _ = try snapshot(root)
-        let targetDocHeight = max(naturalHeight, root.bounds.height)
-        func visit(_ node: NSView) {
-            if let scrollView = node as? NSScrollView,
-               scrollView.bounds.height >= 400,
-               let docView = scrollView.documentView {
-                if docView.bounds.height < targetDocHeight {
-                    docView.frame.size = NSSize(width: scrollView.contentView.bounds.width, height: targetDocHeight)
-                }
-                docView.layoutSubtreeIfNeeded()
-                let maxY = max(0, docView.bounds.height - scrollView.contentView.bounds.height)
-                if maxY > 0 {
-                    let target = scrollView.contentView.isFlipped ? NSPoint(x: 0, y: maxY) : .zero
-                    scrollView.contentView.scroll(to: target)
-                    scrollView.reflectScrolledClipView(scrollView.contentView)
-                }
-            }
-            node.subviews.forEach(visit)
-        }
-        visit(root)
-        root.layoutSubtreeIfNeeded()
-    }
-
     /// 只覆盖自绘标签、分段、站点列表与输入框；`.borderedProminent`、复选框和禁用态等系统原生控件外观由系统决定，不在此断言。
     func testRenderedSettingsContrast() throws {
         for scheme in Self.schemes {
             let emptyProxyDefaults = makeDefaults(proxy: .manual, proxyHost: "")
             let model = sampleModel(defaults: emptyProxyDefaults)
             let view = host(PopoverView(model: model, expanded: true, initialEditorMode: .editing("cn-direct")), scheme.appearance)
-            try scrollToBottomIfNeeded(view, naturalHeight: model.measuredContentHeight)
+            try OffscreenPopover.scrollToBottom(view, naturalHeight: model.measuredContentHeight)
             let bitmap = try snapshot(view)
             var siteNameMidY: CGFloat?
             var proxyPortMidY: CGFloat?
@@ -441,9 +429,9 @@ final class PopoverContrastTests: XCTestCase {
             let siteNameY = try XCTUnwrap(siteNameMidY)
             let proxyY = try XCTUnwrap(proxyPortMidY)
             let regions: [(name: String, left: CGFloat, right: CGFloat, midY: CGFloat)] = [
-                ("菜单栏标签", 24, 78, siteNameY - 114),
-                ("选中分段", 90, 157, siteNameY - 114),
-                ("未选分段", 176, 242, siteNameY - 114),
+                ("菜单栏标签", 24, 78, siteNameY - 206),
+                ("选中分段", 90, 157, siteNameY - 206),
+                ("未选分段", 176, 242, siteNameY - 206),
                 ("站点名称输入框文字", 90, 180, siteNameY),
                 ("系统代理标签", 24, 78, proxyY - 28),
                 ("代理主机输入框提示", 90, 240, proxyY)
@@ -460,7 +448,7 @@ final class PopoverContrastTests: XCTestCase {
             let validDefaults = makeDefaults(proxy: .manual, proxyHost: "proxy.example.org")
             let validModel = sampleModel(defaults: validDefaults)
             let validView = host(PopoverView(model: validModel, expanded: true), scheme.appearance)
-            try scrollToBottomIfNeeded(validView, naturalHeight: validModel.measuredContentHeight)
+            try OffscreenPopover.scrollToBottom(validView, naturalHeight: validModel.measuredContentHeight)
             let valid = try snapshot(validView)
             let mid = valid.height - 58
             XCTAssertGreaterThanOrEqual(
@@ -479,8 +467,7 @@ final class PopoverContrastTests: XCTestCase {
             let base = rgb(bitmap.rgba(1, 1))
             let plotBottom = 100 * 2
             let regions = [
-                ("左轴", 0..<52, 0..<plotBottom, Palette.blueText),
-                ("右轴", (bitmap.width - 44)..<bitmap.width, 0..<plotBottom, Palette.redText),
+                ("左轴", 0..<40, 0..<(plotBottom - 24), Palette.secondaryText),
                 ("时间轴", 60..<(bitmap.width - 60), (plotBottom - 24)..<plotBottom, Palette.secondaryText)
             ]
             for (name, x, y, tone) in regions {
@@ -500,12 +487,79 @@ final class PopoverContrastTests: XCTestCase {
     /// 仅在设置 `NANOPARROT_PREVIEW_DIR` 时写出整窗预览图。
     func testWritePreviewImages() throws {
         guard let directory = ProcessInfo.processInfo.environment["NANOPARROT_PREVIEW_DIR"] else { return }
-        let suffix = "v021"
         for scheme in Self.schemes {
-            let bitmap = try render(PopoverView(model: sampleModel()), scheme.appearance)
-            let png = try XCTUnwrap(bitmap.rep.representation(using: .png, properties: [:]))
-            try png.write(to: URL(fileURLWithPath: directory).appendingPathComponent("preview-\(scheme.name)-\(suffix).png"))
+            for layer in Layer.allCases {
+                let model = sampleModel(alert: nil)
+                model.selectedLayer = layer
+                let bitmap = try render(PopoverView(model: model, expanded: false), scheme.appearance)
+                let png = try XCTUnwrap(bitmap.rep.representation(using: .png, properties: [:]))
+                try png.write(to: URL(fileURLWithPath: directory).appendingPathComponent("preview-\(scheme.name)-\(layer).png"))
+            }
+            // 设置面板滚到底，图表停在第 2 页并带一个限流站点。
+            let defaults = makeDefaults()
+            _ = try ProbeSiteStore.addSite(name: "自定义代理", url: "https://example.org", routePolicy: .proxy, defaults: defaults).get()
+            let model = sampleModel(defaults: defaults, alert: nil)
+            model.focus(siteID: try XCTUnwrap(model.sites.last?.id))
+            model.readings.append(SiteReading(site: model.sites[5], target: "example.org", measurement: nil, rateLimitedUntil: model.end))
+            for expanded in [false, true] {
+                let view = host(PopoverView(model: model, expanded: expanded), scheme.appearance)
+                if expanded { try OffscreenPopover.scrollToBottom(view, naturalHeight: model.measuredContentHeight) }
+                let png = try XCTUnwrap(try snapshot(view).rep.representation(using: .png, properties: [:]))
+                let name = "preview-\(scheme.name)-\(expanded ? "settings" : "page2").png"
+                try png.write(to: URL(fileURLWithPath: directory).appendingPathComponent(name))
+            }
         }
+    }
+}
+
+@MainActor
+enum OffscreenPopover {
+    static func scrollToBottom(_ root: NSView, naturalHeight: CGFloat) throws {
+        // 先触发一次离屏渲染让 SwiftUI ScrollView 物化内部视图与高度偏好，再按真实内容高度滚到底部
+        let rep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int(root.bounds.width * 2), pixelsHigh: Int(root.bounds.height * 2),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        rep.size = root.bounds.size
+        root.cacheDisplay(in: root.bounds, to: rep)
+        let targetDocHeight = max(naturalHeight, root.bounds.height)
+        func visit(_ node: NSView) {
+            if let scrollView = node as? NSScrollView,
+               scrollView.bounds.height >= 400,
+               let docView = scrollView.documentView {
+                // 坐标断言按叠加滚动条校准；常驻滚动条会让内容左移，只固定被测滚动视图。
+                scrollView.scrollerStyle = .overlay
+                if docView.bounds.height < targetDocHeight {
+                    docView.frame.size = NSSize(width: scrollView.contentView.bounds.width, height: targetDocHeight)
+                }
+                docView.layoutSubtreeIfNeeded()
+                let maxY = max(0, docView.bounds.height - scrollView.contentView.bounds.height)
+                if maxY > 0 {
+                    let target = scrollView.contentView.isFlipped ? NSPoint(x: 0, y: maxY) : .zero
+                    scrollView.contentView.scroll(to: target)
+                    scrollView.reflectScrolledClipView(scrollView.contentView)
+                }
+            }
+            node.subviews.forEach(visit)
+        }
+        visit(root)
+        root.layoutSubtreeIfNeeded()
+    }
+}
+
+/// 图表样本：60 个 15 秒分桶，可在指定位置放一个全丢包桶。
+enum ChartFixture {
+    static func series(slot: Int, level: Double, end: Date, outageAt: Int? = nil) -> SlotSeries {
+        let buckets = (0..<60).map { index in
+            let down = index == outageAt
+            let average = level * (1 + 0.12 * sin(Double(index + slot * 7) / 4))
+            return Bucket(
+                date: end.addingTimeInterval(Double(index - 60) * 15), average: down ? nil : average,
+                maximum: down ? nil : average * 4, loss: down ? 100 : 0, samples: 1, responses: down ? 0 : 1
+            )
+        }
+        return SlotSeries(slot: slot, buckets: buckets, average: level, p95: level * 1.11, loss: outageAt == nil ? 0 : 1.7)
     }
 }
 
