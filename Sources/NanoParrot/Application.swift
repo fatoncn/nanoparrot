@@ -831,6 +831,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private let monitor = Monitor()
+    private let shortcuts = AppShortcutManager()
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let popover = NSPopover()
     private let healthyFrames = AppDelegate.nodFrames(.healthy)
@@ -867,7 +868,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         item.button?.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         popover.behavior = .transient
         popover.delegate = self
-        let controller = NSHostingController(rootView: PopoverView(model: monitor))
+        let controller = NSHostingController(rootView: PopoverView(model: monitor, shortcuts: shortcuts))
         controller.sizingOptions = [.preferredContentSize, .intrinsicContentSize]
         popover.contentViewController = controller
         PopoverSizeSync.sync(controller: controller, popover: popover)
@@ -893,9 +894,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             self.preemptAnimationIfNeeded()
         }
         monitor.start()
+        shortcuts.start()
         syncStatus()
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in self?.checkForUpdatesIfNeeded() }
         monitor.repeatEvery(86_400) { self.checkForUpdatesIfNeeded() }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        shortcuts.stop()
     }
 
     private func installSignalHandlers() {

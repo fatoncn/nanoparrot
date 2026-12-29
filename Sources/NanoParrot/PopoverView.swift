@@ -39,9 +39,13 @@ struct PopoverView: View {
     @State private var contentHeight: CGFloat = 0
     @State private var lastReportedHeight: CGFloat = 0
     private let initialEditorMode: SiteEditorMode?
+    private let shortcuts: AppShortcutManager
 
-    init(model: Monitor, expanded: Bool = false, initialEditorMode: SiteEditorMode? = nil) {
+    init(
+        model: Monitor, expanded: Bool = false, initialEditorMode: SiteEditorMode? = nil, shortcuts: AppShortcutManager? = nil
+    ) {
         self.model = model
+        self.shortcuts = shortcuts ?? AppShortcutManager(defaults: model.defaults)
         _expanded = State(initialValue: expanded)
         self.initialEditorMode = initialEditorMode
     }
@@ -107,7 +111,7 @@ struct PopoverView: View {
                     .frame(maxWidth: 130)
                     .allowsHitTesting(false)
             }
-            if expanded { SettingsStrip(model: model, initialEditorMode: initialEditorMode) }
+            if expanded { SettingsStrip(model: model, shortcuts: shortcuts, initialEditorMode: initialEditorMode) }
         }
         .font(.system(size: 12))
         .monospacedDigit()
@@ -653,6 +657,7 @@ enum SiteEditorMode: Equatable {
 
 private struct SettingsStrip: View {
     @ObservedObject var model: Monitor
+    let shortcuts: AppShortcutManager
     @AppStorage private var display: DisplayMode
     @State private var mode: ProxyChoice
     @State private var host: String
@@ -665,8 +670,9 @@ private struct SettingsStrip: View {
     @State private var draftPolicy = ProbeRoutePolicy.proxy
     @State private var siteError = ""
 
-    init(model: Monitor, initialEditorMode: SiteEditorMode? = nil) {
+    init(model: Monitor, shortcuts: AppShortcutManager, initialEditorMode: SiteEditorMode? = nil) {
         self.model = model
+        self.shortcuts = shortcuts
         let prefs = model.defaults
         _display = AppStorage(wrappedValue: .iconOnlyAlertOnIssue, "display", store: prefs)
         _mode = State(initialValue: ProxyChoice(rawValue: prefs.string(forKey: "proxyMode") ?? "") ?? .systemAuto)
@@ -709,6 +715,8 @@ private struct SettingsStrip: View {
             HStack {
                 Toggle("登录时启动", isOn: Binding(get: { login }, set: setLogin))
                 Spacer()
+                AppShortcutDisclosure(manager: shortcuts)
+                Spacer()
                 Button("应用探测设置") {
                     let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
                     let cleanPort = port.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -726,6 +734,7 @@ private struct SettingsStrip: View {
             row("软件更新") {
                 updateControl
             }
+            AppShortcutSettingsSection(manager: shortcuts)
             if !validProxy {
                 Text("请检查代理主机和端口")
                     .font(.caption)
@@ -1037,7 +1046,7 @@ private struct SettingsStrip: View {
 
 private let settingsControlHeight: CGFloat = 22
 
-private struct InlineActionChip: View {
+struct InlineActionChip: View {
     let title: String
     let enabled: Bool
     var prominent = false
