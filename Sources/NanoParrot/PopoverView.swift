@@ -8,6 +8,14 @@ private func ms(_ value: Double?) -> String {
     return String(format: value < 10 ? "%.1fms" : "%.0fms", value)
 }
 
+private struct PopoverSizePreferenceKey: PreferenceKey {
+    static let defaultValue: CGSize = .zero
+    static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
+        let next = nextValue()
+        if next != .zero { value = next }
+    }
+}
+
 struct PopoverView: View {
     static func appVersion(bundle: Bundle = .main) -> String {
         guard bundle.bundleIdentifier == SelfUpdater.expectedBundleIdentifier else {
@@ -26,15 +34,17 @@ struct PopoverView: View {
 
     @ObservedObject var model: Monitor
     @State private var expanded: Bool
+    private let initialEditorMode: SiteEditorMode?
 
-    init(model: Monitor, expanded: Bool = false) {
+    init(model: Monitor, expanded: Bool = false, initialEditorMode: SiteEditorMode? = nil) {
         self.model = model
         _expanded = State(initialValue: expanded)
+        self.initialEditorMode = initialEditorMode
     }
 
     var body: some View {
-        VStack(spacing: 12) {
-            SystemCard(metrics: model.metrics)
+        VStack(spacing: 9) {
+            SystemCard(metrics: model.metrics, defaults: model.defaults)
             NetworkSection(model: model)
             Divider()
             HStack {
@@ -46,6 +56,8 @@ struct PopoverView: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(Palette.secondaryText.color)
+            .frame(minHeight: 17)
+            .fixedSize(horizontal: false, vertical: true)
             .overlay {
                 Text("v\(Self.appVersion)")
                     .font(.caption2)
@@ -55,20 +67,35 @@ struct PopoverView: View {
                     .frame(maxWidth: 130)
                     .allowsHitTesting(false)
             }
-            if expanded { SettingsStrip(model: model) }
+            if expanded { SettingsStrip(model: model, initialEditorMode: initialEditorMode) }
         }
         .font(.system(size: 12))
         .monospacedDigit()
-        .padding(14)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
         .frame(width: 358)
         .fixedSize(horizontal: false, vertical: true)
-        .background { PopoverBackdrop() }
+        .background {
+            PopoverBackdrop()
+            GeometryReader { proxy in
+                Color.clear.preference(key: PopoverSizePreferenceKey.self, value: proxy.size)
+            }
+        }
+        .onPreferenceChange(PopoverSizePreferenceKey.self) { size in
+            guard size.width > 0, size.height > 0 else { return }
+            model.onContentSizeChange?(size)
+        }
     }
 }
 
 private struct SystemCard: View {
     @ObservedObject var metrics: LiveMetrics
-    @AppStorage("expandedMetrics") private var expandedRaw = ""
+    @AppStorage private var expandedRaw: String
+
+    init(metrics: LiveMetrics, defaults: UserDefaults = .standard) {
+        self.metrics = metrics
+        _expandedRaw = AppStorage(wrappedValue: "", "expandedMetrics", store: defaults)
+    }
 
     private var expandedSet: Set<String> {
         Set(expandedRaw.split(separator: ",").map(String.init))
@@ -84,7 +111,7 @@ private struct SystemCard: View {
 
     var body: some View {
         let open = expandedSet
-        VStack(spacing: 7) {
+        VStack(spacing: 6) {
             metricHeader(
                 key: "cpu", title: "CPU", isOpen: open.contains("cpu"),
                 ratio: min(1, max(0, metrics.cpu / 100)),
@@ -111,7 +138,7 @@ private struct SystemCard: View {
             if open.contains("disk") { diskDetail }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 9)
+        .padding(.vertical, 8)
         .cardSurface()
         .onAppear { metrics.setExpandedMetrics(expandedSet) }
         .onChange(of: expandedRaw) { metrics.setExpandedMetrics(expandedSet) }
@@ -243,7 +270,8 @@ private struct NetworkSection: View {
     @ObservedObject var model: Monitor
 
     var body: some View {
-        VStack(spacing: 9) {
+        let sites = model.enabledSites
+        VStack(spacing: 7) {
             HStack(spacing: 6) {
                 VerdictBadge(readings: model.readings, metrics: model.metrics)
                 Spacer(minLength: 0)
@@ -258,9 +286,21 @@ private struct NetworkSection: View {
             }
             .lineLimit(1)
             .minimumScaleFactor(0.85)
+            .fixedSize(horizontal: false, vertical: true)
 
-            HStack(spacing: 6) {
-                ForEach(Layer.allCases, id: \.self) { layerTab($0) }
+            if sites.count <= 3 {
+                HStack(spacing: 6) {
+                    ForEach(sites) { siteTab($0, compactVertical: false) }
+                }
+            } else {
+                VStack(spacing: 5) {
+                    HStack(spacing: 6) {
+                        ForEach(Array(sites.prefix(3))) { siteTab($0, compactVertical: true) }
+                    }
+                    HStack(spacing: 6) {
+                        ForEach(Array(sites.dropFirst(3))) { siteTab($0, compactVertical: true) }
+                    }
+                }
             }
 
             selectedLayerStrip
@@ -280,23 +320,24 @@ private struct NetworkSection: View {
                     .buttonStyle(.plain)
                 }
             }
+            .fixedSize(horizontal: false, vertical: true)
 
             TrendsChart(model: model)
         }
     }
 
-    private func layerTab(_ item: Layer) -> some View {
-        let selected = model.layer == item
-        let (statusText, issueSeverity) = tabStatus(for: item)
+    private func siteTab(_ site: ProbeSite, compactVertical: Bool) -> some View {
+        let selected = model.selectedSite.id == site.id
+        let (statusText, issueSeverity) = model.reading(for: site.id)?.tabStatus() ?? ("…", .healthy)
         let issue: Tone? = switch issueSeverity {
         case .critical: Palette.redText
         case .warning: Palette.orangeText
         case .healthy: nil
         }
-        return Button { model.layer = item } label: {
+        return Button { model.selectedSiteID = site.id } label: {
             HStack(spacing: 4) {
                 if let issue { Circle().fill(issue.color).frame(width: 6, height: 6) }
-                Text(item.label)
+                Text(site.compactName)
                     .fontWeight(selected ? .semibold : .medium)
                     .foregroundStyle(selected ? Palette.selectedText.color : .primary)
                 Text(statusText)
@@ -306,51 +347,46 @@ private struct NetworkSection: View {
             .lineLimit(1)
             .minimumScaleFactor(0.8)
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 5)
+            .padding(.vertical, compactVertical ? 4 : 5)
             .padding(.horizontal, 6)
             .segmentSurface(selected: selected, cornerRadius: 8)
         }
         .buttonStyle(.plain)
     }
 
-    private func tabStatus(for item: Layer) -> (String, Severity) {
-        guard let reading = model.readings[item] else { return ("…", .healthy) }
-        switch reading {
-        case .disabled: return ("关", .healthy)
-        case .notConfigured: return ("未开", .healthy)
-        case .active(_, let m):
-            if m.disconnected { return ("断", .critical) }
-            let degraded = m.loss >= 20 || (m.avgLatencyMs ?? 0) >= item.warningLimit
-            let text = m.avgLatencyMs.map { "\(Int($0.rounded()))ms" } ?? "—"
-            return (text, degraded ? .warning : .healthy)
-        }
-    }
-
     private var selectedLayerStrip: some View {
-        let reading = model.readings[model.layer]
+        let reading = model.reading(for: model.selectedSite.id)
         return HStack(spacing: 6) {
             Text(reading?.target ?? "探测中")
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .help(reading?.target ?? "")
-            Spacer(minLength: 0)
+            Spacer(minLength: 4)
             if let m = reading?.measurement {
-                Text("±\(ms(m.jitterMs))").foregroundStyle(Palette.secondaryText.color).help("抖动（标准差）")
+                Text("±\(ms(m.jitterMs))")
+                    .lineLimit(1)
+                    .foregroundStyle(Palette.secondaryText.color)
+                    .help("抖动（标准差）")
                 Text(String(format: "近1分丢包 %.0f%%", m.loss))
+                    .lineLimit(1)
                     .foregroundStyle((m.loss >= 20 ? Palette.redText : (m.loss > 0 ? Palette.orangeText : Palette.secondaryText)).color)
             }
         }
         .font(.caption)
+        .padding(.vertical, 3)
+        .frame(minHeight: 18)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
 struct VerdictBadge: View {
-    let readings: Samples
+    let readings: [SiteReading]
     @ObservedObject var metrics: LiveMetrics
 
     var body: some View {
         let verdict = NetworkVerdict(readings, system: metrics.systemAlert)
-        let pending = readings.isEmpty && metrics.systemAlert == nil
+        let hasMeasuredSite = readings.contains { $0.site.isEnabled && $0.measurement != nil }
+        let pending = !hasMeasuredSite && metrics.systemAlert == nil
         let style: BadgeStyle = if pending { .pending } else {
             switch verdict.severity {
             case .healthy: .healthy
@@ -365,7 +401,6 @@ struct VerdictBadge: View {
             .padding(.horizontal, 8)
             .foregroundStyle(style.text.color)
             .background {
-                // 两层实心胶囊叠出 1pt 边框：给 Capsule 描边会在两端画出多余的竖线。
                 Capsule().fill(style.border.color)
                 Capsule().inset(by: 1).fill(style.fill.color)
             }
@@ -387,9 +422,9 @@ struct TrendsChart: View {
 
     var body: some View {
         if model.historyError {
-            Text("本地历史读写失败").frame(height: 110)
+            Text("本地历史读写失败").frame(height: 88)
         } else if model.buckets.isEmpty {
-            Text("此时段暂无采样").foregroundStyle(Palette.secondaryText.color).frame(height: 110)
+            Text("此时段暂无采样").foregroundStyle(Palette.secondaryText.color).frame(height: 88)
         } else {
             plot
             summary
@@ -400,11 +435,18 @@ struct TrendsChart: View {
         let span = Double(model.window.rawValue)
         let start = model.end.addingTimeInterval(-span)
         let xTicks = [0.18, 0.50, 0.82].map { start.addingTimeInterval(span * $0) }
-        let maxLatency = model.buckets.compactMap(\.average).max() ?? 0
-        let scale = max(model.layer.chartMinScale, (maxLatency * 1.15).rounded(.up))
+        let site = model.selectedSite
+        let warningLimit = site.routePolicy.latencyLimitMs
+        let peakLatency = max(
+            model.buckets.compactMap(\.maximum).max() ?? 0,
+            model.buckets.compactMap(\.average).max() ?? 0
+        )
+        let scale = ChartScale.niceUpperBound(peak: peakLatency, minScale: site.routePolicy.chartMinScale)
+        let yTicks = ChartScale.yAxisValues(scale: scale)
+
         return Chart {
-            if scale >= model.layer.warningLimit {
-                RuleMark(y: .value("告警阈值", model.layer.warningLimit))
+            if scale >= warningLimit {
+                RuleMark(y: .value("告警阈值", warningLimit))
                     .foregroundStyle(Color.orange.opacity(0.45))
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
             }
@@ -414,6 +456,18 @@ struct TrendsChart: View {
                             width: .fixed(2))
                         .foregroundStyle(.red.opacity(0.65))
                         .accessibilityValue("\(bucket.loss.formatted())%")
+                }
+                if let latency = bucket.average, let peak = bucket.maximum, peak > latency * 1.05 {
+                    RuleMark(
+                        x: .value("时间", bucket.date),
+                        yStart: .value("延迟", latency),
+                        yEnd: .value("延迟", peak)
+                    )
+                    .foregroundStyle(Palette.blueText.color.opacity(0.45))
+                    .lineStyle(StrokeStyle(lineWidth: 1.2))
+                    PointMark(x: .value("时间", bucket.date), y: .value("延迟", peak))
+                        .foregroundStyle(Palette.blueText.color.opacity(0.55))
+                        .symbolSize(8)
                 }
                 if let latency = bucket.average {
                     LineMark(x: .value("时间", bucket.date), y: .value("延迟", latency))
@@ -439,7 +493,7 @@ struct TrendsChart: View {
             }
         }
         .chartYAxis {
-            AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) {
+            AxisMarks(position: .leading, values: yTicks) {
                 AxisGridLine().foregroundStyle(Palette.gridLine.color)
                 AxisValueLabel(anchor: .trailing).foregroundStyle(Palette.blueText.color)
             }
@@ -449,6 +503,7 @@ struct TrendsChart: View {
             }
         }
         .frame(height: 96)
+        .padding(.top, 4)
     }
 
     private var summary: some View {
@@ -458,38 +513,74 @@ struct TrendsChart: View {
         let loss = data.reduce(0.0) { $0 + $1.loss * Double($1.samples) }
         let count = data.reduce(0) { $0 + $1.samples }
         return HStack {
-            Text("区间均值 " + ms(responses > 0 ? total / Double(responses) : nil)).foregroundStyle(Palette.blueText.color)
+            Text("区间均值 " + ms(responses > 0 ? total / Double(responses) : nil))
+                .lineLimit(1)
+                .foregroundStyle(Palette.blueText.color)
             Spacer()
             Text("最高 " + ms(data.compactMap(\.maximum).max()))
+                .lineLimit(1)
             Spacer()
-            Text(String(format: "区间丢包 %.1f%%", loss / Double(max(1, count)))).foregroundStyle(Palette.redText.color)
-        }.font(.caption)
+            Text(String(format: "区间丢包 %.1f%%", loss / Double(max(1, count))))
+                .lineLimit(1)
+                .foregroundStyle(Palette.redText.color)
+        }
+        .font(.caption)
+        .padding(.vertical, 1)
+        .fixedSize(horizontal: false, vertical: true)
     }
+}
+
+enum SiteEditorMode: Equatable {
+    case adding
+    case editing(String)
 }
 
 private struct SettingsStrip: View {
     @ObservedObject var model: Monitor
-    @AppStorage("display") private var display = DisplayMode.iconOnlyAlertOnIssue
-    @State private var direct = UserDefaults.standard.string(forKey: "directHost") ?? NetworkProber.defaultHost
-    @State private var mode = ProxyChoice(rawValue: UserDefaults.standard.string(forKey: "proxyMode") ?? "") ?? .systemAuto
-    @State private var host = UserDefaults.standard.string(forKey: "proxyHost") ?? ""
-    @State private var port = UserDefaults.standard.string(forKey: "proxyPort") ?? ""
+    @AppStorage private var display: DisplayMode
+    @State private var mode: ProxyChoice
+    @State private var host: String
+    @State private var port: String
     @State private var login = SMAppService.mainApp.status == .enabled
     @State private var message = ""
+    @State private var editorMode: SiteEditorMode?
+    @State private var draftName = ""
+    @State private var draftURL = ""
+    @State private var draftPolicy = ProbeRoutePolicy.proxy
+    @State private var siteError = ""
 
-    private var valid: Bool {
-        NetworkProber.validSettings(direct: direct, manual: mode == .manual, host: host, port: port)
+    init(model: Monitor, initialEditorMode: SiteEditorMode? = nil) {
+        self.model = model
+        let prefs = model.defaults
+        _display = AppStorage(wrappedValue: .iconOnlyAlertOnIssue, "display", store: prefs)
+        _mode = State(initialValue: ProxyChoice(rawValue: prefs.string(forKey: "proxyMode") ?? "") ?? .systemAuto)
+        _host = State(initialValue: prefs.string(forKey: "proxyHost") ?? "")
+        let rawPort = prefs.string(forKey: "proxyPort") ?? ""
+        _port = State(initialValue: rawPort == "0" ? "" : rawPort)
+        _editorMode = State(initialValue: initialEditorMode)
+        if case .editing(let id) = initialEditorMode,
+           let target = model.sites.first(where: { $0.id == id }) {
+            _draftName = State(initialValue: target.name)
+            _draftURL = State(initialValue: target.url)
+            _draftPolicy = State(initialValue: target.routePolicy)
+        } else if initialEditorMode == .adding {
+            _draftURL = State(initialValue: "https://")
+        }
+    }
+
+    private var validProxy: Bool {
+        NetworkProber.validProxySettings(manual: mode == .manual, host: host, port: port)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             row("菜单栏") {
                 SegmentedChoice(label: "菜单栏", options: DisplayMode.allCases, title: \.name, selection: $display)
             }
             .onChange(of: display) { model.onUpdate?() }
-            row("直连目标") {
-                BoxedField(prompt: "主机或 IPv4 地址", text: $direct)
-            }
+
+            probeSitesSection
+
             row("系统代理") {
                 SegmentedChoice(label: "系统代理", options: ProxyChoice.allCases, title: \.rawValue, selection: $mode)
             }
@@ -503,32 +594,215 @@ private struct SettingsStrip: View {
                 Toggle("登录时启动", isOn: Binding(get: { login }, set: setLogin))
                 Spacer()
                 Button("应用探测设置") {
-                    let cleanDirect = direct.trimmingCharacters(in: .whitespacesAndNewlines)
                     let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
                     let cleanPort = port.trimmingCharacters(in: .whitespacesAndNewlines)
-                    direct = cleanDirect
                     host = cleanHost
                     port = cleanPort
-                    let prefs = UserDefaults.standard
-                    prefs.set(cleanDirect, forKey: "directHost")
+                    let prefs = model.defaults
                     prefs.set(mode.rawValue, forKey: "proxyMode")
                     if mode == .manual {
                         prefs.set(cleanHost, forKey: "proxyHost")
                         prefs.set(Int(cleanPort), forKey: "proxyPort")
                     }
                     model.refresh(manual: true)
-                }.disabled(!valid || model.busy)
+                }.disabled(!validProxy || model.busy)
             }
             row("软件更新") {
                 updateControl
             }
-            if !valid { Text("请检查主机和端口").foregroundStyle(Palette.orangeText.color) }
-            if !message.isEmpty { Text(message).foregroundStyle(Palette.secondaryText.color) }
+            if !validProxy {
+                Text("请检查代理主机和端口")
+                    .font(.caption)
+                    .foregroundStyle(Palette.orangeText.color)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !message.isEmpty {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(Palette.secondaryText.color)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .controlSize(.small)
         .padding(.horizontal, 10)
-        .padding(.vertical, 9)
+        .padding(.vertical, 8)
         .cardSurface()
+    }
+
+    private var probeSitesSection: some View {
+        let sites = model.sites
+        let canAdd = sites.count < ProbeSiteStore.maxSites
+        return VStack(alignment: .leading, spacing: 4) {
+            row("探测站点") {
+                HStack(spacing: 6) {
+                    InlineActionChip(title: "+ 新增站点", enabled: canAdd, action: beginAddSite)
+                    Spacer(minLength: 4)
+                    InlineActionChip(title: "恢复默认", enabled: true, action: restoreDefaultSites)
+                }
+                .frame(height: settingsControlHeight)
+            }
+
+            let list = VStack(spacing: 3) { ForEach(sites) { siteRow($0) } }
+            if sites.count <= 3 {
+                list
+            } else {
+                ScrollView(.vertical, showsIndicators: true) { list }.frame(height: 57)
+            }
+
+            if editorMode != nil {
+                siteEditorForm
+            } else if !siteError.isEmpty {
+                Text(siteError).font(.caption).foregroundStyle(Palette.orangeText.color).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func siteRow(_ site: ProbeSite) -> some View {
+        let enabledCount = model.sites.filter(\.isEnabled).count
+        let canDelete = model.sites.count > 1 && !(site.isEnabled && enabledCount <= 1)
+        return HStack(spacing: 5) {
+            Button {
+                toggleSiteEnabled(site)
+            } label: {
+                Image(systemName: site.isEnabled ? "checkmark.square.fill" : "square")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle((site.isEnabled ? Palette.blueText : Palette.secondaryText).color)
+                    .frame(width: 14, height: 17)
+            }
+            .buttonStyle(.plain)
+            .help(site.isEnabled ? "点击停用站点" : "点击启用站点")
+            .accessibilityLabel("\(site.name) 启用状态")
+
+            Text(site.name)
+                .font(.caption)
+                .fontWeight(.medium)
+                .foregroundStyle(site.isEnabled ? Color.primary : Palette.secondaryText.color)
+                .lineLimit(1)
+                .frame(width: 52, alignment: .leading)
+
+            Text(site.routePolicy.shortLabel)
+                .font(.caption2)
+                .fontWeight(.semibold)
+                .foregroundStyle((site.routePolicy == .proxy ? Palette.selectedText : Palette.secondaryText).color)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .segmentSurface(selected: site.routePolicy == .proxy, cornerRadius: 4)
+
+            Text(site.url)
+                .font(.caption)
+                .foregroundStyle(Palette.secondaryText.color)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .help(site.url)
+
+            Button("编辑") { beginEditSite(site) }
+                .buttonStyle(.plain).font(.caption).foregroundStyle(Palette.blueText.color)
+            Button("删除") { deleteSite(site) }
+                .buttonStyle(.plain).font(.caption)
+                .foregroundStyle((canDelete ? Palette.redText : Palette.secondaryText).color)
+        }
+        .frame(height: 17)
+    }
+
+    private var siteEditorForm: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            row("站点名称") { BoxedField(prompt: "1–12 个字符", text: $draftName) }
+            row("探测地址") { BoxedField(prompt: "https://example.com", text: $draftURL) }
+            row("探测通道") {
+                SegmentedChoice(label: "探测通道", options: ProbeRoutePolicy.allCases, title: \.formLabel, selection: $draftPolicy)
+            }
+            if !siteError.isEmpty {
+                Text(siteError).font(.caption).foregroundStyle(Palette.orangeText.color).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 6) {
+                Spacer()
+                InlineActionChip(title: "取消", enabled: true) { editorMode = nil; siteError = "" }
+                InlineActionChip(title: "保存", enabled: true, prominent: true, action: saveSiteForm)
+            }
+        }
+        .padding(.top, 2)
+    }
+
+    private func beginAddSite() {
+        guard model.sites.count < ProbeSiteStore.maxSites else {
+            siteError = ProbeSiteValidationError.tooManySites.localizedDescription
+            return
+        }
+        draftName = ""
+        draftURL = "https://"
+        draftPolicy = .proxy
+        siteError = ""
+        editorMode = .adding
+    }
+
+    private func beginEditSite(_ site: ProbeSite) {
+        draftName = site.name
+        draftURL = site.url
+        draftPolicy = site.routePolicy
+        siteError = ""
+        editorMode = .editing(site.id)
+    }
+
+    private func toggleSiteEnabled(_ site: ProbeSite) {
+        switch ProbeSiteStore.setSiteEnabled(id: site.id, isEnabled: !site.isEnabled, defaults: model.defaults) {
+        case .success(let updated):
+            siteError = ""
+            model.applyUpdatedSites(updated)
+        case .failure(let err):
+            siteError = err.localizedDescription
+        }
+    }
+
+    private func deleteSite(_ site: ProbeSite) {
+        switch ProbeSiteStore.deleteSite(id: site.id, defaults: model.defaults) {
+        case .success(let updated):
+            if editorMode == .editing(site.id) {
+                editorMode = nil
+            }
+            siteError = ""
+            model.applyUpdatedSites(updated)
+        case .failure(let err):
+            siteError = err.localizedDescription
+        }
+    }
+
+    private func restoreDefaultSites() {
+        let restored = ProbeSiteStore.resetToDefaults(defaults: model.defaults)
+        editorMode = nil
+        siteError = ""
+        model.applyUpdatedSites(restored)
+    }
+
+    private func saveSiteForm() {
+        guard let currentMode = editorMode else { return }
+        let result: Result<[ProbeSite], ProbeSiteValidationError>
+        switch currentMode {
+        case .adding:
+            result = ProbeSiteStore.addSite(
+                name: draftName,
+                url: draftURL,
+                routePolicy: draftPolicy,
+                isEnabled: true,
+                defaults: model.defaults
+            )
+        case .editing(let id):
+            result = ProbeSiteStore.updateSite(
+                id: id,
+                name: draftName,
+                url: draftURL,
+                routePolicy: draftPolicy,
+                defaults: model.defaults
+            )
+        }
+        switch result {
+        case .success(let updated):
+            editorMode = nil
+            siteError = ""
+            model.applyUpdatedSites(updated)
+        case .failure(let err):
+            siteError = err.localizedDescription
+        }
     }
 
     @ViewBuilder
@@ -631,6 +905,35 @@ private struct SettingsStrip: View {
 
 private let settingsControlHeight: CGFloat = 22
 
+private struct InlineActionChip: View {
+    let title: String
+    let enabled: Bool
+    var prominent = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption)
+                .fontWeight(prominent ? .semibold : .medium)
+                .foregroundStyle(foregroundColor)
+                .lineLimit(1)
+                .padding(.horizontal, 8)
+                .frame(height: 20)
+                .segmentSurface(selected: prominent, cornerRadius: 5)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+    }
+
+    private var foregroundColor: Color {
+        if !enabled { return Palette.secondaryText.color }
+        if prominent { return Palette.selectedText.color }
+        return .primary
+    }
+}
+
 /// 等宽分段选择：原生 `.segmented` Picker 按内容宽度收缩并居中，无法与输入框左右对齐。
 private struct SegmentedChoice<Option: Hashable>: View {
     let label: String
@@ -671,8 +974,6 @@ private struct BoxedField: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 6)
         ZStack(alignment: .leading) {
-            // 提示自绘：macOS 15 及更早会把 NSTextField 占位文字再减淡，对比度不足 4.5。
-            // 聚焦即隐藏：输入法组词未上屏时 text 仍为空，否则提示会与组词文字重叠。
             if text.isEmpty && !focused {
                 Text(prompt)
                     .foregroundStyle(Palette.secondaryText.color)
@@ -689,7 +990,6 @@ private struct BoxedField: View {
         .frame(maxWidth: .infinity)
         .frame(height: settingsControlHeight)
         .background {
-            // 手势只挂在背景上：点内边距可聚焦，文本区的光标定位与选词仍归 NSTextField。
             shape.fill(Palette.field.color)
                 .contentShape(Rectangle())
                 .onTapGesture { focused = true }

@@ -16,13 +16,22 @@ public enum HistoryWindow: Int, CaseIterable, Sendable {
     var step: Int { self == .quarter ? 15 : rawValue / 96 }
 }
 
-public struct Bucket: Sendable {
+public struct Bucket: Sendable, Equatable {
     public let date: Date
     public let average: Double?
     public let maximum: Double?
     public let loss: Double
     public let samples: Int
     public let responses: Int
+
+    public init(date: Date, average: Double?, maximum: Double?, loss: Double, samples: Int, responses: Int) {
+        self.date = date
+        self.average = average
+        self.maximum = maximum
+        self.loss = loss
+        self.samples = samples
+        self.responses = responses
+    }
 }
 
 public actor HistoryStore {
@@ -67,11 +76,12 @@ public actor HistoryStore {
             try Self.run(handle, """
                 PRAGMA journal_mode=WAL;
                 CREATE TABLE IF NOT EXISTS history(
-                  time REAL NOT NULL, layer INTEGER NOT NULL, latency REAL, jitter REAL, loss REAL,
+                  time REAL NOT NULL, layer INTEGER NOT NULL, latency REAL, jitter REAL, loss REAL, max_latency REAL,
                   PRIMARY KEY(time, layer)
                 ) WITHOUT ROWID;
                 CREATE INDEX IF NOT EXISTS layer_time ON history(layer, time);
                 """)
+            try Self.ensureMaxLatencyColumn(handle)
             try Self.prune(handle, now)
         } catch {
             sqlite3_close(handle)
@@ -87,6 +97,26 @@ public actor HistoryStore {
         guard rc == SQLITE_OK else { throw Failure(db, fallbackCode: rc) }
     }
 
+    private static func ensureMaxLatencyColumn(_ db: OpaquePointer) throws {
+        var statement: OpaquePointer?
+        let prepCode = sqlite3_prepare_v2(db, "PRAGMA table_info(history)", -1, &statement, nil)
+        guard prepCode == SQLITE_OK else { throw Failure(db, fallbackCode: prepCode) }
+        defer { sqlite3_finalize(statement) }
+        var hasMaxLatency = false
+        while true {
+            let stepCode = sqlite3_step(statement)
+            if stepCode == SQLITE_DONE { break }
+            guard stepCode == SQLITE_ROW else { throw Failure(db, fallbackCode: stepCode) }
+            if let namePtr = sqlite3_column_text(statement, 1),
+               String(cString: namePtr) == "max_latency" {
+                hasMaxLatency = true
+            }
+        }
+        if !hasMaxLatency {
+            try run(db, "ALTER TABLE history ADD COLUMN max_latency REAL;")
+        }
+    }
+
     private static func prune(_ db: OpaquePointer, _ now: Date) throws {
         let cutoff = now.timeIntervalSince1970 - 30 * 86400
         try run(db, "DELETE FROM history WHERE time < \(cutoff)")
@@ -94,29 +124,42 @@ public actor HistoryStore {
 
     public func prune(now: Date = Date()) throws { try Self.prune(db, now) }
 
-    public func record(_ readings: Samples, at date: Date = Date()) throws {
+    public func record(_ readings: [SiteReading], at date: Date = Date()) throws {
+        let enabled = readings.filter(\.site.isEnabled)
+        guard !enabled.isEmpty else { return }
+        let entries = enabled.map { (slot: $0.site.storageSlot, measurement: $0.measurement) }
+        try record(slots: entries, at: date)
+    }
+
+    public func record(slots: [(slot: Int, measurement: Measurement?)], at date: Date = Date()) throws {
+        guard !slots.isEmpty else { return }
+        let placeholders = Array(repeating: "(?,?,?,?,?,?)", count: slots.count).joined(separator: ",")
+        let sql = "INSERT OR REPLACE INTO history(time, layer, latency, jitter, loss, max_latency) VALUES \(placeholders)"
         var statement: OpaquePointer?
-        let sql = "INSERT OR REPLACE INTO history VALUES (?,?,?,?,?),(?,?,?,?,?),(?,?,?,?,?)"
         let prepCode = sqlite3_prepare_v2(db, sql, -1, &statement, nil)
         guard prepCode == SQLITE_OK else { throw Failure(db, fallbackCode: prepCode) }
         defer { sqlite3_finalize(statement) }
-        for layer in Layer.allCases {
-            let index = Int32(layer.rawValue * 5 + 1)
-            sqlite3_bind_double(statement, index, date.timeIntervalSince1970)
-            sqlite3_bind_int(statement, index + 1, Int32(layer.rawValue))
-            // Unbound values are NULL. Inactive layers never dilute loss or latency.
-            guard let m = readings[layer]?.measurement else { continue }
-            if let avg = m.avgLatencyMs { sqlite3_bind_double(statement, index + 2, avg) }
-            if let jitter = m.jitterMs { sqlite3_bind_double(statement, index + 3, jitter) }
-            sqlite3_bind_double(statement, index + 4, m.loss)
+
+        let ts = date.timeIntervalSince1970
+        for (idx, item) in slots.enumerated() {
+            let base = Int32(idx * 6 + 1)
+            sqlite3_bind_double(statement, base, ts)
+            sqlite3_bind_int(statement, base + 1, Int32(item.slot))
+            guard let m = item.measurement else { continue }
+            if let avg = m.avgLatencyMs { sqlite3_bind_double(statement, base + 2, avg) }
+            if let jitter = m.jitterMs { sqlite3_bind_double(statement, base + 3, jitter) }
+            sqlite3_bind_double(statement, base + 4, m.loss)
+            if let peak = m.maxLatencyMs ?? m.avgLatencyMs {
+                sqlite3_bind_double(statement, base + 5, peak)
+            }
         }
         let stepCode = sqlite3_step(statement)
         guard stepCode == SQLITE_DONE else { throw Failure(db, fallbackCode: stepCode) }
     }
 
-    public func buckets(layer: Layer, window: HistoryWindow, now: Date = Date()) throws -> [Bucket] {
+    public func buckets(slot: Int, window: HistoryWindow, now: Date = Date()) throws -> [Bucket] {
         let sql = """
-            SELECT CAST((time - ?1) / ?2 AS INTEGER), avg(latency), max(latency),
+            SELECT CAST((time - ?1) / ?2 AS INTEGER), avg(latency), max(COALESCE(max_latency, latency)),
                    avg(loss), count(*), count(latency)
             FROM history WHERE layer = ?3 AND time > ?1 AND time <= ?4 AND loss IS NOT NULL
             GROUP BY 1 ORDER BY 1
@@ -128,7 +171,7 @@ public actor HistoryStore {
         let start = now.timeIntervalSince1970 - Double(window.rawValue)
         sqlite3_bind_double(statement, 1, start)
         sqlite3_bind_double(statement, 2, Double(window.step))
-        sqlite3_bind_int(statement, 3, Int32(layer.rawValue))
+        sqlite3_bind_int(statement, 3, Int32(slot))
         sqlite3_bind_double(statement, 4, now.timeIntervalSince1970)
         var output: [Bucket] = []
         while true {

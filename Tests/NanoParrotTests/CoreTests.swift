@@ -14,155 +14,109 @@ final class CoreTests: XCTestCase {
     }
 
     func testPingAndRoute() {
-        let stats = "5 packets transmitted, 5 packets received, 0.0% packet loss\nround-trip min/avg/max/stddev = 1.1/3.2/6.7/2.0 ms"
-        XCTAssertEqual(NetworkProber.parsePing(stats), Measurement(avg: 3.2, jitter: 2, loss: 0))
-        XCTAssertEqual(NetworkProber.parsePing(stats.replacingOccurrences(of: "0.0%", with: "40.0%")),
-                       Measurement(avg: 3.2, jitter: 2, loss: 40))
-        let singlePacketNan = "1 packets transmitted, 1 packets received, 0.0% packet loss\nround-trip min/avg/max/stddev = 12.068/12.068/12.068/nan ms"
-        let parsedNan = NetworkProber.parsePing(singlePacketNan)
-        XCTAssertEqual(parsedNan, Measurement(avg: 12.068, jitter: 0, loss: 0))
-        XCTAssertFalse(parsedNan.disconnected)
-        XCTAssertEqual(NetworkProber.parsePing("5 packets transmitted, 0 packets received, 100.0% packet loss"), Measurement())
-        XCTAssertTrue(NetworkProber.parsePing("").disconnected)
-        XCTAssertNil(NetworkProber.parseRoute("route: not in table"))
-        XCTAssertEqual(NetworkProber.parseRoute("  gateway: 203.0.113.1\n interface: en0"), "203.0.113.1")
         XCTAssertFalse(NetworkProber.validHost("-f"))
         XCTAssertFalse(NetworkProber.validHost("::1"))
         XCTAssertFalse(NetworkProber.validHost("2001:db8::1"))
         XCTAssertFalse(NetworkProber.validHost("example.org:8080"))
         XCTAssertTrue(NetworkProber.validHost("223.5.5.5"))
-        XCTAssertTrue(NetworkProber.validSettings(
-            direct: "  223.5.5.5 \n",
+        XCTAssertTrue(NetworkProber.validProxySettings(
             manual: true,
             host: "\texample.org ",
             port: " 8080\n"
         ))
-        XCTAssertFalse(NetworkProber.validSettings(direct: " ::1 ", manual: false))
-        XCTAssertFalse(NetworkProber.validSettings(direct: "223.5.5.5", manual: true, host: " ::1 ", port: "8080"))
-        XCTAssertFalse(NetworkProber.validSettings(direct: "   ", manual: false))
+        XCTAssertTrue(NetworkProber.validProxySettings(manual: false))
+        XCTAssertFalse(NetworkProber.validProxySettings(manual: true, host: " ::1 ", port: "8080"))
+        XCTAssertFalse(NetworkProber.validProxySettings(manual: true, host: "example.org", port: "0"))
+        XCTAssertFalse(NetworkProber.validProxySettings(manual: true, host: "example.org", port: "65536"))
+
+        XCTAssertEqual(ProbeSite.validateName("  大陆 \n"), .success("大陆"))
+        XCTAssertEqual(ProbeSite.validateName("   "), .failure(.invalidName))
+        XCTAssertEqual(ProbeSite.validateName("1234567890123"), .failure(.invalidName))
+        XCTAssertEqual(ProbeSite.validateURL("https://connect.rom.miui.com/generate_204"), .success("https://connect.rom.miui.com/generate_204"))
+        XCTAssertEqual(ProbeSite.validateURL("http://[2606:4700:4700::1111]:8080/health"), .success("http://[2606:4700:4700::1111]:8080/health"))
+        XCTAssertEqual(ProbeSite.validateURL("https://user:pass@example.com"), .failure(.credentialsNotAllowed))
+        XCTAssertEqual(ProbeSite.validateURL("ftp://example.com"), .failure(.invalidScheme))
+        XCTAssertEqual(ProbeSite.validateURL("https://example.com:70000"), .failure(.invalidPort))
     }
 
     func testRouteWallClockRefresh() async {
-        final class State: @unchecked Sendable {
-            let lock = NSLock()
-            var now = Date(timeIntervalSince1970: 1_700_000_000)
-            var output = "  gateway: 203.0.113.1\n interface: en0"
-            var calls = 0
-        }
-        let state = State()
-        let prober = NetworkProber(
-            now: { state.lock.withLock { state.now } },
-            fetchRoute: {
-                state.lock.withLock {
-                    state.calls += 1
-                    return state.output
-                }
-            }
-        )
-
-        let first = await prober.resolveGateway()
-        XCTAssertEqual(first, "203.0.113.1")
-        XCTAssertEqual(state.calls, 1)
-
-        state.lock.withLock {
-            state.output = "  gateway: 198.51.100.1\n interface: en0"
-            state.now = state.now.addingTimeInterval(59)
-        }
-        let cached = await prober.resolveGateway()
-        XCTAssertEqual(cached, "203.0.113.1")
-        XCTAssertEqual(state.calls, 1)
-
-        state.lock.withLock {
-            state.now = state.now.addingTimeInterval(1)
-        }
-        let refreshedAfter60s = await prober.resolveGateway()
-        XCTAssertEqual(refreshedAfter60s, "198.51.100.1")
-        XCTAssertEqual(state.calls, 2)
-
-        state.lock.withLock {
-            state.output = "  gateway: 198.51.100.254\n interface: en0"
-            state.now = state.now.addingTimeInterval(5)
-        }
-        let forced = await prober.resolveGateway(refresh: true)
-        XCTAssertEqual(forced, "198.51.100.254")
-        XCTAssertEqual(state.calls, 3)
-
-        // Verify >30s wall-clock gap and wake: true reset stale rolling windows and resample 3 fresh packets
         final class ProbeMock: @unchecked Sendable {
             let lock = NSLock()
             var now = Date(timeIntervalSince1970: 1_700_000_000)
             var rtt: Double? = nil
-            var pingCalls = 0
+            var calls = 0
         }
         let mock = ProbeMock()
-        let gapProber = NetworkProber(
+        let prober = NetworkProber(
             now: { mock.lock.withLock { mock.now } },
-            fetchRoute: { "  gateway: 203.0.113.1\n interface: en0" },
-            pingOne: { _ in
+            proxySettingsReader: { [:] },
+            executor: { _ in
                 mock.lock.withLock {
-                    mock.pingCalls += 1
+                    mock.calls += 1
                     return mock.rtt
                 }
             }
         )
-        let failedRound = await gapProber.probe(direct: "223.5.5.5", proxy: .disabled, url: NetworkProber.defaultURL)
-        XCTAssertEqual(failedRound[.gateway]?.measurement?.loss, 100)
-        XCTAssertEqual(mock.pingCalls, 6) // 3 gateway + 3 direct on initial empty window
+        let sites = ProbeSite.defaultSites
+        _ = await prober.probe(sites: sites, proxy: .disabled)
+        mock.lock.withLock { mock.now = mock.now.addingTimeInterval(2) }
+        let secondFailed = await prober.probe(sites: sites, proxy: .disabled)
+        XCTAssertEqual(mock.calls, 6) // 3 sites x 2 ticks
+        XCTAssertEqual(secondFailed[0].measurement?.loss, 100)
+        XCTAssertEqual(secondFailed[0].severity, .critical)
 
-        // Advance >30s and restore healthy RTT -> stale failures cleared, resamples 3+3 packets with 0% loss
+        // Advance >30s and restore healthy RTT -> stale failures cleared, 0% loss
         mock.lock.withLock {
             mock.now = mock.now.addingTimeInterval(35)
-            mock.rtt = 12
-            mock.pingCalls = 0
+            mock.rtt = 15
+            mock.calls = 0
         }
-        let afterGap = await gapProber.probe(direct: "223.5.5.5", proxy: .disabled, url: NetworkProber.defaultURL)
-        XCTAssertEqual(afterGap[.gateway]?.measurement?.loss, 0)
-        XCTAssertEqual(afterGap[.direct]?.measurement?.loss, 0)
-        XCTAssertEqual(mock.pingCalls, 6)
+        let afterGap = await prober.probe(sites: sites, proxy: .disabled)
+        XCTAssertEqual(mock.calls, 3)
+        for reading in afterGap {
+            XCTAssertEqual(reading.measurement?.loss, 0)
+            XCTAssertEqual(reading.severity, .healthy)
+        }
 
-        // Inject 1 failure in normal 3s cycle (1+1 packets -> 1/4 = 25% loss), then wake: true resets and resamples 3+3
+        // Inject 1 failure in normal 2s cycle (1/2 = 50% loss), then wake: true resets windows cleanly
         mock.lock.withLock {
-            mock.now = mock.now.addingTimeInterval(3)
+            mock.now = mock.now.addingTimeInterval(2)
             mock.rtt = nil
-            mock.pingCalls = 0
+            mock.calls = 0
         }
-        let withDrop = await gapProber.probe(direct: "223.5.5.5", proxy: .disabled, url: NetworkProber.defaultURL)
-        XCTAssertEqual(mock.pingCalls, 2)
-        XCTAssertEqual(withDrop[.gateway]?.measurement?.loss, 25)
+        let withDrop = await prober.probe(sites: sites, proxy: .disabled)
+        XCTAssertEqual(mock.calls, 3)
+        XCTAssertEqual(withDrop[0].measurement?.loss, 50)
 
         mock.lock.withLock {
             mock.now = mock.now.addingTimeInterval(1)
-            mock.rtt = 10
-            mock.pingCalls = 0
+            mock.rtt = 12
+            mock.calls = 0
         }
-        let afterWake = await gapProber.probe(
-            direct: "223.5.5.5",
-            proxy: .disabled,
-            url: NetworkProber.defaultURL,
-            refresh: true,
-            wake: true
-        )
-        XCTAssertEqual(mock.pingCalls, 6)
-        XCTAssertEqual(afterWake[.gateway]?.measurement?.loss, 0)
-        XCTAssertEqual(afterWake[.direct]?.measurement?.loss, 0)
+        let afterWake = await prober.probe(sites: sites, proxy: .disabled, refresh: true, wake: true)
+        XCTAssertEqual(mock.calls, 3)
+        for reading in afterWake {
+            XCTAssertEqual(reading.measurement?.loss, 0)
+            XCTAssertEqual(reading.severity, .healthy)
+        }
 
         // discardPendingInterval drops buffered pre-sleep interval samples so they cannot leak into post-wake writes
         mock.lock.withLock {
-            mock.now = mock.now.addingTimeInterval(3)
+            mock.now = mock.now.addingTimeInterval(2)
             mock.rtt = nil
         }
-        _ = await gapProber.probe(direct: "223.5.5.5", proxy: .disabled, url: NetworkProber.defaultURL)
-        await gapProber.discardPendingInterval()
+        _ = await prober.probe(sites: sites, proxy: .disabled)
+        await prober.discardPendingInterval()
         mock.lock.withLock {
-            mock.now = mock.now.addingTimeInterval(3)
-            mock.rtt = 11
+            mock.now = mock.now.addingTimeInterval(2)
+            mock.rtt = 14
         }
-        _ = await gapProber.probe(direct: "223.5.5.5", proxy: .disabled, url: NetworkProber.defaultURL)
-        let cleanDrained = await gapProber.drainIntervalReadings()
-        XCTAssertEqual(cleanDrained[.gateway]?.measurement?.loss, 0)
-        XCTAssertEqual(cleanDrained[.direct]?.measurement?.loss, 0)
+        _ = await prober.probe(sites: sites, proxy: .disabled)
+        let cleanDrained = await prober.drainIntervalReadings()
+        for reading in cleanDrained {
+            XCTAssertEqual(reading.measurement?.loss, 0)
+        }
 
-        // Pure predicates: shouldRecordHistory (including wall-clock rollback) & isProbeInterruptedBySleep
         let t0 = Date(timeIntervalSince1970: 1_700_000_000)
         XCTAssertTrue(NetworkProber.shouldRecordHistory(
             manual: false, wake: false, hasRecordedInitial: false, now: t0, lastRecordAt: t0
@@ -201,58 +155,87 @@ final class CoreTests: XCTestCase {
     }
 
     func testPriorityAndTitles() {
-        func active(_ ms: Double, _ loss: Double = 0) -> Reading {
-            .active("example.org", Measurement(avg: ms, loss: loss))
+        let sites = ProbeSite.defaultSites
+        let cn = sites[0]     // cn-direct (.direct)
+        let gh = sites[1]     // global-dev (.proxy, GitHub)
+        let gg = sites[2]     // proxy-exit (.proxy, Google)
+
+        func ok(_ site: ProbeSite, _ ms: Double) -> SiteReading {
+            SiteReading(site: site, target: site.url, measurement: Measurement(avg: ms, loss: 0, disconnected: false, severity: .healthy))
         }
-        let down = Reading.active("", Measurement())
-        var samples: Samples = [.gateway: down, .direct: down, .proxy: down]
-        func check(_ title: String, _ detail: String, _ severity: Severity, culprit: Layer? = nil, system: SystemAlert? = nil) {
-            XCTAssertEqual(DisplayMode.iconOnlyAlertOnIssue.title(samples, download: 0, system: system), title)
-            let verdict = NetworkVerdict(samples, system: system)
-            XCTAssertEqual(verdict.alert, title)
-            XCTAssertEqual(verdict.detail, detail)
-            XCTAssertEqual(verdict.severity, severity)
-            XCTAssertEqual(verdict.culprit, culprit)
+        func warn(_ site: ProbeSite, _ ms: Double, loss: Double = 0) -> SiteReading {
+            SiteReading(site: site, target: site.url, measurement: Measurement(avg: ms, loss: loss, disconnected: false, severity: .warning))
         }
-        // 1. Disconnected network outranks memoryCritical & cpuSustained
-        check("内网断", "内网断开", .critical, culprit: .gateway, system: .memoryCritical)
-        samples[.gateway] = active(80)
-        check("宽带断", "宽带断开", .critical, culprit: .direct, system: .memoryCritical)
-        samples[.direct] = active(14)
-        check("代理断", "代理断开", .critical, culprit: .proxy, system: .memoryCritical)
+        func down(_ site: ProbeSite) -> SiteReading {
+            SiteReading(site: site, target: site.url, measurement: Measurement(avg: nil, loss: 100, disconnected: true, severity: .critical))
+        }
 
-        // 2. memoryCritical & cpuSustained outrank degraded network (warning) -> culprit is nil
-        samples[.proxy] = active(900)
-        check("内存", "内存压力严重", .critical, culprit: nil, system: .memoryCritical)
-        check("CPU", "CPU 持续满载 96%", .warning, culprit: nil, system: .cpuSustained(95.6))
-        XCTAssertEqual(DisplayMode.iconAndLatency.title(samples, download: 0, system: .cpuSustained(95.6)), "CPU")
+        // 1. All enabled sites down -> Critical "断网" (outranks memoryCritical)
+        var readings = [down(cn), down(gh), down(gg)]
+        let allDownVerdict = NetworkVerdict(readings, system: .memoryCritical)
+        XCTAssertEqual(allDownVerdict.severity, .critical)
+        XCTAssertEqual(allDownVerdict.alert, "断网")
+        XCTAssertEqual(allDownVerdict.culpritSiteID, cn.id)
+        XCTAssertEqual(DisplayMode.iconOnlyAlertOnIssue.title(readings, download: 0, system: .memoryCritical), "断网")
 
-        // 3. Degraded network (loss >= 20% or avg >= limit): gateway -> direct -> proxy
-        check("内网", "内网延迟 80ms", .warning, culprit: .gateway)
-        samples[.gateway] = active(1, 20)
-        check("内网", "内网丢包 20%", .warning, culprit: .gateway)
-        samples[.gateway] = active(1)
-        samples[.direct] = active(180)
-        check("宽带", "宽带延迟 180ms", .warning, culprit: .direct)
-        samples[.direct] = active(14, 30)
-        check("宽带", "宽带丢包 30%", .warning, culprit: .direct)
-        samples[.direct] = active(14)
-        check("代理", "代理延迟 900ms", .warning, culprit: .proxy)
-        samples[.proxy] = active(210, 40)
-        check("代理", "代理丢包 40%", .warning, culprit: .proxy)
+        // 2. Two proxy sites down while direct is healthy -> Critical "代理断"
+        readings = [ok(cn, 18), down(gh), down(gg)]
+        let proxyDown = NetworkVerdict(readings, system: .memoryCritical)
+        XCTAssertEqual(proxyDown.severity, .critical)
+        XCTAssertEqual(proxyDown.alert, "代理断")
+        XCTAssertEqual(proxyDown.culpritSiteID, gh.id)
 
-        // 4. All healthy
-        samples[.proxy] = active(210)
-        check("", "", .healthy, culprit: nil)
-        XCTAssertEqual(DisplayMode.iconAndLatency.title(samples, download: 0), "14/210ms")
-        samples[.proxy] = .notConfigured
-        check("", "", .healthy, culprit: nil)
-        XCTAssertEqual(DisplayMode.iconLatencyAndSpeed.title(samples, download: 1_200_000), "14ms ↓1.2M")
-        samples[.proxy] = .disabled
-        check("", "", .healthy, culprit: nil)
-        XCTAssertEqual(Layer.allCases.map(\.label), ["内网", "宽带", "代理"])
-        XCTAssertEqual(Layer.allCases.map(\.chartMinScale), [40, 90, 450])
-        XCTAssertEqual(Layer.allCases.map(\.warningLimit), [80, 180, 900])
+        // 3. Direct + 1 proxy down while 1 proxy healthy -> Critical "多路断"
+        readings = [down(cn), down(gh), ok(gg, 180)]
+        let multiDown = NetworkVerdict(readings)
+        XCTAssertEqual(multiDown.severity, .critical)
+        XCTAssertEqual(multiDown.alert, "多路断")
+        XCTAssertEqual(multiDown.culpritSiteID, cn.id)
+
+        // 4. All direct sites down and zero healthy sites (others warning) -> Critical "断网"
+        readings = [down(cn), warn(gh, 210, loss: 13), warn(gg, 560)]
+        let directDownNoHealthy = NetworkVerdict(readings)
+        XCTAssertEqual(directDownNoHealthy.severity, .critical)
+        XCTAssertEqual(directDownNoHealthy.alert, "断网")
+        XCTAssertEqual(directDownNoHealthy.culpritSiteID, cn.id)
+
+        // 5. memoryCritical outranks single-site down / warning
+        readings = [ok(cn, 18), down(gh), ok(gg, 180)]
+        let memVerdict = NetworkVerdict(readings, system: .memoryCritical)
+        XCTAssertEqual(memVerdict.severity, .critical)
+        XCTAssertEqual(memVerdict.alert, "内存")
+        XCTAssertNil(memVerdict.culpritSiteID)
+
+        // 6. Single enabled site down while others work -> Warning "<compactName>断" (outranks CPU)
+        let singleDown = NetworkVerdict(readings, system: .cpuSustained(96))
+        XCTAssertEqual(singleDown.severity, .warning)
+        XCTAssertEqual(singleDown.alert, "GitHub断")
+        XCTAssertEqual(singleDown.detail, "GitHub断开")
+        XCTAssertEqual(singleDown.culpritSiteID, gh.id)
+
+        // 7. cpuSustained outranks site-level warning
+        readings = [ok(cn, 18), warn(gh, 200, loss: 11.1), ok(gg, 180)]
+        let cpuVerdict = NetworkVerdict(readings, system: .cpuSustained(95.6))
+        XCTAssertEqual(cpuVerdict.severity, .warning)
+        XCTAssertEqual(cpuVerdict.alert, "CPU")
+        XCTAssertEqual(cpuVerdict.detail, "CPU 持续满载 96%")
+        XCTAssertNil(cpuVerdict.culpritSiteID)
+
+        // 8. Single or multiple site-level warning never masked by healthy sites
+        let ghWarn = NetworkVerdict(readings)
+        XCTAssertEqual(ghWarn.severity, .warning)
+        XCTAssertEqual(ghWarn.alert, "GitHub")
+        XCTAssertEqual(ghWarn.detail, "GitHub丢包 11%")
+        XCTAssertEqual(ghWarn.culpritSiteID, gh.id)
+
+        // 9. All healthy -> empty alert on iconOnly, compact latencies on iconAndLatency / iconLatencyAndSpeed
+        readings = [ok(cn, 14), ok(gh, 215), ok(gg, 182)]
+        let healthy = NetworkVerdict(readings)
+        XCTAssertEqual(healthy.severity, .healthy)
+        XCTAssertEqual(healthy.alert, "")
+        XCTAssertNil(healthy.culpritSiteID)
+        XCTAssertEqual(DisplayMode.iconAndLatency.title(readings, download: 0), "14/215/182ms")
+        XCTAssertEqual(DisplayMode.iconLatencyAndSpeed.title(readings, download: 1_200_000), "14/215/182ms ↓1.2M")
     }
 
     func testSystemAlertTracker() {
@@ -266,7 +249,7 @@ final class CoreTests: XCTestCase {
         }
         let memAlert = memTracker.update(cpu: 20, memoryPressure: 4)
         XCTAssertEqual(memAlert, .memoryCritical)
-        let memVerdict = NetworkVerdict([:], system: memAlert)
+        let memVerdict = NetworkVerdict([], system: memAlert)
         XCTAssertEqual(memVerdict.alert, "内存")
         XCTAssertEqual(memVerdict.detail, "内存压力严重")
         XCTAssertEqual(memVerdict.severity, .critical)
@@ -279,7 +262,7 @@ final class CoreTests: XCTestCase {
         }
         let triggered = cpuTracker.update(cpu: 98, memoryPressure: 1)
         XCTAssertEqual(triggered, .cpuSustained(98))
-        let cpuVerdict = NetworkVerdict([:], system: triggered)
+        let cpuVerdict = NetworkVerdict([], system: triggered)
         XCTAssertEqual(cpuVerdict.alert, "CPU")
         XCTAssertEqual(cpuVerdict.detail, "CPU 持续满载 98%")
         XCTAssertEqual(cpuVerdict.severity, .warning)
@@ -350,64 +333,77 @@ final class CoreTests: XCTestCase {
         }
         XCTAssertNil(Endpoint.discover([:]))
 
-        // 20-sample rolling window: 1 drop out of 20 -> 5%, persists until sliding out after 20 new samples
-        var window = SampleWindow()
+        // 30-sample rolling window: 1 drop out of 30 -> 3.33%, stays healthy until sliding out after 30 new samples
+        var window = SiteHealthTracker(capacity: 30, latencyLimitMs: 300)
         XCTAssertTrue(window.isEmpty)
-        for _ in 0..<19 { _ = window.append([20]) }
+        for _ in 0..<29 { _ = window.append([20]) }
         let singleLoss = window.append([nil])
         XCTAssertFalse(window.isEmpty)
-        XCTAssertEqual(singleLoss.loss, 5.0, accuracy: 0.001)
+        XCTAssertEqual(singleLoss.loss, 100.0 / 30.0, accuracy: 0.001)
         XCTAssertFalse(singleLoss.disconnected)
+        XCTAssertEqual(singleLoss.severity, .healthy)
 
-        for _ in 0..<19 {
+        for _ in 0..<29 {
             let stillInWindow = window.append([20])
-            XCTAssertEqual(stillInWindow.loss, 5.0, accuracy: 0.001)
+            XCTAssertEqual(stillInWindow.loss, 100.0 / 30.0, accuracy: 0.001)
             XCTAssertFalse(stillInWindow.disconnected)
+            XCTAssertEqual(stillInWindow.severity, .healthy)
         }
         let slidOut = window.append([20])
         XCTAssertEqual(slidOut.loss, 0.0, accuracy: 0.001)
         XCTAssertFalse(slidOut.disconnected)
 
-        // 3 consecutive trailing failures immediately report disconnected == true even with 17 prior successes (15% loss)
-        var outageWindow = SampleWindow()
-        for _ in 0..<17 { _ = outageWindow.append([15]) }
+        // 3 consecutive trailing failures report disconnected == true; exit requires >= 2 successes; 3 successes return directly to healthy
+        var outageWindow = SiteHealthTracker(capacity: 30, latencyLimitMs: 300)
+        for _ in 0..<27 { _ = outageWindow.append([15]) }
         XCTAssertFalse(outageWindow.append([nil]).disconnected)
         XCTAssertFalse(outageWindow.append([nil]).disconnected)
         let outage = outageWindow.append([nil])
-        XCTAssertEqual(outage.loss, 15.0, accuracy: 0.001)
+        XCTAssertEqual(outage.loss, 10.0, accuracy: 0.001)
         XCTAssertTrue(outage.disconnected)
-        XCTAssertEqual(NetworkVerdict([.direct: .active("223.5.5.5", outage)]).severity, .critical)
+        XCTAssertEqual(outage.severity, .critical)
 
-        // Recovering 1 sample clears disconnected while retaining rolling loss
-        let recovered = outageWindow.append([18])
-        XCTAssertFalse(recovered.disconnected)
-        XCTAssertEqual(recovered.loss, 15.0, accuracy: 0.001)
+        // 1st recovery sample stays disconnected (.critical)
+        let rec1 = outageWindow.append([18])
+        XCTAssertTrue(rec1.disconnected)
+        XCTAssertEqual(rec1.severity, .critical)
+        // 2nd recovery sample exits disconnected into .warning
+        let rec2 = outageWindow.append([18])
+        XCTAssertFalse(rec2.disconnected)
+        XCTAssertEqual(rec2.severity, .warning)
+        // 3rd consecutive healthy sample returns directly to .healthy
+        let rec3 = outageWindow.append([18])
+        XCTAssertFalse(rec3.disconnected)
+        XCTAssertEqual(rec3.severity, .healthy)
 
         // Average and jitter use up to the last 5 non-nil samples
-        var recent5 = SampleWindow()
-        _ = recent5.append([900, 800, 700, 10, 20, nil, 30, 40, 50])
+        var recent5 = SiteHealthTracker(capacity: 30, latencyLimitMs: 500)
+        _ = recent5.append([480, 460, 440, 10, 20, nil, 30, 40, 50])
         let stats = recent5.append([nil])
         XCTAssertEqual(stats.avgLatencyMs ?? -1, 30.0, accuracy: 0.001)
         XCTAssertEqual(stats.jitterMs ?? -1, sqrt(200), accuracy: 0.001)
         XCTAssertEqual(stats.loss, 20.0, accuracy: 0.001)
         XCTAssertFalse(stats.disconnected)
+        XCTAssertEqual(stats.severity, .warning)
 
-        // All-nil window reports 100% loss and disconnected
-        var allDown = SampleWindow()
+        // All-nil window (>= 2 samples) reports 100% loss and disconnected
+        var allDown = SiteHealthTracker(capacity: 30, latencyLimitMs: 300)
         let fullLoss = allDown.append([nil, nil])
         XCTAssertEqual(fullLoss.loss, 100.0, accuracy: 0.001)
         XCTAssertNil(fullLoss.avgLatencyMs)
         XCTAssertTrue(fullLoss.disconnected)
+        XCTAssertEqual(fullLoss.severity, .critical)
 
-        // Independent 15s interval buffer does not carry prior 60s rolling drops into subsequent clean 15s intervals
-        var rolling = SampleWindow()
+        // Independent 15s interval buffer tracks maxLatencyMs and does not leak drops across intervals
+        var rolling = SiteHealthTracker(capacity: 30, latencyLimitMs: 500)
         var interval = IntervalBuffer()
-        let batch1: [Double?] = [10, nil, 20, 20, 30]
+        let batch1: [Double?] = [10, nil, 20, 20, 90]
         _ = rolling.append(batch1)
         interval.append(batch1)
         let firstInterval = try? XCTUnwrap(interval.drain())
         XCTAssertEqual(firstInterval?.loss ?? -1, 20.0, accuracy: 0.001)
-        XCTAssertEqual(firstInterval?.avgLatencyMs ?? -1, 20.0, accuracy: 0.001)
+        XCTAssertEqual(firstInterval?.avgLatencyMs ?? -1, 35.0, accuracy: 0.001)
+        XCTAssertEqual(firstInterval?.maxLatencyMs ?? -1, 90.0, accuracy: 0.001)
         XCTAssertTrue(interval.isEmpty)
         XCTAssertNil(interval.drain())
 
@@ -415,46 +411,47 @@ final class CoreTests: XCTestCase {
         let rollingAfterClean = rolling.append(batch2)
         interval.append(batch2)
         let secondInterval = try? XCTUnwrap(interval.drain())
-        XCTAssertEqual(rollingAfterClean.loss, 10.0, accuracy: 0.001) // 60s rolling still tracks 1/10
-        XCTAssertEqual(secondInterval?.loss ?? -1, 0.0, accuracy: 0.001) // clean 15s interval records 0% loss
+        XCTAssertEqual(rollingAfterClean.loss, 10.0, accuracy: 0.001)
+        XCTAssertEqual(secondInterval?.loss ?? -1, 0.0, accuracy: 0.001)
         XCTAssertEqual(secondInterval?.avgLatencyMs ?? -1, 16.0, accuracy: 0.001)
+        XCTAssertEqual(secondInterval?.maxLatencyMs ?? -1, 20.0, accuracy: 0.001)
         XCTAssertEqual(secondInterval?.jitterMs ?? -1, sqrt(8), accuracy: 0.001)
 
         let base = Date(timeIntervalSince1970: 1_700_000_000)
-        let firstTx = ProxyTransactionTiming(
-            requestStart: base,
-            responseStart: base.addingTimeInterval(1.2),
-            responseEnd: base.addingTimeInterval(1.25)
+        let firstTx = ProbeTransactionTiming(
+            fetchStart: base,
+            responseStart: base.addingTimeInterval(0.18),
+            responseEnd: base.addingTimeInterval(0.20)
         )
-        let lastTx = ProxyTransactionTiming(
-            requestStart: base.addingTimeInterval(1.5),
-            responseStart: base.addingTimeInterval(1.74),
-            responseEnd: base.addingTimeInterval(1.75)
+        let lastTx = ProbeTransactionTiming(
+            fetchStart: base.addingTimeInterval(0.21),
+            responseStart: base.addingTimeInterval(0.44),
+            responseEnd: base.addingTimeInterval(0.45)
         )
-        XCTAssertEqual(NetworkProber.transactionRTTMs([firstTx, lastTx], fallback: 1800), 250, accuracy: 0.001)
+        XCTAssertEqual(NetworkProber.endToEndRTTMs([firstTx, lastTx], fallback: 1800), 450, accuracy: 0.001)
 
-        let startOnlyResponse = ProxyTransactionTiming(
-            requestStart: base,
+        let startOnlyResponse = ProbeTransactionTiming(
+            fetchStart: base,
             responseStart: base.addingTimeInterval(0.31),
             responseEnd: nil
         )
-        XCTAssertEqual(NetworkProber.transactionRTTMs([startOnlyResponse], fallback: 1500), 310, accuracy: 0.001)
+        XCTAssertEqual(NetworkProber.endToEndRTTMs([startOnlyResponse], fallback: 1500), 310, accuracy: 0.001)
 
-        let missingRequest = ProxyTransactionTiming(
-            requestStart: nil,
+        let missingFetch = ProbeTransactionTiming(
+            fetchStart: nil,
             responseStart: base.addingTimeInterval(0.2),
             responseEnd: base.addingTimeInterval(0.21)
         )
-        XCTAssertEqual(NetworkProber.transactionRTTMs([missingRequest], fallback: 420), 420, accuracy: 0.001)
-        XCTAssertEqual(NetworkProber.transactionRTTMs([], fallback: 380), 380, accuracy: 0.001)
+        XCTAssertEqual(NetworkProber.endToEndRTTMs([missingFetch], fallback: 420), 420, accuracy: 0.001)
+        XCTAssertEqual(NetworkProber.endToEndRTTMs([], fallback: 380), 380, accuracy: 0.001)
 
-        let negativeDelta = ProxyTransactionTiming(
-            requestStart: base.addingTimeInterval(0.5),
+        let negativeDelta = ProbeTransactionTiming(
+            fetchStart: base.addingTimeInterval(0.5),
             responseStart: base.addingTimeInterval(0.4),
             responseEnd: base.addingTimeInterval(0.45)
         )
-        XCTAssertEqual(NetworkProber.transactionRTTMs([negativeDelta], fallback: 500), 0, accuracy: 0.001)
-        XCTAssertEqual(NetworkProber.transactionRTTMs([], fallback: -25), 0, accuracy: 0.001)
+        XCTAssertEqual(NetworkProber.endToEndRTTMs([negativeDelta], fallback: 500), 500, accuracy: 0.001)
+        XCTAssertEqual(NetworkProber.endToEndRTTMs([], fallback: -25), 0, accuracy: 0.001)
     }
 
     func testCPUAndCounters() {
@@ -645,27 +642,37 @@ final class CoreTests: XCTestCase {
 
     func testHistory() async throws {
         let now = Date()
+        let directSite = ProbeSite.defaultSites[0] // storageSlot = 1
+        let proxySite = ProbeSite.defaultSites[2]  // storageSlot = 2
         let store = try HistoryStore(path: ":memory:")
-        for (seconds, latency) in [(89, 10.0), (88, 30.0), (950, 50.0)] {
-            try await store.record([.direct: .active("", Measurement(avg: latency, loss: latency))],
-                                   at: now.addingTimeInterval(-Double(seconds)))
+        for (seconds, latency, peak) in [(89, 10.0, 25.0), (88, 30.0, 85.0), (950, 50.0, 120.0)] {
+            try await store.record(
+                [SiteReading(site: directSite, target: directSite.url, measurement: Measurement(avg: latency, max: peak, loss: latency))],
+                at: now.addingTimeInterval(-Double(seconds))
+            )
         }
-        try await store.record([.direct: .active("", Measurement()), .proxy: .notConfigured], at: now)
-        let buckets = try await store.buckets(layer: .direct, window: .quarter, now: now)
+        try await store.record(
+            [
+                SiteReading(site: directSite, target: directSite.url, measurement: Measurement()),
+                SiteReading(site: proxySite, target: proxySite.url, measurement: nil)
+            ],
+            at: now
+        )
+        let buckets = try await store.buckets(slot: directSite.storageSlot, window: .quarter, now: now)
         XCTAssertEqual(buckets.count, 2)
         XCTAssertEqual(buckets.first?.average, 20)
-        XCTAssertEqual(buckets.first?.maximum, 30)
+        XCTAssertEqual(buckets.first?.maximum, 85)
         XCTAssertEqual(buckets.first?.loss, 20)
         XCTAssertNil(buckets.last?.average)
         XCTAssertEqual(buckets.last?.loss, 100)
         for window in [HistoryWindow.hour, .day, .week] {
-            let rows = try await store.buckets(layer: .direct, window: window, now: now)
+            let rows = try await store.buckets(slot: directSite.storageSlot, window: window, now: now)
             XCTAssertEqual(rows.reduce(0) { $0 + $1.samples }, 4)
         }
-        let proxy = try await store.buckets(layer: .proxy, window: .week, now: now)
+        let proxy = try await store.buckets(slot: proxySite.storageSlot, window: .week, now: now)
         XCTAssertTrue(proxy.isEmpty)
         try await store.prune(now: now.addingTimeInterval(30 * 86400))
-        let kept = try await store.buckets(layer: .direct, window: .week, now: now)
+        let kept = try await store.buckets(slot: directSite.storageSlot, window: .week, now: now)
         XCTAssertEqual(kept.count, 1)
         XCTAssertEqual(kept.first?.loss, 100)
 
@@ -690,7 +697,7 @@ final class CoreTests: XCTestCase {
         let dbFile = tempDir.appendingPathComponent("readonly.sqlite3")
         do {
             let initial = try HistoryStore(path: dbFile.path)
-            try await initial.record([.direct: .active("", Measurement(avg: 12, loss: 0))], at: now)
+            try await initial.record([SiteReading(site: directSite, target: directSite.url, measurement: Measurement(avg: 12, loss: 0))], at: now)
         }
         for item in (try? FileManager.default.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil)) ?? [] {
             try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: item.path)
@@ -698,7 +705,7 @@ final class CoreTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: tempDir.path)
         do {
             let readonlyStore = try HistoryStore(path: dbFile.path)
-            try await readonlyStore.record([.direct: .active("", Measurement(avg: 15, loss: 0))], at: now)
+            try await readonlyStore.record([SiteReading(site: directSite, target: directSite.url, measurement: Measurement(avg: 15, loss: 0))], at: now)
             XCTFail("Expected SQLite readonly failure")
         } catch let failure as HistoryStore.Failure {
             XCTAssertNotEqual(failure.code, SQLITE_OK)

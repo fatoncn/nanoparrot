@@ -1,50 +1,379 @@
 import Foundation
+import Darwin
 
-public enum Layer: Int, CaseIterable, Sendable {
-    case gateway, direct, proxy
+public enum ProbeRoutePolicy: String, Codable, CaseIterable, Sendable {
+    case direct, proxy
 
-    public var name: String { ["内网网关", "直连宽带", "代理出口"][rawValue] }
-    public var label: String { ["内网", "宽带", "代理"][rawValue] }
-    public var chartMinScale: Double { [40, 90, 450][rawValue] }
-    public var warningLimit: Double { limit }
-    var limit: Double { [80, 180, 900][rawValue] }
+    public var shortLabel: String { self == .direct ? "直连" : "代理" }
+    public var formLabel: String { self == .direct ? "直连" : "跟随代理" }
+    public var latencyLimitMs: Double { self == .direct ? 300.0 : 500.0 }
+    public var chartMinScale: Double { self == .direct ? 100.0 : 400.0 }
 }
 
-public struct Measurement: Sendable, Equatable {
-    public let avgLatencyMs: Double?
-    public let jitterMs: Double?
-    public let loss: Double
-    public let disconnected: Bool
+public enum ProbeSiteValidationError: Error, Equatable, Sendable, LocalizedError {
+    case invalidName, emptyURL, urlContainsWhitespace, invalidScheme, credentialsNotAllowed
+    case invalidHost, invalidPort, tooManySites, cannotDeleteLastSite, cannotDisableAllSites, siteNotFound
 
-    init(avg: Double? = nil, jitter: Double? = nil, loss: Double = 100, disconnected: Bool? = nil) {
-        avgLatencyMs = avg
-        jitterMs = jitter
-        self.loss = loss
-        self.disconnected = disconnected ?? (loss == 100 || avg == nil)
+    public var errorDescription: String? {
+        switch self {
+        case .invalidName: "名称需为 1–12 个字符"
+        case .emptyURL: "请输入探测地址"
+        case .urlContainsWhitespace: "地址不能包含空白字符"
+        case .invalidScheme: "地址需以 https:// 或 http:// 开头"
+        case .credentialsNotAllowed: "地址不能包含账号或密码"
+        case .invalidHost: "地址主机名无效"
+        case .invalidPort: "端口需在 1–65535 之间"
+        case .tooManySites: "最多配置 6 个探测站点"
+        case .cannotDeleteLastSite: "至少保留 1 个探测站点"
+        case .cannotDisableAllSites: "至少保留 1 个启用站点"
+        case .siteNotFound: "未找到对应探测站点"
+        }
     }
 }
 
-public enum Reading: Sendable, Equatable {
-    case notConfigured, disabled
-    case active(String, Measurement)
+public struct ProbeSite: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public let storageSlot: Int
+    public var name: String
+    public var url: String
+    public var routePolicy: ProbeRoutePolicy
+    public var isEnabled: Bool
+    public let isBuiltIn: Bool
 
-    public var target: String {
-        switch self {
-        case .notConfigured: "未开启系统代理"
-        case .disabled: "已关闭"
-        case .active(let target, _): target
+    public init(
+        id: String, storageSlot: Int, name: String, url: String,
+        routePolicy: ProbeRoutePolicy, isEnabled: Bool = true, isBuiltIn: Bool = false
+    ) {
+        self.id = id
+        self.storageSlot = storageSlot
+        self.name = name
+        self.url = url
+        self.routePolicy = routePolicy
+        self.isEnabled = isEnabled
+        self.isBuiltIn = isBuiltIn
+    }
+
+    public static let defaultSites: [ProbeSite] = [
+        ProbeSite(id: "cn-direct", storageSlot: 1, name: "大陆",
+                  url: "https://connect.rom.miui.com/generate_204", routePolicy: .direct, isBuiltIn: true),
+        ProbeSite(id: "global-dev", storageSlot: 3, name: "GitHub",
+                  url: "https://github.com", routePolicy: .proxy, isBuiltIn: true),
+        ProbeSite(id: "proxy-exit", storageSlot: 2, name: "Google",
+                  url: "https://www.gstatic.com/generate_204", routePolicy: .proxy, isBuiltIn: true)
+    ]
+
+    public var compactName: String {
+        Self.makeCompactName(name)
+    }
+
+    /// 紧凑名：≤4 汉字或 ≤6 ASCII 字符，中英混排按等比例预算裁剪。
+    public static func makeCompactName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "站点" }
+        var budget = 12
+        var result = ""
+        for ch in trimmed {
+            let cost = ch.isASCII ? 2 : 3
+            if budget < cost { break }
+            budget -= cost
+            result.append(ch)
+        }
+        return result.isEmpty ? String(trimmed.prefix(1)) : result
+    }
+
+    public static func validateName(_ raw: String) -> Result<String, ProbeSiteValidationError> {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean.count <= 12 else {
+            return .failure(.invalidName)
+        }
+        return .success(clean)
+    }
+
+    public static func validateURL(_ raw: String) -> Result<String, ProbeSiteValidationError> {
+        guard !raw.isEmpty else { return .failure(.emptyURL) }
+        if raw.unicodeScalars.contains(where: {
+            CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0)
+        }) {
+            return .failure(.urlContainsWhitespace)
+        }
+        guard let schemeRange = raw.range(of: "://") else {
+            return .failure(.invalidScheme)
+        }
+        let scheme = raw[..<schemeRange.lowerBound].lowercased()
+        guard scheme == "http" || scheme == "https" else {
+            return .failure(.invalidScheme)
+        }
+        let afterScheme = raw[schemeRange.upperBound...]
+        let authorityEnd = afterScheme.firstIndex(where: { "/?#".contains($0) }) ?? afterScheme.endIndex
+        let authority = String(afterScheme[..<authorityEnd])
+        guard !authority.isEmpty else {
+            return .failure(.invalidHost)
+        }
+        if authority.contains("@") {
+            return .failure(.credentialsNotAllowed)
+        }
+
+        let hostPart: String
+        let portPart: String?
+        if authority.hasPrefix("[") {
+            guard let closeBracket = authority.firstIndex(of: "]") else {
+                return .failure(.invalidHost)
+            }
+            let ipv6Literal = String(authority[authority.index(after: authority.startIndex)..<closeBracket])
+            var addr6 = in6_addr()
+            guard !ipv6Literal.isEmpty, !ipv6Literal.contains("%"),
+                  inet_pton(AF_INET6, ipv6Literal, &addr6) == 1 else {
+                return .failure(.invalidHost)
+            }
+            hostPart = ipv6Literal
+            let remainder = authority[authority.index(after: closeBracket)...]
+            if remainder.isEmpty {
+                portPart = nil
+            } else if remainder.hasPrefix(":") {
+                portPart = String(remainder.dropFirst())
+            } else {
+                return .failure(.invalidHost)
+            }
+        } else {
+            if authority.contains("[") || authority.contains("]") {
+                return .failure(.invalidHost)
+            }
+            let pieces = authority.split(separator: ":", omittingEmptySubsequences: false)
+            if pieces.count > 2 {
+                return .failure(.invalidHost)
+            }
+            hostPart = String(pieces[0])
+            portPart = pieces.count == 2 ? String(pieces[1]) : nil
+            guard isValidASCIIOrIPv4Host(hostPart) else {
+                return .failure(.invalidHost)
+            }
+        }
+
+        if let portPart {
+            guard !portPart.isEmpty, portPart.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let port = Int(portPart), (1...65535).contains(port) else {
+                return .failure(.invalidPort)
+            }
+        }
+
+        guard let components = URLComponents(string: raw),
+              components.user == nil,
+              components.password == nil,
+              let parsedScheme = components.scheme?.lowercased(),
+              parsedScheme == "http" || parsedScheme == "https",
+              let parsedHost = components.host, !parsedHost.isEmpty,
+              components.url != nil else {
+            return .failure(.invalidHost)
+        }
+        if let port = components.port, !(1...65535).contains(port) {
+            return .failure(.invalidPort)
+        }
+        _ = hostPart
+        return .success(raw)
+    }
+
+    private static func isValidASCIIOrIPv4Host(_ host: String) -> Bool {
+        guard !host.isEmpty, host.count <= 253, host.allSatisfy(\.isASCII) else { return false }
+        if host.allSatisfy({ $0.isNumber || $0 == "." }) {
+            var addr4 = in_addr()
+            return inet_pton(AF_INET, host, &addr4) == 1
+        }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard !labels.isEmpty else { return false }
+        for label in labels {
+            guard !label.isEmpty, label.count <= 63,
+                  !label.hasPrefix("-"), !label.hasSuffix("-"),
+                  label.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" }) else {
+                return false
+            }
+        }
+        if let last = labels.last, last.allSatisfy(\.isNumber) {
+            return false
+        }
+        return true
+    }
+}
+
+public enum ProbeSiteStore {
+    public static let sitesKey = "probeSitesJSON"
+    public static let nextSlotKey = "nextProbeSiteSlot"
+    public static let maxSites = 6
+    public static let initialCustomSlot = 4
+
+    public static func loadSites(defaults: UserDefaults = .standard) -> [ProbeSite] {
+        let jsonData: Data? = if let str = defaults.string(forKey: sitesKey) {
+            Data(str.utf8)
+        } else {
+            defaults.data(forKey: sitesKey)
+        }
+        guard let jsonData,
+              let decoded = try? JSONDecoder().decode([ProbeSite].self, from: jsonData),
+              isValidSiteList(decoded) else {
+            return ProbeSite.defaultSites
+        }
+        return decoded
+    }
+
+    public static func nextSlot(defaults: UserDefaults = .standard, existingSites: [ProbeSite]? = nil) -> Int {
+        let sites = existingSites ?? loadSites(defaults: defaults)
+        let stored = defaults.integer(forKey: nextSlotKey)
+        let highestUsed = sites.map(\.storageSlot).max() ?? 3
+        return max(initialCustomSlot, stored, highestUsed + 1)
+    }
+
+    public static func addSite(
+        name: String, url: String, routePolicy: ProbeRoutePolicy,
+        isEnabled: Bool = true, defaults: UserDefaults = .standard
+    ) -> Result<[ProbeSite], ProbeSiteValidationError> {
+        var sites = loadSites(defaults: defaults)
+        guard sites.count < maxSites else { return .failure(.tooManySites) }
+        switch (ProbeSite.validateName(name), ProbeSite.validateURL(url)) {
+        case (.failure(let err), _), (_, .failure(let err)):
+            return .failure(err)
+        case (.success(let cleanName), .success(let cleanURL)):
+            let slot = nextSlot(defaults: defaults, existingSites: sites)
+            let site = ProbeSite(
+                id: "custom-\(slot)-\(UUID().uuidString.prefix(8).lowercased())",
+                storageSlot: slot, name: cleanName, url: cleanURL,
+                routePolicy: routePolicy, isEnabled: isEnabled, isBuiltIn: false
+            )
+            sites.append(site)
+            guard sites.contains(where: \.isEnabled) else { return .failure(.cannotDisableAllSites) }
+            defaults.set(slot + 1, forKey: nextSlotKey)
+            saveSites(sites, defaults: defaults)
+            return .success(sites)
         }
     }
 
-    public var measurement: Measurement? {
-        if case .active(_, let value) = self { return value }
-        return nil
+    public static func updateSite(
+        id: String, name: String, url: String, routePolicy: ProbeRoutePolicy,
+        defaults: UserDefaults = .standard
+    ) -> Result<[ProbeSite], ProbeSiteValidationError> {
+        var sites = loadSites(defaults: defaults)
+        guard let index = sites.firstIndex(where: { $0.id == id }) else { return .failure(.siteNotFound) }
+        switch (ProbeSite.validateName(name), ProbeSite.validateURL(url)) {
+        case (.failure(let err), _), (_, .failure(let err)):
+            return .failure(err)
+        case (.success(let cleanName), .success(let cleanURL)):
+            sites[index].name = cleanName
+            sites[index].url = cleanURL
+            sites[index].routePolicy = routePolicy
+            saveSites(sites, defaults: defaults)
+            return .success(sites)
+        }
+    }
+
+    public static func setSiteEnabled(
+        id: String, isEnabled: Bool, defaults: UserDefaults = .standard
+    ) -> Result<[ProbeSite], ProbeSiteValidationError> {
+        var sites = loadSites(defaults: defaults)
+        guard let index = sites.firstIndex(where: { $0.id == id }) else { return .failure(.siteNotFound) }
+        if !isEnabled && sites.filter(\.isEnabled).count <= 1 && sites[index].isEnabled {
+            return .failure(.cannotDisableAllSites)
+        }
+        sites[index].isEnabled = isEnabled
+        saveSites(sites, defaults: defaults)
+        return .success(sites)
+    }
+
+    public static func deleteSite(id: String, defaults: UserDefaults = .standard) -> Result<[ProbeSite], ProbeSiteValidationError> {
+        var sites = loadSites(defaults: defaults)
+        guard let index = sites.firstIndex(where: { $0.id == id }) else { return .failure(.siteNotFound) }
+        guard sites.count > 1 else { return .failure(.cannotDeleteLastSite) }
+        let highWaterNext = nextSlot(defaults: defaults, existingSites: sites)
+        sites.remove(at: index)
+        guard sites.contains(where: \.isEnabled) else { return .failure(.cannotDisableAllSites) }
+        defaults.set(highWaterNext, forKey: nextSlotKey)
+        saveSites(sites, defaults: defaults)
+        return .success(sites)
+    }
+
+    @discardableResult
+    public static func resetToDefaults(defaults: UserDefaults = .standard) -> [ProbeSite] {
+        let highWaterNext = nextSlot(defaults: defaults)
+        let restored = ProbeSite.defaultSites
+        defaults.set(highWaterNext, forKey: nextSlotKey)
+        saveSites(restored, defaults: defaults)
+        return restored
+    }
+
+    private static func saveSites(_ sites: [ProbeSite], defaults: UserDefaults) {
+        guard let data = try? JSONEncoder().encode(sites),
+              let json = String(data: data, encoding: .utf8) else { return }
+        defaults.set(json, forKey: sitesKey)
+    }
+
+    private static func isValidSiteList(_ sites: [ProbeSite]) -> Bool {
+        guard !sites.isEmpty, sites.count <= maxSites, sites.contains(where: \.isEnabled) else {
+            return false
+        }
+        var ids = Set<String>()
+        var slots = Set<Int>()
+        for site in sites {
+            guard !site.id.isEmpty, site.storageSlot > 0,
+                  ids.insert(site.id).inserted,
+                  slots.insert(site.storageSlot).inserted,
+                  case .success = ProbeSite.validateName(site.name),
+                  case .success = ProbeSite.validateURL(site.url) else {
+                return false
+            }
+        }
+        return true
     }
 }
 
-public typealias Samples = [Layer: Reading]
-
 public enum Severity: Sendable { case healthy, warning, critical }
+
+public struct Measurement: Sendable, Equatable {
+    public let avgLatencyMs: Double?
+    public let maxLatencyMs: Double?
+    public let jitterMs: Double?
+    public let loss: Double
+    public let disconnected: Bool
+    public let severity: Severity
+
+    public init(
+        avg: Double? = nil, max: Double? = nil, jitter: Double? = nil,
+        loss: Double = 100, disconnected: Bool? = nil, severity: Severity? = nil
+    ) {
+        let down = disconnected ?? (loss == 100 || avg == nil)
+        avgLatencyMs = avg
+        maxLatencyMs = max ?? avg
+        jitterMs = jitter
+        self.loss = loss
+        self.disconnected = down
+        self.severity = severity ?? (down ? .critical : (loss >= 6.5 ? .warning : .healthy))
+    }
+}
+
+public struct SiteReading: Sendable, Equatable, Identifiable {
+    public let site: ProbeSite
+    public let target: String
+    public let measurement: Measurement?
+
+    public var id: String { site.id }
+
+    public init(site: ProbeSite, target: String, measurement: Measurement?) {
+        self.site = site
+        self.target = target
+        self.measurement = measurement
+    }
+
+    public var severity: Severity {
+        guard site.isEnabled, let measurement else { return .healthy }
+        return measurement.severity
+    }
+
+    public func tabStatus() -> (text: String, severity: Severity) {
+        guard site.isEnabled else { return ("关", .healthy) }
+        guard let measurement else { return ("…", .healthy) }
+        if measurement.disconnected || measurement.severity == .critical {
+            return ("断", .critical)
+        }
+        let text = measurement.avgLatencyMs.map { "\(Int($0.rounded()))ms" } ?? "—"
+        return (text, measurement.severity)
+    }
+}
 
 public enum SystemAlert: Sendable, Equatable {
     case memoryCritical
@@ -104,52 +433,124 @@ public struct NetworkVerdict: Sendable, Equatable {
     public let severity: Severity
     public let alert: String
     public let detail: String
-    public let culprit: Layer?
+    public let culpritSiteID: String?
 
-    public init(_ samples: Samples, system: SystemAlert? = nil) {
-        for layer in Layer.allCases {
-            guard let m = samples[layer]?.measurement, m.disconnected else { continue }
+    public init(_ readingsByID: [String: SiteReading], system: SystemAlert? = nil) {
+        self.init(readingsByID.keys.sorted().compactMap { readingsByID[$0] }, system: system)
+    }
+
+    public init(_ readings: [SiteReading], system: SystemAlert? = nil) {
+        let enabled = readings.filter { $0.site.isEnabled && $0.measurement != nil }
+        let downSites = enabled.filter { $0.severity == .critical }
+        let warningSites = enabled.filter { $0.severity == .warning }
+        let healthySites = enabled.filter { $0.severity == .healthy }
+        let enabledDirect = enabled.filter { $0.site.routePolicy == .direct }
+
+        if !enabled.isEmpty && downSites.count == enabled.count {
             severity = .critical
-            alert = "\(layer.label)断"
-            detail = "\(layer.label)断开"
-            culprit = layer
+            alert = "断网"
+            detail = enabled.count == 1 ? "\(enabled[0].site.name)断开" : "所有探测站点均断开"
+            culpritSiteID = downSites.first?.site.id
             return
         }
+
+        if downSites.count >= 2 {
+            let allProxyDown = downSites.allSatisfy { $0.site.routePolicy == .proxy }
+            let hasHealthyDirect = healthySites.contains { $0.site.routePolicy == .direct }
+            severity = .critical
+            if allProxyDown && hasHealthyDirect {
+                alert = "代理断"
+                detail = "代理站点断开（\(downSites.map(\.site.name).joined(separator: "/"))）"
+            } else {
+                alert = "多路断"
+                detail = "多路站点断开（\(downSites.map(\.site.name).joined(separator: "/"))）"
+            }
+            culpritSiteID = downSites.first?.site.id
+            return
+        }
+
+        if !enabledDirect.isEmpty
+            && enabledDirect.allSatisfy({ $0.severity == .critical })
+            && healthySites.isEmpty {
+            severity = .critical
+            alert = "断网"
+            detail = "直连断开且无正常站点"
+            culpritSiteID = enabledDirect.first?.site.id ?? downSites.first?.site.id
+            return
+        }
+
         if case .memoryCritical = system {
             severity = .critical
             alert = "内存"
             detail = "内存压力严重"
-            culprit = nil
+            culpritSiteID = nil
             return
         }
+
+        if downSites.count == 1, let singleDown = downSites.first {
+            severity = .warning
+            alert = "\(singleDown.site.compactName)断"
+            detail = "\(singleDown.site.name)断开"
+            culpritSiteID = singleDown.site.id
+            return
+        }
+
         if case .cpuSustained(let avg) = system {
             severity = .warning
             alert = "CPU"
             detail = "CPU 持续满载 \(Int(avg.rounded()))%"
-            culprit = nil
+            culpritSiteID = nil
             return
         }
-        for layer in Layer.allCases {
-            guard let m = samples[layer]?.measurement else { continue }
-            if m.loss >= 20 {
-                severity = .warning
-                alert = layer.label
-                detail = "\(layer.label)丢包 \(Int(m.loss.rounded()))%"
-                culprit = layer
-                return
-            }
-            if let ms = m.avgLatencyMs, ms >= layer.limit {
-                severity = .warning
-                alert = layer.label
-                detail = "\(layer.label)延迟 \(Int(ms.rounded()))ms"
-                culprit = layer
-                return
-            }
+
+        if let worst = Self.mostSevereWarning(in: warningSites) {
+            severity = .warning
+            alert = worst.site.compactName
+            detail = Self.warningDetail(for: worst)
+            culpritSiteID = worst.site.id
+            return
         }
+
         severity = .healthy
         alert = ""
         detail = ""
-        culprit = nil
+        culpritSiteID = nil
+    }
+
+    private static func mostSevereWarning(in candidates: [SiteReading]) -> SiteReading? {
+        candidates.enumerated().max { lhs, rhs in
+            let lScore = warningScore(for: lhs.element)
+            let rScore = warningScore(for: rhs.element)
+            if abs(lScore - rScore) > 0.0001 {
+                return lScore < rScore
+            }
+            // 同分时保持站点列表靠前的优先
+            return lhs.offset > rhs.offset
+        }?.element
+    }
+
+    private static func warningScore(for reading: SiteReading) -> Double {
+        guard let m = reading.measurement else { return 0 }
+        let limit = reading.site.routePolicy.latencyLimitMs
+        let lossRatio = m.loss >= 6.5 ? (1.0 + m.loss / 6.5) : 0
+        let avgRatio = (m.avgLatencyMs ?? 0) / limit
+        let peakRatio = (m.maxLatencyMs ?? 0) / (limit * 1.5)
+        return max(lossRatio, avgRatio, peakRatio)
+    }
+
+    private static func warningDetail(for reading: SiteReading) -> String {
+        guard let m = reading.measurement else { return "\(reading.site.name)波动" }
+        let limit = reading.site.routePolicy.latencyLimitMs
+        if m.loss >= 6.5 || (m.loss > 0 && (m.avgLatencyMs ?? 0) <= limit && (m.maxLatencyMs ?? 0) < limit * 1.5) {
+            return "\(reading.site.name)丢包 \(Int(m.loss.rounded()))%"
+        }
+        if let avg = m.avgLatencyMs, avg > limit {
+            return "\(reading.site.name)延迟 \(Int(avg.rounded()))ms"
+        }
+        if let peak = m.maxLatencyMs ?? m.avgLatencyMs {
+            return "\(reading.site.name)尖峰 \(Int(peak.rounded()))ms"
+        }
+        return "\(reading.site.name)波动"
     }
 }
 
@@ -164,10 +565,12 @@ public enum DisplayMode: String, CaseIterable {
         }
     }
 
-    public func title(_ samples: Samples, download: Double, system: SystemAlert? = nil) -> String {
-        let verdict = NetworkVerdict(samples, system: system)
+    public func title(_ readings: [SiteReading], download: Double, system: SystemAlert? = nil) -> String {
+        let verdict = NetworkVerdict(readings, system: system)
         guard verdict.severity == .healthy, self != .iconOnlyAlertOnIssue else { return verdict.alert }
-        let times = [Layer.direct, .proxy].compactMap { samples[$0]?.measurement?.avgLatencyMs }
+        let times = readings.filter(\.site.isEnabled)
+            .compactMap { $0.measurement?.avgLatencyMs }
+            .prefix(3)
         guard !times.isEmpty else { return "" }
         let latency = times.map { String(Int($0.rounded())) }.joined(separator: "/") + "ms"
         return self == .iconAndLatency ? latency : latency + " ↓" + Self.speed(download)
@@ -178,5 +581,26 @@ public enum DisplayMode: String, CaseIterable {
             return String(format: "%.1f", bytes / scale) + suffix
         }
         return "\(Int(bytes))B"
+    }
+}
+
+public enum ChartScale {
+    public static let steps: [Double] = [
+        50, 100, 150, 200, 300, 400, 500, 600, 800,
+        1000, 1200, 1500, 2000, 2500, 3000, 4000, 5000
+    ]
+
+    public static func niceUpperBound(peak: Double, minScale: Double) -> Double {
+        let safePeak = peak.isFinite ? max(0, peak) : 0
+        let safeMin = minScale.isFinite ? max(50, minScale) : 100
+        let target = max(safeMin, safePeak * 1.10)
+        if let matched = steps.first(where: { $0 >= target }) {
+            return matched
+        }
+        return (target / 1000.0).rounded(.up) * 1000.0
+    }
+
+    public static func yAxisValues(scale: Double) -> [Double] {
+        [0, scale / 2, scale]
     }
 }

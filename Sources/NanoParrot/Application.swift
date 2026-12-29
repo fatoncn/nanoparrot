@@ -167,23 +167,56 @@ final class LiveMetrics: ObservableObject {
 }
 
 @MainActor
+enum PopoverSizeSync {
+    static func sync(controller: NSViewController, popover: NSPopover, preferredSize: CGSize? = nil) {
+        controller.view.layoutSubtreeIfNeeded()
+        let fitting = controller.view.fittingSize
+        let candidate = preferredSize ?? fitting
+        let target = (candidate.width > 0 && candidate.height > 0) ? candidate : fitting
+        guard target.width > 0, target.height > 0 else { return }
+        if controller.preferredContentSize != target {
+            controller.preferredContentSize = target
+        }
+        if popover.contentSize != target {
+            popover.contentSize = target
+        }
+    }
+}
+
+@MainActor
 final class Monitor: ObservableObject {
     let metrics: LiveMetrics
-    @Published var readings: Samples = [:]
+    let defaults: UserDefaults
+    @Published var sites: [ProbeSite]
+    @Published var readings: [SiteReading] = []
     @Published var busy = false
     @Published var historyError = false
     @Published var buckets: [Bucket] = []
     @Published var end = Date()
-    @Published var layer = Layer.direct { didSet { loadChart() } }
-    @Published var window = HistoryWindow.quarter { didSet { loadChart() } }
+    @Published var selectedSiteID: String {
+        didSet {
+            if oldValue != selectedSiteID, canQueryHistory {
+                loadChart()
+            }
+        }
+    }
+    @Published var window = HistoryWindow.quarter {
+        didSet {
+            if oldValue != window, canQueryHistory {
+                loadChart()
+            }
+        }
+    }
     @Published var updateState: UpdateUIState = .idle
     var visible = false
     var onUpdate: (() -> Void)?
+    var onContentSizeChange: ((CGSize) -> Void)?
     var onCheckForUpdates: (() -> Void)?
     var onInstallUpdate: ((AvailableUpdate) -> Void)?
     var onOpenUpdateURL: ((URL) -> Void)?
-    private let prober = NetworkProber()
+    private let prober: NetworkProber
     private var history: HistoryStore?
+    private var isStarted = false
     private var chartRequest = 0
     private var probeGeneration = 0
     private var pendingManualRefresh = false
@@ -191,12 +224,66 @@ final class Monitor: ObservableObject {
     private var hasRecordedInitial = false
     private var lastRecordAt = Date.distantPast
 
-    init(metrics: LiveMetrics? = nil) { self.metrics = metrics ?? LiveMetrics() }
+    init(
+        metrics: LiveMetrics? = nil,
+        defaults: UserDefaults = .standard,
+        prober: NetworkProber = NetworkProber(),
+        history: HistoryStore? = nil
+    ) {
+        self.metrics = metrics ?? LiveMetrics()
+        self.defaults = defaults
+        self.prober = prober
+        self.history = history
+        let loaded = ProbeSiteStore.loadSites(defaults: defaults)
+        self.sites = loaded
+        self.selectedSiteID = loaded.first(where: \.isEnabled)?.id ?? ProbeSite.defaultSites[0].id
+    }
+
+    private var canQueryHistory: Bool {
+        isStarted || visible || history != nil
+    }
+
+    var enabledSites: [ProbeSite] {
+        let active = sites.filter(\.isEnabled)
+        return active.isEmpty ? ProbeSite.defaultSites : active
+    }
+
+    var selectedSite: ProbeSite {
+        if let matched = sites.first(where: { $0.id == selectedSiteID && $0.isEnabled }) {
+            return matched
+        }
+        return enabledSites[0]
+    }
+
+    func reading(for siteID: String) -> SiteReading? {
+        readings.first(where: { $0.site.id == siteID })
+    }
+
+    func applyUpdatedSites(_ updated: [ProbeSite]) {
+        sites = updated
+        if !updated.contains(where: { $0.id == selectedSiteID && $0.isEnabled }) {
+            selectedSiteID = enabledSites[0].id
+        } else if canQueryHistory {
+            loadChart()
+        }
+        readings = readings.filter { item in
+            updated.contains(where: { $0.id == item.site.id && $0.isEnabled })
+        }
+        onUpdate?()
+        if isStarted {
+            refresh(manual: true)
+        }
+    }
 
     func start() {
+        isStarted = true
+        sites = ProbeSiteStore.loadSites(defaults: defaults)
+        if !sites.contains(where: { $0.id == selectedSiteID && $0.isEnabled }) {
+            selectedSiteID = enabledSites[0].id
+        }
         do { _ = try ensureHistory() } catch { historyFailure("open", error) }
         refresh()
-        repeatEvery(3) { self.refresh() }
+        repeatEvery(NetworkProber.probeIntervalSeconds) { self.refresh() }
         repeatEvery(3600) {
             Task {
                 do { try await self.history?.prune() } catch { self.historyFailure("prune", error) }
@@ -233,22 +320,25 @@ final class Monitor: ObservableObject {
             return
         }
         busy = true
-        let prefs = UserDefaults.standard
-        let choice = ProxyChoice(rawValue: prefs.string(forKey: "proxyMode") ?? "") ?? .systemAuto
+        let activeSites = ProbeSiteStore.loadSites(defaults: defaults)
+        if sites != activeSites {
+            sites = activeSites
+            if !activeSites.contains(where: { $0.id == selectedSiteID && $0.isEnabled }) {
+                selectedSiteID = enabledSites[0].id
+            }
+        }
+        let choice = ProxyChoice(rawValue: defaults.string(forKey: "proxyMode") ?? "") ?? .systemAuto
         let proxy: ProxyMode = switch choice {
         case .systemAuto: .systemAuto
         case .disabled: .disabled
-        case .manual: .manual(prefs.string(forKey: "proxyHost") ?? "", prefs.integer(forKey: "proxyPort"))
+        case .manual: .manual(defaults.string(forKey: "proxyHost") ?? "", defaults.integer(forKey: "proxyPort"))
         }
-        let direct = prefs.string(forKey: "directHost") ?? NetworkProber.defaultHost
-        let url = prefs.string(forKey: "probeURL") ?? NetworkProber.defaultURL
         let generation = probeGeneration
         let startedAt = Date()
         Task {
             let sampled = await prober.probe(
-                direct: direct,
+                sites: activeSites,
                 proxy: proxy,
-                url: url,
                 refresh: manual || wake,
                 wake: wake
             )
@@ -310,11 +400,13 @@ final class Monitor: ObservableObject {
     func loadChart() {
         chartRequest += 1
         let request = chartRequest
+        let slot = selectedSite.storageSlot
+        let targetWindow = window
         let now = Date()
         Task {
             do {
                 let store = try ensureHistory()
-                let data = try await store.buckets(layer: layer, window: window, now: now)
+                let data = try await store.buckets(slot: slot, window: targetWindow, now: now)
                 guard chartRequest == request else { return }
                 buckets = data
                 end = now
@@ -365,8 +457,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let controller = NSHostingController(rootView: PopoverView(model: monitor))
         controller.sizingOptions = [.preferredContentSize, .intrinsicContentSize]
         popover.contentViewController = controller
-        popover.contentSize = controller.view.fittingSize
+        PopoverSizeSync.sync(controller: controller, popover: popover)
         monitor.onUpdate = { [weak self] in self?.syncStatus() }
+        monitor.onContentSizeChange = { [weak self] size in self?.syncPopoverSize(preferred: size) }
         monitor.onCheckForUpdates = { [weak self] in self?.checkForUpdatesManually() }
         monitor.onInstallUpdate = { [weak self] update in self?.startSelfUpdate(update, fromModalAlert: false) }
         monitor.onOpenUpdateURL = { [weak self] url in self?.openValidatedReleaseURL(url) }
@@ -612,15 +705,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         removePopoverMonitors()
         monitor.visible = true
         monitor.metrics.onPopoverOpened()
-        if let culprit = NetworkVerdict(monitor.readings, system: monitor.metrics.systemAlert).culprit,
-           monitor.layer != culprit {
-            monitor.layer = culprit
+        if let culpritID = NetworkVerdict(monitor.readings, system: monitor.metrics.systemAlert).culpritSiteID,
+           monitor.selectedSiteID != culpritID {
+            monitor.selectedSiteID = culpritID
         } else {
             monitor.loadChart()
         }
+        syncPopoverSize()
         NSRunningApplication.current.activate(options: [.activateAllWindows])
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        syncPopoverSize()
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { [weak self] _ in
@@ -648,6 +743,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         monitor.metrics.onPopoverClosed()
         if popover.isShown {
             popover.performClose(nil)
+        }
+    }
+
+    private func syncPopoverSize(preferred: CGSize? = nil) {
+        guard let controller = popover.contentViewController else { return }
+        PopoverSizeSync.sync(controller: controller, popover: popover, preferredSize: preferred)
+        if popover.isShown {
+            DispatchQueue.main.async { [weak self, weak controller] in
+                guard let self, let controller, self.popover.isShown else { return }
+                PopoverSizeSync.sync(controller: controller, popover: self.popover)
+            }
         }
     }
 
