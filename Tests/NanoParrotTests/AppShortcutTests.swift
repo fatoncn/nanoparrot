@@ -103,6 +103,9 @@ final class AppShortcutTests: XCTestCase {
 
         var source: FrontmostAppSource { FrontmostAppSource(center: center, current: { self.bundleID }) }
 
+        /// 只改当前值，不发通知。
+        func setSilently(_ bundleID: String?) { self.bundleID = bundleID }
+
         func activate(_ bundleID: String?) {
             self.bundleID = bundleID
             center.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
@@ -570,6 +573,38 @@ final class AppShortcutTests: XCTestCase {
         token = nil
         front.center.post(name: name, object: nil)
         XCTAssertEqual(received.count, 2, "释放后不再接收通知")
+    }
+
+    /// 通知从后台线程发出时，仍在主线程更新挂起状态；释放后不再触发。
+    func testBackgroundThreadNotificationIsHandledOnMainThread() async {
+        let front = FakeFrontmost()
+        let (manager, backend, _, items) = yieldFixture(front: front)
+        var threads: [Bool] = []
+        var token: AnyCancellable? = front.source.observe { _ in threads.append(Thread.isMainThread) }
+        XCTAssertNotNil(token)
+        front.setSilently(screenSharing)
+        await postInBackground(front.center)
+        assertActive(backend, [], "后台通知同样触发挂起")
+        front.setSilently("com.apple.finder")
+        await postInBackground(front.center)
+        assertActive(backend, items)
+        XCTAssertEqual(threads, [true, true])
+
+        token = nil
+        await postInBackground(front.center)
+        XCTAssertEqual(threads.count, 2, "释放后不再触发")
+        XCTAssertTrue(manager.unregistered.isEmpty)
+    }
+
+    /// 发送方会等主队列处理完才返回，所以主线程必须让出而不能阻塞。
+    private func postInBackground(_ center: NotificationCenter) async {
+        await withCheckedContinuation { done in
+            DispatchQueue.global().async {
+                XCTAssertFalse(Thread.isMainThread)
+                center.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
+                DispatchQueue.main.async { done.resume() }
+            }
+        }
     }
 
     // MARK: - 六态切换

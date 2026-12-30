@@ -204,15 +204,19 @@ enum RemoteDesktopApps {
 @MainActor
 struct FrontmostAppSource {
     var center = NSWorkspace.shared.notificationCenter
-    var current: () -> String? = { NSWorkspace.shared.frontmostApplication?.bundleIdentifier }
+    var current: @MainActor () -> String? = { NSWorkspace.shared.frontmostApplication?.bundleIdentifier }
 
-    /// 返回值释放时自动移除观察者。系统在主线程发送此通知。
+    /// 返回值释放时自动移除观察者。固定在主队列处理，通知从哪个线程发出都安全。
     func observe(_ onChange: @escaping @MainActor (String?) -> Void) -> AnyCancellable {
-        let current = current
-        return center.publisher(for: NSWorkspace.didActivateApplicationNotification).sink { note in
+        let (center, current) = (center, current)
+        let token = center.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { note in
             let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            MainActor.assumeIsolated { onChange(app?.bundleIdentifier ?? current()) }
+            let bundleID = app?.bundleIdentifier
+            MainActor.assumeIsolated { onChange(bundleID ?? current()) }
         }
+        return AnyCancellable { center.removeObserver(token) }
     }
 }
 
