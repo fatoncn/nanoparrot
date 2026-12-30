@@ -234,11 +234,16 @@ final class Monitor: ObservableObject {
     var visible = false {
         didSet {
             guard !visible else { return }
+            cancelQuitConfirmation()
             // 隐藏即取消已排队的刷新，否则快速重开时会在重新加载之后再查一次。
             chartReloadTask?.cancel()
             chartReloadTask = nil
         }
     }
+    /// 点过一次「退出」、正在等第二次点击确认。
+    @Published private(set) var isConfirmingQuit = false
+    private var quitConfirmationTimeout: Task<Void, Never>?
+    static let quitConfirmationSeconds = 3.0
     var measuredContentHeight: CGFloat = 0
     var onUpdate: (() -> Void)?
     var onContentSizeChange: ((CGSize) -> Void)?
@@ -246,6 +251,25 @@ final class Monitor: ObservableObject {
     var onCheckForUpdates: (() -> Void)?
     var onInstallUpdate: ((AvailableUpdate) -> Void)?
     var onOpenUpdateURL: ((URL) -> Void)?
+
+    /// 第一次点击只进入待确认，限时内再次点击才执行 `quit`。
+    func requestQuit(_ quit: () -> Void) {
+        let confirmed = isConfirmingQuit
+        cancelQuitConfirmation()
+        if confirmed { return quit() }
+        isConfirmingQuit = true
+        quitConfirmationTimeout = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(Self.quitConfirmationSeconds))
+            guard !Task.isCancelled else { return }
+            self?.cancelQuitConfirmation()
+        }
+    }
+
+    func cancelQuitConfirmation() {
+        quitConfirmationTimeout?.cancel()
+        quitConfirmationTimeout = nil
+        if isConfirmingQuit { isConfirmingQuit = false }
+    }
 
     func retryUpdate(_ update: AvailableUpdate?) {
         if let update { onInstallUpdate?(update) } else { onCheckForUpdates?() }

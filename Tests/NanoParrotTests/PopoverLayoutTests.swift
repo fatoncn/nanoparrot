@@ -118,6 +118,87 @@ final class PopoverLayoutTests: XCTestCase {
         XCTAssertEqual(eightSites.model.measuredContentHeight, normal.model.measuredContentHeight + 18, accuracy: 1)
     }
 
+    // MARK: - 底栏与退出确认
+
+    /// 底栏在收起与展开时都贴着面板最底边：最下 46pt 右侧像素（版本号与退出）完全一致，展开时设置卡紧接其上。
+    func testFooterStaysAtBottomBelowSettings() throws {
+        func bitmap(_ view: NSView) throws -> NSBitmapImageRep {
+            let rep = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: rep)
+            return rep
+        }
+        let collapsedView = hostWithModel(expanded: false, withBuckets: true).view
+        let expandedView = hostWithModel(expanded: true, withBuckets: true).view
+        let collapsed = try bitmap(collapsedView)
+        let expanded = try bitmap(expandedView)
+        let scale = CGFloat(collapsed.pixelsHigh) / collapsedView.bounds.height
+        func color(_ rep: NSBitmapImageRep, x: CGFloat, fromBottom y: CGFloat) -> NSColor? {
+            rep.colorAt(x: Int(x * scale), y: rep.pixelsHigh - Int(y * scale))
+        }
+        var inked = 0
+        for y in stride(from: 1.0, to: 45, by: 0.5) {
+            for x in stride(from: 140.0, to: 350, by: 0.5) {
+                let pixel = color(expanded, x: x, fromBottom: y)
+                XCTAssertEqual(pixel, color(collapsed, x: x, fromBottom: y), "x=\(x) 距底=\(y)")
+                if y < 28, let pixel, pixel != color(expanded, x: 4, fromBottom: y) { inked += 1 }
+            }
+        }
+        XCTAssertGreaterThan(inked, 200, "底栏文字就在最底一行")
+        // 设置卡底边紧贴底栏区上沿：上方是卡片底色，下方是面板底色。
+        let panel = color(expanded, x: 4, fromBottom: 50)
+        XCTAssertNotEqual(color(expanded, x: 40, fromBottom: 50), panel)
+        XCTAssertEqual(color(expanded, x: 40, fromBottom: 42), panel)
+    }
+
+    private func pump(_ seconds: TimeInterval = 0.05) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+
+    func testQuitNeedsSecondClickWithinThreeSeconds() throws {
+        for expanded in [false, true] {
+            let model = Monitor(defaults: makeDefaults())
+            var quits = 0
+            let view = NSHostingView(rootView: PopoverView(model: model, expanded: expanded, onQuit: { quits += 1 }))
+            let window = NSWindow(
+                contentRect: NSRect(origin: NSPoint(x: -4000, y: -4000), size: view.fittingSize),
+                styleMask: .borderless, backing: .buffered, defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.alphaValue = 0
+            window.contentView = view
+            window.orderBack(nil)
+            defer { window.close() }
+            pump(0.2)
+            model.visible = true
+            // 点在「退」字上：确认文案更短，点击区域仍须覆盖原位置。
+            func clickQuit() throws { try OffscreenPopover.click(NSPoint(x: 262, y: view.bounds.maxY - 18.5), in: view) }
+
+            try clickQuit()
+            XCTAssertTrue(model.isConfirmingQuit)
+            XCTAssertEqual(quits, 0, "首次点击只进入待确认")
+            try clickQuit()
+            XCTAssertEqual(quits, 1)
+            XCTAssertFalse(model.isConfirmingQuit)
+
+            // 面板收起立即复位，重新打开后仍需两次。
+            try clickQuit()
+            model.visible = false
+            XCTAssertFalse(model.isConfirmingQuit)
+            model.visible = true
+            try clickQuit()
+            XCTAssertEqual(quits, 1)
+            XCTAssertTrue(model.isConfirmingQuit)
+
+            // 未满 3 秒保持，超过后自动复位；上一轮已取消的计时不会提前触发。
+            guard expanded else { continue }
+            pump(2.5)
+            XCTAssertTrue(model.isConfirmingQuit)
+            pump(0.9)
+            XCTAssertFalse(model.isConfirmingQuit)
+            try clickQuit()
+            XCTAssertEqual(quits, 1, "超时后重新计为首次点击")
+            XCTAssertTrue(model.isConfirmingQuit)
+        }
+    }
+
     /// 在 2x 离屏位图上取一行中线，返回给定横向搜索区间内首末个异于卡片底色的位置（pt）。
     /// `contentX` 是内容区在视图中的横向偏移，搜索区间与返回值都相对内容区。
     private func controlEdges(
@@ -147,17 +228,17 @@ final class PopoverLayoutTests: XCTestCase {
     }
 
     func testAllSettingsRowsShareColumnEdges() throws {
-        // 设置卡自下而上：软件更新（外底边距 10 + 卡片内边距 8 + 控件半高 11 = 29pt）、登录时启动（57pt）、菜单栏（85pt）。
+        // 设置卡自下而上：底栏区 46pt（外底边距 10 + 底栏 17 + 分隔线 1 + 间距 9 × 2），软件更新（46 + 卡片内边距 8 + 控件半高 11 = 65pt）、登录时启动（93pt）、菜单栏（121pt）。
         let (view, _) = hostWithModel(expanded: true)
         XCTAssertTrue(view.isFlipped)
         let bottom = view.bounds.maxY
-        let display = try controlEdges(in: view, rowMidY: bottom - 85)
+        let display = try controlEdges(in: view, rowMidY: bottom - 121)
         XCTAssertEqual(display.left, 84, accuracy: 0.5, "菜单栏 左缘")
         XCTAssertEqual(display.right, 334, accuracy: 0.5, "菜单栏 右缘")
-        let login = try controlEdges(in: view, rowMidY: bottom - 57, scanX: 36..<680)
+        let login = try controlEdges(in: view, rowMidY: bottom - 93, scanX: 36..<680)
         XCTAssertEqual(login.left, 24, accuracy: 1, "登录时启动 复选框左缘")
         XCTAssertEqual(login.right, 334, accuracy: 0.5, "应用快捷键… 按钮右缘")
-        let idleUpdateEdges = try controlEdges(in: view, rowMidY: bottom - 29)
+        let idleUpdateEdges = try controlEdges(in: view, rowMidY: bottom - 65)
         XCTAssertEqual(idleUpdateEdges.left, 84, accuracy: 1.5, "软件更新(空闲) 左缘")
         XCTAssertEqual(idleUpdateEdges.right, 334, accuracy: 0.5, "软件更新(空闲) 按钮右缘")
 
@@ -172,7 +253,7 @@ final class PopoverLayoutTests: XCTestCase {
         availView.frame = NSRect(origin: .zero, size: availView.fittingSize)
         availView.layoutSubtreeIfNeeded()
         try OffscreenPopover.scrollToBottom(availView, naturalHeight: model.measuredContentHeight)
-        let availUpdateEdges = try controlEdges(in: availView, rowMidY: availView.bounds.maxY - 29)
+        let availUpdateEdges = try controlEdges(in: availView, rowMidY: availView.bounds.maxY - 65)
         XCTAssertEqual(availUpdateEdges.left, 84, accuracy: 1.5, "软件更新(可更新) 按钮左缘")
         XCTAssertGreaterThanOrEqual(availUpdateEdges.right, 331, "软件更新(可更新) 文本右缘")
         XCTAssertLessThanOrEqual(availUpdateEdges.right, 334.5, "软件更新(可更新) 不超出右列")
@@ -184,7 +265,7 @@ final class PopoverLayoutTests: XCTestCase {
         fallbackView.frame = NSRect(origin: .zero, size: fallbackView.fittingSize)
         fallbackView.layoutSubtreeIfNeeded()
         try OffscreenPopover.scrollToBottom(fallbackView, naturalHeight: fallbackModel.measuredContentHeight)
-        let fallbackUpdateEdges = try controlEdges(in: fallbackView, rowMidY: fallbackView.bounds.maxY - 29)
+        let fallbackUpdateEdges = try controlEdges(in: fallbackView, rowMidY: fallbackView.bounds.maxY - 65)
         XCTAssertEqual(fallbackUpdateEdges.right, 334, accuracy: 0.5, "软件更新(下载页回退) 按钮右缘")
     }
 
@@ -230,11 +311,11 @@ final class PopoverLayoutTests: XCTestCase {
             // 常驻滚动条把滚动视图撑宽，内容区随之左移；坐标一律相对内容区。
             let contentX = document.convert(document.bounds, to: view).minX
             let clipFrame = clip.convert(clip.bounds, to: view)
-            let display = try controlEdges(in: view, rowMidY: view.bounds.maxY - 85, contentX: contentX)
+            let display = try controlEdges(in: view, rowMidY: view.bounds.maxY - 121, contentX: contentX)
             XCTAssertEqual(display.left, 84, accuracy: 0.5, "\(label) 菜单栏 左缘")
             XCTAssertEqual(display.right, 334, accuracy: 0.5, "\(label) 菜单栏 右缘")
             // 最底行左侧是文字，左缘随字形变化，这里只核对按钮右缘，同时证明底行已滚入可视区。
-            let updateRow = try controlEdges(in: view, rowMidY: view.bounds.maxY - 29, contentX: contentX)
+            let updateRow = try controlEdges(in: view, rowMidY: view.bounds.maxY - 65, contentX: contentX)
             XCTAssertEqual(updateRow.right, 334, accuracy: 0.5, "\(label) 软件更新 按钮右缘")
             XCTAssertGreaterThanOrEqual(contentX + 24, 0, "\(label) 标签左侧不被裁切")
             XCTAssertLessThanOrEqual(contentX + 334, min(clipFrame.maxX, view.bounds.maxX), "\(label) 控件不被滚动条遮住")
@@ -242,8 +323,8 @@ final class PopoverLayoutTests: XCTestCase {
     }
 
     func testAppVersionIgnoresExternalHostBundleAndReadsOfficialBundle() throws {
-        // Under xctest host, PopoverView.appVersion falls back to official 0.2.6 instead of xctest 16.0
-        XCTAssertEqual(PopoverView.appVersion, "0.2.6")
+        // Under xctest host, PopoverView.appVersion falls back to official 0.2.7 instead of xctest 16.0
+        XCTAssertEqual(PopoverView.appVersion, "0.2.7")
 
         let fm = FileManager.default
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("nanoparrot-ver-\(UUID().uuidString)", isDirectory: true)
@@ -264,8 +345,8 @@ final class PopoverLayoutTests: XCTestCase {
             return try XCTUnwrap(Bundle(url: appURL))
         }
 
-        XCTAssertEqual(PopoverView.appVersion(bundle: try makeBundle(name: "Ext2.app", id: "com.example.host", short: "16.0")), "0.2.6")
-        XCTAssertEqual(PopoverView.appVersion(bundle: try makeBundle(name: "Ext3.app", id: "com.example.host", short: "16.0.1")), "0.2.6")
+        XCTAssertEqual(PopoverView.appVersion(bundle: try makeBundle(name: "Ext2.app", id: "com.example.host", short: "16.0")), "0.2.7")
+        XCTAssertEqual(PopoverView.appVersion(bundle: try makeBundle(name: "Ext3.app", id: "com.example.host", short: "16.0.1")), "0.2.7")
         XCTAssertEqual(PopoverView.appVersion(bundle: try makeBundle(name: "Official.app", id: SelfUpdater.expectedBundleIdentifier, short: "0.2.2")), "0.2.2")
         XCTAssertEqual(PopoverView.appVersion(bundle: try makeBundle(name: "OfficialPre.app", id: SelfUpdater.expectedBundleIdentifier, short: "0.2.2", display: "0.2.2-beta.1")), "0.2.2-beta.1")
     }
@@ -333,9 +414,9 @@ final class PopoverLayoutTests: XCTestCase {
         let view = controller.view
         let window = try XCTUnwrap(view.window)
 
-        // 「软件更新」行中线距底边 29pt；「重试」贴右缘 334pt，「下载页」紧邻其左。
+        // 「软件更新」行中线距底边 65pt；「重试」贴右缘 334pt，「下载页」紧邻其左。
         func click(x: CGFloat) throws {
-            let target = NSPoint(x: x, y: view.bounds.maxY - 29)
+            let target = NSPoint(x: x, y: view.bounds.maxY - 65)
             // macOS 14/15 的带边框按钮是真实 NSButton，合成 mouseDown 会进入跟踪循环一直等待 mouseUp，故直接触发。
             func nativeButton(_ node: NSView) -> NSButton? {
                 if let button = node as? NSButton, button.convert(button.bounds, to: view).contains(target) { return button }

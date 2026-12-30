@@ -712,6 +712,41 @@ final class ThreeLayerTests: XCTestCase {
         XCTAssertTrue(points(.hour, [(0, nil)]).isEmpty)
     }
 
+    func testLossBarsTakeWorstVisibleSitePerBucket() {
+        let end = Date(timeIntervalSince1970: 1_800_000_000)
+        let start = end.addingTimeInterval(-900)
+        func bucket(_ index: Int, _ loss: Double, samples: Int = 1) -> Bucket {
+            Bucket(date: start.addingTimeInterval(Double(index) * 15), average: loss < 100 ? 20 : nil, maximum: nil,
+                   loss: loss, samples: samples, responses: loss < 100 ? 1 : 0)
+        }
+        func bars(_ series: [Bucket]...) -> [LossBar] { LossBar.bars(from: series, window: .quarter, end: end) }
+
+        XCTAssertTrue(bars((0..<60).map { bucket($0, 0) }, []).isEmpty, "零丢包")
+        XCTAssertTrue(bars([bucket(5, 100, samples: 0)]).isEmpty, "没有采样")
+
+        let mixed = bars([bucket(3, 25), bucket(4, 0), bucket(10, 100)], [bucket(3, 60), bucket(4, 0)])
+        XCTAssertEqual(mixed.map(\.loss), [60, 100], "同一时间格取最大值，缺桶不补")
+        XCTAssertEqual(mixed.map(\.start), [45, 150].map { start.addingTimeInterval($0) })
+        XCTAssertEqual(mixed.map(\.end), [60, 165].map { start.addingTimeInterval($0) }, "稀疏时宽度仍只有一格")
+
+        // 各时间窗全程断网：首尾贴齐窗口、相邻柱子不重叠；恰在截止时刻的采样归入最后一格。
+        for window in HistoryWindow.allCases {
+            let span = Double(window.rawValue), step = Double(window.step)
+            let left = end.addingTimeInterval(-span)
+            let count = Int((span / step).rounded(.up))
+            let full = LossBar.bars(from: [(0...count).map {
+                Bucket(date: left.addingTimeInterval(Double($0) * step), average: nil, maximum: nil, loss: 100, samples: 1, responses: 0)
+            }], window: window, end: end)
+            XCTAssertEqual(full.count, count, window.name)
+            XCTAssertEqual(full.first?.start, left, window.name)
+            XCTAssertEqual(full.last?.end, end, window.name)
+            for (previous, next) in zip(full, full.dropFirst()) {
+                XCTAssertLessThan(previous.start, previous.end)
+                XCTAssertLessThanOrEqual(previous.end, next.start)
+            }
+        }
+    }
+
     /// 无网关或整层限流时没有任何落库，时间窗与统计仍须推进；弹窗隐藏时不查询。
     @MainActor
     func testChartAdvancesWithoutNewRecords() async throws {
