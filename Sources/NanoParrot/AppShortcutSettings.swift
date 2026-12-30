@@ -103,6 +103,7 @@ struct AppShortcutSettingsSection: View {
         let isFiltering = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let rows = ShortcutRow.rows(shortcuts: manager.shortcuts, apps: apps ?? [], query: query)
         return VStack(alignment: .leading, spacing: 8) {
+            yieldToggle
             BoxedField(prompt: "搜索应用（支持中英文名称或 Bundle ID）…", text: $query, clearable: true)
                 .focused($searching)
             if isFiltering {
@@ -124,6 +125,17 @@ struct AppShortcutSettingsSection: View {
         .onChange(of: searching) { if searching { recorder.cancel() } }
         .onChange(of: query) { recorder.cancel() }
         .onDisappear { recorder.cancel() }
+    }
+
+    private var yieldToggle: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Toggle("屏幕共享与远程桌面前台时自动暂停快捷键", isOn: Binding(
+                get: { manager.yieldInRemoteDesktop }, set: manager.setYieldInRemoteDesktop
+            ))
+            Text("切到屏幕共享、远程桌面或虚拟机窗口时把快捷键让给远端系统，切回其他应用自动恢复")
+                .font(.caption).foregroundStyle(Palette.secondaryText.color)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private func list(_ rows: [ShortcutRow], empty: String) -> some View {

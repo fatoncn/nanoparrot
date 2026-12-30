@@ -24,11 +24,14 @@ final class SettingsWindowTests: XCTestCase {
         return UserDefaults(suiteName: suite)!
     }
 
+    /// 不读取真实前台应用。
+    private let localFront = FrontmostAppSource(center: NotificationCenter(), current: { "com.fatoncn.nanoparrot" })
+
     private func makeController(
         _ model: Monitor, shortcuts: AppShortcutManager? = nil, activate: @escaping () -> Void = {}
     ) -> SettingsWindowController {
         let controller = SettingsWindowController(
-            model: model, shortcuts: shortcuts ?? AppShortcutManager(defaults: model.defaults), activate: activate
+            model: model, shortcuts: shortcuts ?? AppShortcutManager(defaults: model.defaults, frontmost: localFront), activate: activate
         )
         controller.window.alphaValue = 0
         controller.window.setFrameOrigin(NSPoint(x: -4000, y: -4000))
@@ -240,10 +243,15 @@ final class SettingsWindowTests: XCTestCase {
         func unregister(_ ref: EventHotKeyRef) { active.remove(UInt32(UInt(bitPattern: ref))) }
     }
 
-    private func recordingFixture() -> (SettingsWindowController, AppShortcutManager, FakeBackend) {
+    private func recordingFixture(
+        front: FrontmostAppSource? = nil
+    ) -> (SettingsWindowController, AppShortcutManager, FakeBackend) {
         let backend = FakeBackend()
         let model = Monitor(defaults: makeDefaults(), gatewayProber: .stub)
-        let shortcuts = AppShortcutManager(defaults: model.defaults, hotKeys: AppHotKeys(backend: backend))
+        let shortcuts = AppShortcutManager(
+            defaults: model.defaults, hotKeys: AppHotKeys(backend: backend), frontmost: front ?? localFront
+        )
+        shortcuts.start()
         for (name, key) in [("A", UInt32(0)), ("B", 11)] {
             XCTAssertNil(shortcuts.save(AppShortcut(
                 bundleID: "com.example.\(name)", displayName: name, keyCode: key, modifiers: [.control, .option]
@@ -294,27 +302,66 @@ final class SettingsWindowTests: XCTestCase {
         XCTAssertEqual(shortcuts.shortcuts.map(\.label), ["⌃⌥E", "⌃⌥B"])
     }
 
+    private func click(x: CGFloat, fromTop y: CGFloat, in window: NSWindow) throws {
+        let root = try XCTUnwrap(window.contentView)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(
+                with: type, location: NSPoint(x: x, y: root.bounds.height - y), modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+            )))
+        }
+        pump()
+    }
+
+    /// 开关默认选中；点击后写入偏好，并让远程桌面在前台时的热键随之恢复或挂起。
+    func testYieldSwitchIsOnByDefaultAndTogglesHotKeys() throws {
+        let front = FrontmostAppSource(center: NotificationCenter(), current: { "com.apple.ScreenSharing" })
+        let (controller, shortcuts, backend) = recordingFixture(front: front)
+        let window = controller.window
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: try XCTUnwrap(suites.last)))
+        // 只在快捷键页内查找：部分系统版本里，隐藏的站点页的按钮也是 `NSButton`。
+        let page = try XCTUnwrap(try searchField(controller).enclosingScrollView?.documentView)
+        func checkboxes(_ view: NSView) -> [NSButton] {
+            (view as? NSButton).map { [$0] } ?? view.subviews.flatMap(checkboxes)
+        }
+        let checkbox = try XCTUnwrap(checkboxes(page).first)
+        XCTAssertEqual(checkboxes(page).count, 1)
+        XCTAssertEqual(checkbox.state, .on)
+        XCTAssertTrue(backend.active.isEmpty, "挂起期间只保存")
+        XCTAssertEqual(shortcuts.shortcuts.count, 2)
+
+        // 分别点方框和文字。
+        for (x, enabled) in [(35.0, false), (200.0, true)] {
+            try click(x: x, fromTop: 83, in: window)
+            XCTAssertEqual(checkbox.state, enabled ? .on : .off)
+            XCTAssertEqual(shortcuts.yieldInRemoteDesktop, enabled)
+            XCTAssertEqual(defaults.object(forKey: AppShortcutManager.yieldDefaultsKey) as? Bool, enabled)
+            XCTAssertEqual(backend.active.count, enabled ? 0 : 2)
+        }
+
+        // 常驻滚动条占宽时，内容仍不超出可视宽度。
+        let scroll = try XCTUnwrap(checkbox.enclosingScrollView)
+        let document = try XCTUnwrap(scroll.documentView)
+        let clip = scroll.contentView
+        XCTAssertLessThanOrEqual(document.frame.width, clip.bounds.width + 0.5, "不出现横向滚动")
+        for view in [checkbox, try searchField(controller)] as [NSView] {
+            let frame = view.convert(view.bounds, to: clip)
+            XCTAssertGreaterThanOrEqual(frame.minX, clip.bounds.minX)
+            XCTAssertLessThanOrEqual(frame.maxX, clip.bounds.maxX)
+        }
+    }
+
     /// 搜索框有焦点时点胶囊进入录制，随后再点搜索框即退出；再次点击胶囊同样退出。
     func testClickingChipAndSearchFieldTogglesRecording() throws {
         let (controller, shortcuts, backend) = recordingFixture()
         let window = controller.window
-        let root = try XCTUnwrap(window.contentView)
-        func click(x: CGFloat, fromTop y: CGFloat) throws {
-            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-                window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(
-                    with: type, location: NSPoint(x: x, y: root.bounds.height - y), modifierFlags: [],
-                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                    context: nil, eventNumber: 1, clickCount: 1, pressure: 1
-                )))
-            }
-            pump()
-        }
         let recorder = shortcuts.recorder
         let first = shortcuts.shortcuts[0].id.uuidString
         XCTAssertTrue(window.makeFirstResponder(try searchField(controller)))
         pump()
-        // 首个已绑定行中线距顶 115pt，胶囊在右侧「删除」之前。
-        try click(x: 460, fromTop: 115)
+        // 首个已绑定行中线距顶 153pt，胶囊在右侧「删除」之前。
+        try click(x: 460, fromTop: 153, in: window)
         XCTAssertEqual(recorder.target, first)
         XCTAssertTrue(backend.active.isEmpty)
         XCTAssertFalse(window.firstResponder is NSTextView, "搜索框应已失焦")
@@ -323,10 +370,10 @@ final class SettingsWindowTests: XCTestCase {
         XCTAssertNil(recorder.target)
         XCTAssertEqual(backend.active.count, 2)
 
-        try click(x: 460, fromTop: 115)
+        try click(x: 460, fromTop: 153, in: window)
         XCTAssertEqual(recorder.target, first)
         // 录制中的胶囊变宽，右缘不变。
-        try click(x: 460, fromTop: 115)
+        try click(x: 460, fromTop: 153, in: window)
         XCTAssertNil(recorder.target)
         XCTAssertEqual(backend.active.count, 2)
     }
@@ -443,7 +490,7 @@ final class SettingsWindowTests: XCTestCase {
         defaults.set("proxy.example.org", forKey: "proxyHost")
         defaults.set("8080", forKey: "proxyPort")
         let view = NSHostingView(rootView: SettingsWindowView(
-            model: Monitor(defaults: defaults, gatewayProber: .stub), shortcuts: AppShortcutManager(defaults: defaults),
+            model: Monitor(defaults: defaults, gatewayProber: .stub), shortcuts: AppShortcutManager(defaults: defaults, frontmost: localFront),
             navigation: SettingsNavigation(), initialEditorMode: .editing("cn-direct")
         ).frame(height: 560))
         view.frame = NSRect(origin: .zero, size: view.fittingSize)

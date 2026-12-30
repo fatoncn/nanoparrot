@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import Combine
 import SwiftUI
 import XCTest
 @testable import NanoParrot
@@ -92,6 +93,29 @@ final class AppShortcutTests: XCTestCase {
         func finish(_ error: Error? = nil) { pending.removeFirst()(error) }
     }
 
+    /// 私有通知中心加固定的当前值，不读取真实前台应用。
+    @MainActor
+    private final class FakeFrontmost {
+        private(set) var bundleID: String?
+        let center = NotificationCenter()
+
+        init(_ bundleID: String? = "com.apple.finder") { self.bundleID = bundleID }
+
+        var source: FrontmostAppSource { FrontmostAppSource(center: center, current: { self.bundleID }) }
+
+        /// 只改当前值，不发通知。
+        func setSilently(_ bundleID: String?) { self.bundleID = bundleID }
+
+        func activate(_ bundleID: String?) {
+            self.bundleID = bundleID
+            center.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        }
+    }
+
+    private final class FakeRunningApp: NSRunningApplication, @unchecked Sendable {
+        override var bundleIdentifier: String? { "com.apple.ScreenSharing" }
+    }
+
     private var suites: [String] = []
 
     override func tearDown() async throws {
@@ -114,11 +138,13 @@ final class AppShortcutTests: XCTestCase {
         )
     }
 
-    private func manager(_ defaults: UserDefaults, _ backend: FakeBackend, _ workspace: FakeWorkspace? = nil) -> AppShortcutManager {
+    private func manager(
+        _ defaults: UserDefaults, _ backend: FakeBackend, _ workspace: FakeWorkspace? = nil, front: FakeFrontmost? = nil
+    ) -> AppShortcutManager {
         let workspace = workspace ?? FakeWorkspace()
         return AppShortcutManager(
             defaults: defaults, hotKeys: AppHotKeys(backend: backend),
-            switcher: AppSwitcher(workspace: workspace)
+            switcher: AppSwitcher(workspace: workspace), frontmost: (front ?? FakeFrontmost()).source
         )
     }
 
@@ -159,6 +185,7 @@ final class AppShortcutTests: XCTestCase {
 
         let backend = FakeBackend()
         let manager = manager(makeDefaults(), backend)
+        manager.start()
         XCTAssertNotNil(manager.save(shortcut(modifiers: [.shift])))
         XCTAssertTrue(manager.shortcuts.isEmpty)
         XCTAssertEqual(backend.installs, 0)
@@ -202,6 +229,7 @@ final class AppShortcutTests: XCTestCase {
     func testEditRegistersNewKeyBeforeReleasingOldOne() {
         let backend = FakeBackend()
         let manager = manager(makeDefaults(), backend)
+        manager.start()
         var edited = shortcut(key: kVK_ANSI_E)
         XCTAssertNil(manager.save(edited))
         edited.keyCode = UInt32(kVK_ANSI_R)
@@ -216,6 +244,7 @@ final class AppShortcutTests: XCTestCase {
         let workspace = FakeWorkspace()
         let defaults = makeDefaults()
         let manager = manager(defaults, backend, workspace)
+        manager.start()
         let original = shortcut(key: kVK_ANSI_E)
         let other = shortcut("Other", key: kVK_ANSI_O)
         XCTAssertNil(manager.save(original))
@@ -238,6 +267,7 @@ final class AppShortcutTests: XCTestCase {
         let workspace = FakeWorkspace()
         workspace.bundles["/Apps/Other.app"] = "com.example.other"
         let manager = manager(makeDefaults(), backend, workspace)
+        manager.start()
         var item = shortcut()
         XCTAssertNil(manager.save(item))
         item.bundleID = "com.example.other"
@@ -251,6 +281,7 @@ final class AppShortcutTests: XCTestCase {
     func testDuplicateAndSystemFailuresAreReported() {
         let backend = FakeBackend()
         let manager = manager(makeDefaults(), backend)
+        manager.start()
         XCTAssertNil(manager.save(shortcut()))
         XCTAssertEqual(manager.save(shortcut("Other")), "⌃⌥E 已用于「Target」")
         XCTAssertEqual(backend.log.count, 1, "本地重复不应触达系统注册")
@@ -277,6 +308,7 @@ final class AppShortcutTests: XCTestCase {
     func testSuccessStatusWithoutReferenceIsNotTreatedAsRegistered() {
         let backend = FakeBackend()
         let manager = manager(makeDefaults(), backend)
+        manager.start()
         let item = shortcut()
         backend.failures = [item.combo: noErr]
         XCTAssertEqual(manager.save(item), "⌃⌥E 注册失败（OSStatus \(paramErr)）")
@@ -346,6 +378,267 @@ final class AppShortcutTests: XCTestCase {
         XCTAssertNil(released, "handler 移除后上下文必须释放")
     }
 
+    // MARK: - 远程桌面让路
+
+    private let screenSharing = "com.apple.ScreenSharing"
+
+    /// 两个已注册的快捷键；预先写入配置，再由 `start()` 注册。
+    private func yieldFixture(
+        front: FakeFrontmost
+    ) -> (manager: AppShortcutManager, backend: FakeBackend, defaults: UserDefaults, items: [AppShortcut]) {
+        let defaults = makeDefaults()
+        let items = [shortcut(), shortcut("Other", key: kVK_ANSI_O)]
+        let seed = manager(defaults, FakeBackend())
+        items.forEach { XCTAssertNil(seed.save($0)) }
+        let backend = FakeBackend()
+        let manager = manager(defaults, backend, front: front)
+        manager.start()
+        return (manager, backend, defaults, items)
+    }
+
+    private func assertActive(
+        _ backend: FakeBackend, _ items: [AppShortcut], _ message: String = "", file: StaticString = #filePath, line: UInt = #line
+    ) {
+        XCTAssertEqual(
+            backend.active.values.map(\.keyCode).sorted(), items.map(\.keyCode).sorted(), message, file: file, line: line
+        )
+    }
+
+    func testRemoteDesktopBundleIDsMatchExactlyIgnoringCase() {
+        for id in [
+            "com.apple.ScreenSharing", "com.apple.screensharing", "COM.APPLE.SCREENSHARING", "com.apple.RemoteDesktop",
+            "com.microsoft.rdc.macos", "com.rustdesk.rustdesk", "com.carriez.RustDesk", "tv.parsec.www", "com.parsec.www",
+            "com.moonlight-stream.Moonlight", "com.realvnc.vncviewer", "com.edovia.screens5.mac", "com.edovia.screens4.mac",
+            "com.edovia.screens.mac", "com.teamviewer.TeamViewer", "com.philandro.anydesk", "com.jumpdesktop.mac",
+            "com.p5sys.jump.mac.viewer.web", "com.teradici.pcoipclient", "com.vmware.horizon", "com.omnissa.horizon.client.mac",
+            "com.citrix.XenAppViewer", "com.nomachine.nxdock", "com.parallels.desktop.console", "com.vmware.fusion",
+            "com.utmapp.UTM", "org.virtualbox.app.VirtualBoxVM"
+        ] { XCTAssertTrue(RemoteDesktopApps.contains(id), id) }
+        for id in [nil, "", "com.apple.finder", "com.fatoncn.nanoparrot", "com.apple.ScreenSharing.helper", "apple.screensharing"] {
+            XCTAssertFalse(RemoteDesktopApps.contains(id), id ?? "nil")
+        }
+    }
+
+    /// 各发行版实际使用的 ID：App Store 版 Jump Desktop、Screens 5、NoMachine 会话窗口、Parallels 独立虚拟机进程。
+    func testShippingVariantBundleIDsAreRecognized() {
+        for id in [
+            "com.p5sys.jump.mac.viewer", "com.edovia.screens.5", "com.nomachine.nxplayer", "com.parallels.vm",
+            "com.p5sys.Jump.Mac.Viewer", "com.edovia.Screens.5", "com.nomachine.NXPlayer", "com.Parallels.VM"
+        ] { XCTAssertTrue(RemoteDesktopApps.contains(id), id) }
+    }
+
+    func testRemoteDesktopInFrontReleasesKeysAndLeavingRestoresThem() {
+        let front = FakeFrontmost()
+        let (manager, backend, _, items) = yieldFixture(front: front)
+        assertActive(backend, items)
+        let remotes = [screenSharing, "COM.APPLE.screensharing", "com.microsoft.rdc.macos", "com.parallels.desktop.console"]
+        for (index, remote) in remotes.enumerated() {
+            front.activate(remote)
+            assertActive(backend, [], remote)
+            XCTAssertEqual(backend.removals, index + 1, "没有快捷键时连 handler 一起移除")
+            XCTAssertFalse(backend.press(items[0].combo))
+            let local = index.isMultiple(of: 2) ? "com.apple.finder" : "com.fatoncn.nanoparrot"
+            front.activate(local)
+            assertActive(backend, items, local)
+        }
+        XCTAssertEqual(manager.shortcuts, items)
+        XCTAssertEqual(manager.shortcuts.map(\.appURLPath), ["/Apps/Target.app", "/Apps/Other.app"], "应用路径完整保留")
+
+        let count = backend.log.count
+        front.activate("com.apple.Safari")
+        front.activate(nil)
+        XCTAssertEqual(backend.log.count, count, "普通应用之间切换不重新注册")
+        front.activate(screenSharing)
+        let suspended = backend.log.count
+        front.activate("com.vmware.fusion")
+        XCTAssertEqual(backend.log.count, suspended, "两个远程应用之间切换保持挂起")
+    }
+
+    func testRestoredKeyStillOpensTheSavedCopy() {
+        let front = FakeFrontmost()
+        let backend = FakeBackend()
+        let workspace = FakeWorkspace()
+        let manager = manager(makeDefaults(), backend, workspace, front: front)
+        manager.start()
+        let item = shortcut()
+        XCTAssertNil(manager.save(item))
+        front.activate(screenSharing)
+        front.activate("com.apple.finder")
+        XCTAssertTrue(backend.press(item.combo))
+        XCTAssertEqual(workspace.calls, ["open /Apps/Target.app"])
+    }
+
+    func testStartingWithRemoteDesktopInFrontRegistersOnlyAfterLeaving() {
+        let front = FakeFrontmost(screenSharing)
+        let (manager, backend, _, items) = yieldFixture(front: front)
+        XCTAssertTrue(backend.log.isEmpty)
+        XCTAssertEqual(backend.installs, 0)
+        front.activate("com.apple.finder")
+        assertActive(backend, items)
+        XCTAssertTrue(manager.unregistered.isEmpty)
+    }
+
+    /// `start()` 之前与 `stop()` 之后，前台切换都不得注册。
+    func testFrontmostChangesOutsideLifetimeNeverRegister() {
+        let front = FakeFrontmost(screenSharing)
+        let (first, backend, defaults, _) = yieldFixture(front: front)
+        first.stop()
+        front.activate("com.apple.finder")
+        XCTAssertTrue(backend.log.isEmpty)
+
+        let idleFront = FakeFrontmost(screenSharing)
+        let idleBackend = FakeBackend()
+        let idle = manager(defaults, idleBackend, front: idleFront)
+        idleFront.activate("com.apple.finder")
+        XCTAssertTrue(idleBackend.log.isEmpty)
+        XCTAssertEqual(idle.shortcuts.count, 2)
+    }
+
+    /// 保存不等于启动：`start()` 之前、`stop()` 之后保存都只落盘，随后切换前台或结束录制也不注册。
+    func testSavingOutsideLifetimeOnlyPersists() {
+        for stopped in [false, true] {
+            let front = FakeFrontmost()
+            let defaults = makeDefaults()
+            let backend = FakeBackend()
+            let manager = manager(defaults, backend, front: front)
+            if stopped {
+                manager.start()
+                manager.stop()
+            }
+            let items = [shortcut(), shortcut("Other", key: kVK_ANSI_O)]
+            items.forEach { XCTAssertNil(manager.save($0)) }
+            front.activate(screenSharing)
+            front.activate("com.apple.finder")
+            manager.recorder.toggle(row(manager))
+            manager.recorder.cancel()
+            XCTAssertTrue(backend.log.isEmpty, "stopped=\(stopped)")
+            XCTAssertEqual(backend.installs, 0)
+            XCTAssertEqual(self.manager(defaults, FakeBackend()).shortcuts, items, "配置已落盘")
+            manager.start()
+            assertActive(backend, items, "启动后才注册")
+        }
+    }
+
+    func testYieldSwitchDefaultsOnAppliesImmediatelyAndPersists() {
+        let front = FakeFrontmost()
+        let (manager, backend, defaults, items) = yieldFixture(front: front)
+        XCTAssertNil(defaults.object(forKey: AppShortcutManager.yieldDefaultsKey), "老用户没有写过该键")
+        XCTAssertTrue(manager.yieldInRemoteDesktop)
+        front.activate(screenSharing)
+        assertActive(backend, [])
+        manager.setYieldInRemoteDesktop(false)
+        assertActive(backend, items, "关闭后立即恢复")
+        XCTAssertFalse(self.manager(defaults, FakeBackend()).yieldInRemoteDesktop, "重建后保留")
+        manager.setYieldInRemoteDesktop(true)
+        assertActive(backend, [], "重新开启后立即挂起")
+        XCTAssertTrue(self.manager(defaults, FakeBackend()).yieldInRemoteDesktop)
+
+        manager.setYieldInRemoteDesktop(false)
+        front.activate("com.apple.finder")
+        front.activate(screenSharing)
+        assertActive(backend, items, "关闭时切到远程桌面不挂起")
+    }
+
+    /// 录制与远程桌面两个原因交错：任一仍成立就保持挂起。
+    func testRecordingAndRemoteDesktopReasonsDoNotOverrideEachOther() {
+        let front = FakeFrontmost()
+        let (manager, backend, _, items) = yieldFixture(front: front)
+        let recorder = manager.recorder
+        recorder.toggle(row(manager))
+        front.activate(screenSharing)
+        recorder.cancel()
+        XCTAssertNil(recorder.target)
+        assertActive(backend, [], "录制结束但远程桌面仍在前台")
+        front.activate("com.apple.finder")
+        assertActive(backend, items)
+
+        front.activate(screenSharing)
+        recorder.toggle(row(manager))
+        front.activate("com.fatoncn.nanoparrot")
+        assertActive(backend, [], "离开远程桌面但仍在录制")
+        manager.setYieldInRemoteDesktop(false)
+        assertActive(backend, [], "关闭开关不影响录制挂起")
+        recorder.cancel()
+        assertActive(backend, items)
+    }
+
+    func testEditsWhileYieldingAreSavedButRegisteredOnlyAfterLeaving() {
+        let front = FakeFrontmost()
+        let (manager, backend, defaults, items) = yieldFixture(front: front)
+        front.activate(screenSharing)
+        let count = backend.log.count
+        func assertStored(_ expected: [AppShortcut], _ step: String) {
+            XCTAssertEqual(manager.shortcuts, expected, step)
+            XCTAssertEqual(self.manager(defaults, FakeBackend()).shortcuts, expected, step)
+            XCTAssertEqual(backend.log.count, count, "\(step)：不得触达系统注册")
+        }
+        let added = shortcut("Added", key: kVK_ANSI_N)
+        XCTAssertNil(manager.save(added))
+        assertStored(items + [added], "新增")
+        manager.recorder.toggle(row(manager))
+        manager.recorder.handle(.record(keyCode: UInt32(kVK_F5), modifiers: [.option]))
+        var edited = items[0]
+        (edited.keyCode, edited.modifiers) = (UInt32(kVK_F5), [.option])
+        assertStored([edited, items[1], added], "录制改键")
+        manager.delete(items[1].id)
+        assertStored([edited, added], "删除")
+        XCTAssertNotNil(manager.save(shortcut("Clash", key: kVK_ANSI_N)), "重复组合照常拒绝")
+
+        backend.failures = [added.combo: OSStatus(eventHotKeyExistsErr)]
+        front.activate("com.apple.finder")
+        assertActive(backend, [edited])
+        XCTAssertEqual(manager.unregistered, [added.id], "恢复时发现被占用，标出并可重试")
+        backend.failures = [:]
+        manager.retry(added)
+        assertActive(backend, [edited, added])
+    }
+
+    func testFrontmostSourcePrefersNotifiedAppAndStopsWhenReleased() {
+        let front = FakeFrontmost("com.apple.finder")
+        var received: [String?] = []
+        var token: AnyCancellable? = front.source.observe { received.append($0) }
+        XCTAssertNotNil(token)
+        let name = NSWorkspace.didActivateApplicationNotification
+        front.center.post(name: name, object: nil, userInfo: [NSWorkspace.applicationUserInfoKey: FakeRunningApp()])
+        front.center.post(name: name, object: nil)
+        XCTAssertEqual(received, ["com.apple.ScreenSharing", "com.apple.finder"])
+        token = nil
+        front.center.post(name: name, object: nil)
+        XCTAssertEqual(received.count, 2, "释放后不再接收通知")
+    }
+
+    /// 通知从后台线程发出时，仍在主线程更新挂起状态；释放后不再触发。
+    func testBackgroundThreadNotificationIsHandledOnMainThread() async {
+        let front = FakeFrontmost()
+        let (manager, backend, _, items) = yieldFixture(front: front)
+        var threads: [Bool] = []
+        var token: AnyCancellable? = front.source.observe { _ in threads.append(Thread.isMainThread) }
+        XCTAssertNotNil(token)
+        front.setSilently(screenSharing)
+        await postInBackground(front.center)
+        assertActive(backend, [], "后台通知同样触发挂起")
+        front.setSilently("com.apple.finder")
+        await postInBackground(front.center)
+        assertActive(backend, items)
+        XCTAssertEqual(threads, [true, true])
+
+        token = nil
+        await postInBackground(front.center)
+        XCTAssertEqual(threads.count, 2, "释放后不再触发")
+        XCTAssertTrue(manager.unregistered.isEmpty)
+    }
+
+    /// 发送方会等主队列处理完才返回，所以主线程必须让出而不能阻塞。
+    private func postInBackground(_ center: NotificationCenter) async {
+        await withCheckedContinuation { done in
+            DispatchQueue.global().async {
+                XCTAssertFalse(Thread.isMainThread)
+                center.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
+                DispatchQueue.main.async { done.resume() }
+            }
+        }
+    }
+
     // MARK: - 六态切换
 
     func testToggleStates() {
@@ -405,6 +698,7 @@ final class AppShortcutTests: XCTestCase {
         let backend = FakeBackend()
         let workspace = FakeWorkspace()
         let manager = manager(makeDefaults(), backend, workspace)
+        manager.start()
         let item = shortcut()
         XCTAssertNil(manager.save(item))
         XCTAssertTrue(backend.press(item.combo))
@@ -426,6 +720,7 @@ final class AppShortcutTests: XCTestCase {
         let backend = FakeBackend()
         let workspace = FakeWorkspace()
         let manager = manager(makeDefaults(), backend, workspace)
+        manager.start()
         let item = shortcut()
         XCTAssertNil(manager.save(item))
         XCTAssertTrue(backend.press(item.combo))
@@ -549,6 +844,7 @@ final class AppShortcutTests: XCTestCase {
         let workspace = FakeWorkspace()
         let backend = FakeBackend()
         let manager = manager(makeDefaults(), backend, workspace)
+        manager.start()
         let switcher = AppSwitcher(workspace: workspace)
         let item = shortcut()
         XCTAssertNil(manager.save(item))
@@ -686,18 +982,18 @@ final class AppShortcutTests: XCTestCase {
                     XCTAssertGreaterThanOrEqual(ratio, 4.5, "\(name) \(label)")
                 }
             }
-            // 搜索框 10…32，第一行 40…60，第二行 66…86，冲突提示 88 起，添加列表 119 起；单位 pt。
+            // 开关 10…25，两行说明 27…53，搜索框 61…83，第一行 91…111，第二行 117…137，冲突提示 139 起，添加列表 170 起；单位 pt。
             let idle = sampleManager(makeDefaults())
             try check(idle, [
-                ("搜索占位", 18..<200, 14..<28), ("应用名", 34..<70, 43..<57), ("组合键", 262..<288, 44..<56),
-                ("删除", 295..<319, 43..<57), ("重试", 268..<291, 69..<83), ("冲突提示", 12..<200, 89..<100),
-                ("录入入口", 245..<312, 123..<135)
+                ("开关", 28..<250, 11..<24), ("开关说明", 12..<310, 28..<39), ("搜索占位", 18..<200, 65..<79),
+                ("应用名", 34..<70, 94..<108), ("组合键", 262..<288, 95..<107), ("删除", 295..<319, 94..<108),
+                ("重试", 268..<291, 120..<134), ("冲突提示", 12..<200, 140..<151), ("录入入口", 245..<312, 174..<186)
             ])
             let recording = sampleManager(makeDefaults())
             recording.recorder.toggle(ShortcutRow.rows(shortcuts: recording.shortcuts, apps: apps).bound[0])
             defer { recording.recorder.cancel() }
-            try check(recording, [("录制中", 215..<282, 44..<56)])
-            try check(idle, query: "无匹配", [("空态", 100..<230, 62..<82), ("清空按钮", 298..<312, 14..<28)])
+            try check(recording, [("录制中", 215..<282, 95..<107)])
+            try check(idle, query: "无匹配", [("空态", 100..<230, 113..<133), ("清空按钮", 298..<312, 65..<79)])
         }
     }
 
@@ -902,6 +1198,7 @@ final class AppShortcutTests: XCTestCase {
         let defaults = makeDefaults()
         let backend = FakeBackend()
         let manager = manager(defaults, backend)
+        manager.start()
         let items = [shortcut(), shortcut("Other", key: kVK_ANSI_O)]
         items.forEach { XCTAssertNil(manager.save($0)) }
         let recorder = manager.recorder
@@ -941,6 +1238,7 @@ final class AppShortcutTests: XCTestCase {
         let defaults = makeDefaults()
         let backend = FakeBackend()
         let manager = manager(defaults, backend)
+        manager.start()
         XCTAssertNil(manager.save(shortcut()))
         let stored = defaults.data(forKey: AppShortcutManager.defaultsKey)
         manager.recorder.toggle(row(manager))
@@ -967,6 +1265,7 @@ final class AppShortcutTests: XCTestCase {
     func testRecordingConflictsKeepEveryWorkingKey() {
         let backend = FakeBackend()
         let manager = manager(makeDefaults(), backend)
+        manager.start()
         let items = [shortcut(), shortcut("Other", key: kVK_ANSI_O)]
         items.forEach { XCTAssertNil(manager.save($0)) }
         let taken = shortcut(key: kVK_ANSI_R).combo
@@ -989,6 +1288,7 @@ final class AppShortcutTests: XCTestCase {
         let backend = FakeBackend()
         let workspace = FakeWorkspace()
         let manager = manager(defaults, backend, workspace)
+        manager.start()
         let (a, b) = ("/Apps/Target.app", "/Copy/Target.app")
         workspace.bundles[b] = "com.example.target"
         let copies = [a, b].map { AppChoice(bundleID: "com.example.target", path: $0, name: "Target（\($0)）") }
@@ -1028,6 +1328,7 @@ final class AppShortcutTests: XCTestCase {
         let backend = FakeBackend()
         let workspace = FakeWorkspace()
         let manager = manager(makeDefaults(), backend, workspace)
+        manager.start()
         let item = shortcut()
         XCTAssertNil(manager.save(item))
         let paths = ["/One/Target.app", "/Two/Target.app"]
@@ -1052,6 +1353,7 @@ final class AppShortcutTests: XCTestCase {
     func testCancelSwitchRowAndStopAreIdempotent() {
         let backend = FakeBackend()
         let manager = manager(makeDefaults(), backend)
+        manager.start()
         let items = [shortcut(), shortcut("Other", key: kVK_ANSI_O)]
         items.forEach { XCTAssertNil(manager.save($0)) }
         let recorder = manager.recorder
@@ -1085,6 +1387,7 @@ final class AppShortcutTests: XCTestCase {
     func testResumeReportsLostKeysAndClearsRecoveredOnes() {
         let backend = FakeBackend()
         let manager = manager(makeDefaults(), backend)
+        manager.start()
         let item = shortcut()
         XCTAssertNil(manager.save(item))
         manager.recorder.toggle(row(manager))
