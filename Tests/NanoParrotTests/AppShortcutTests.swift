@@ -899,6 +899,34 @@ final class AppShortcutTests: XCTestCase {
         XCTAssertEqual(backend.active.count, 3)
     }
 
+    /// `⌘Z` 与 `⇧⌘Z` 是撤销和重做，录制时拒绝；已保存的旧记录仍可加载并注册。
+    func testUndoAndRedoAreRejectedWhileRecordingButStoredOnesStillLoad() {
+        let defaults = makeDefaults()
+        let backend = FakeBackend()
+        let manager = manager(defaults, backend)
+        XCTAssertNil(manager.save(shortcut()))
+        let stored = defaults.data(forKey: AppShortcutManager.defaultsKey)
+        manager.recorder.toggle(row(manager))
+        for (flags, label) in [(NSEvent.ModifierFlags.command, "⌘Z"), ([.command, .shift], "⇧⌘Z")] {
+            let action = interpret(kVK_ANSI_Z, flags)
+            XCTAssertEqual(action, .reject("\(label) 是系统保留快捷键，请换一个组合"))
+            manager.recorder.handle(action)
+            XCTAssertNotNil(manager.recorder.target, "拒绝后保持录制")
+            XCTAssertEqual(manager.recorder.notice?.text.hasPrefix(label), true)
+        }
+        XCTAssertTrue(backend.active.isEmpty)
+        XCTAssertEqual(defaults.data(forKey: AppShortcutManager.defaultsKey), stored)
+        manager.recorder.cancel()
+        XCTAssertEqual(interpret(kVK_ANSI_Z, [.command, .option]), .record(keyCode: UInt32(kVK_ANSI_Z), modifiers: [.option, .command]))
+
+        let redo = shortcut("Other", key: kVK_ANSI_Z, modifiers: [.shift, .command])
+        XCTAssertNil(manager.save(redo))
+        let restarted = self.manager(defaults, FakeBackend())
+        restarted.start()
+        XCTAssertEqual(restarted.shortcuts.last, redo)
+        XCTAssertTrue(restarted.unregistered.isEmpty)
+    }
+
     func testRecordingConflictsKeepEveryWorkingKey() {
         let backend = FakeBackend()
         let manager = manager(makeDefaults(), backend)

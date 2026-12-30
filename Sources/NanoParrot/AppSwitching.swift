@@ -50,7 +50,8 @@ struct AppShortcut: Codable, Equatable, Identifiable {
         switch Int(keyCode) {
         case kVK_ANSI_Q: return !(modifiers.contains(.control) && modifiers.contains(.option))
         case kVK_ANSI_W, kVK_ANSI_H, kVK_ANSI_M, kVK_Tab, kVK_ANSI_Grave: return !modifiers.contains(.control)
-        case kVK_ANSI_X, kVK_ANSI_C, kVK_ANSI_V, kVK_ANSI_A, kVK_ANSI_Z, kVK_ANSI_Comma, kVK_Space: return modifiers == [.command]
+        case kVK_ANSI_X, kVK_ANSI_C, kVK_ANSI_V, kVK_ANSI_A, kVK_ANSI_Comma, kVK_Space: return modifiers == [.command]
+        case kVK_ANSI_Z: return Set(modifiers).isSubset(of: [.command, .shift])
         default: return false
         }
     }
