@@ -519,8 +519,8 @@ final class PopoverContrastTests: XCTestCase {
     private func isLossBar(_ bitmap: Bitmap, x: CGFloat, level: CGFloat, isDark: Bool) -> Bool {
         let base = rgb(bitmap.rgba(1, 1))
         let bar = over(value(Palette.lossBar, isDark), base)
-        // 图表顶部留白 4pt，绘图区高约 80pt，下方是时间轴。
-        let pixel = rgb(bitmap.rgba(Int(x * CGFloat(bitmap.width)), Int((4 + 80 * (1 - level)) * 2)))
+        // 图表顶部留白 4pt，绘图区高约 78pt，下方是时间轴。
+        let pixel = rgb(bitmap.rgba(Int(x * CGFloat(bitmap.width)), Int((4 + 78 * (1 - level)) * 2)))
         return zip(pixel, bar).allSatisfy { abs($0 - $1) < 0.03 }
     }
 
@@ -562,6 +562,23 @@ final class PopoverContrastTests: XCTestCase {
             }
             XCTAssertGreaterThan(columns(0.15...0.40), 18, "\(scheme.name) 断网段为满高柱")
             XCTAssertEqual(columns(0.55...0.90), 0, "\(scheme.name) 未采样与正常段无柱")
+        }
+    }
+
+    /// 柱高与丢包率成正比：60% 的柱子盖住 42% 高度处，到不了 78% 处。
+    /// 两处都避开 0 / 50% / 100% 网格线，以及落在 53%–67% 的折线。
+    func testPartialLossBarHeightIsProportional() throws {
+        for scheme in Self.schemes {
+            let model = sampleModel(alert: nil)
+            model.series = [(1, 25.0), (3, 60.0)].map { slot, lost in
+                ChartFixture.series(slot: slot, level: 90, end: model.end, loss: { (20..<28).contains($0) ? lost : 0 })
+            }
+            let bitmap = try chartBitmap(model, scheme.appearance)
+            // 第 20–27 格约占整图横向 35%–46%，取其内部。
+            for x in stride(from: 0.37, through: 0.43, by: 0.01) {
+                XCTAssertTrue(isLossBar(bitmap, x: x, level: 0.42, isDark: scheme.isDark), "\(scheme.name) 42% 高度应有红柱 x=\(x)")
+                XCTAssertFalse(isLossBar(bitmap, x: x, level: 0.78, isDark: scheme.isDark), "\(scheme.name) 78% 高度不应有红柱 x=\(x)")
+            }
         }
     }
 
