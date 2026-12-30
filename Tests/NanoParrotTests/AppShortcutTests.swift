@@ -978,6 +978,72 @@ final class AppShortcutTests: XCTestCase {
         }
     }
 
+    /// 同一应用的两份副本：在添加列表里选另一份即原地改指向，不新增记录；失败时原绑定不变。
+    func testRecordingAnotherCopyRetargetsTheSameRecord() throws {
+        let defaults = makeDefaults()
+        let backend = FakeBackend()
+        let workspace = FakeWorkspace()
+        let manager = manager(defaults, backend, workspace)
+        let (a, b) = ("/Apps/Target.app", "/Copy/Target.app")
+        workspace.bundles[b] = "com.example.target"
+        let copies = [a, b].map { AppChoice(bundleID: "com.example.target", path: $0, name: "Target（\($0)）") }
+        let items = [shortcut(), shortcut("Other", key: kVK_ANSI_O)]
+        items.forEach { XCTAssertNil(manager.save($0)) }
+        func rows() -> (bound: [ShortcutRow], unbound: [ShortcutRow]) { ShortcutRow.rows(shortcuts: manager.shortcuts, apps: copies) }
+        func record(_ key: Int) throws {
+            manager.recorder.toggle(try XCTUnwrap(rows().unbound.first))
+            XCTAssertTrue(backend.active.isEmpty)
+            manager.recorder.handle(.record(keyCode: UInt32(key), modifiers: [.control, .option]))
+        }
+        XCTAssertEqual(rows().unbound.map(\.app.path), [b], "已占用的副本只出现一次")
+
+        let stored = defaults.data(forKey: AppShortcutManager.defaultsKey)
+        backend.failures = [shortcut(key: kVK_ANSI_R).combo: OSStatus(eventHotKeyExistsErr)]
+        for key in [kVK_ANSI_O, kVK_ANSI_R] {
+            try record(key)
+            XCTAssertEqual(manager.recorder.notice?.target, b, "提示显示在所点的那一行")
+            XCTAssertEqual(manager.shortcuts, items)
+            XCTAssertEqual(defaults.data(forKey: AppShortcutManager.defaultsKey), stored)
+            XCTAssertEqual(Set(backend.active.values), Set(items.map(\.combo)))
+        }
+
+        try record(kVK_ANSI_E)
+        XCTAssertNil(manager.recorder.notice, "沿用原组合键不与自己冲突")
+        XCTAssertEqual(manager.shortcuts.map(\.id), items.map(\.id))
+        XCTAssertEqual(manager.shortcuts[0].appURLPath, b)
+        XCTAssertEqual(manager.shortcuts[0].displayName, copies[1].name)
+        XCTAssertEqual(rows().unbound.map(\.app.path), [a], "原副本回到添加列表")
+        XCTAssertEqual(Set(backend.active.values), Set(items.map(\.combo)))
+        XCTAssertTrue(backend.press(items[0].combo))
+        XCTAssertEqual(workspace.calls, ["open \(b)"])
+        XCTAssertEqual(self.manager(defaults, FakeBackend()).shortcuts, manager.shortcuts, "已落盘")
+    }
+
+    func testMissingTargetWithTwoCandidatesCanBeReselected() throws {
+        let backend = FakeBackend()
+        let workspace = FakeWorkspace()
+        let manager = manager(makeDefaults(), backend, workspace)
+        let item = shortcut()
+        XCTAssertNil(manager.save(item))
+        let paths = ["/One/Target.app", "/Two/Target.app"]
+        workspace.bundles = Dictionary(uniqueKeysWithValues: paths.map { ($0, item.bundleID) })
+        workspace.installed = paths.map { URL(fileURLWithPath: $0) }
+        XCTAssertTrue(backend.press(item.combo))
+        XCTAssertEqual(manager.issues[item.id], "找不到该应用或有多个副本，请重新选择")
+
+        let apps = paths.map { AppChoice(bundleID: item.bundleID, path: $0, name: $0) }
+        let rows = ShortcutRow.rows(shortcuts: manager.shortcuts, apps: apps)
+        XCTAssertEqual(rows.bound.map(\.name), ["Target"])
+        XCTAssertEqual(rows.unbound.map(\.app.path), paths, "两份候选都可选")
+        manager.recorder.toggle(rows.unbound[1])
+        manager.recorder.handle(.record(keyCode: item.keyCode, modifiers: item.modifiers))
+        XCTAssertEqual(manager.shortcuts.map(\.id), [item.id])
+        XCTAssertEqual(manager.shortcuts[0].appURLPath, paths[1])
+        XCTAssertNil(manager.issues[item.id])
+        XCTAssertTrue(backend.press(item.combo))
+        XCTAssertEqual(workspace.calls, ["open \(paths[1])"])
+    }
+
     func testCancelSwitchRowAndStopAreIdempotent() {
         let backend = FakeBackend()
         let manager = manager(makeDefaults(), backend)

@@ -68,8 +68,9 @@ struct ShortcutRow: Identifiable {
             choice.infoNames.append(shortcut.displayName)
             return ShortcutRow(app: choice, shortcut: shortcut)
         }
-        let used = Set(shortcuts.map(\.bundleID))
-        let unbound = apps.filter { !used.contains($0.bundleID) }.map { ShortcutRow(app: $0) }
+        // 只排除已被占用的那一份，同一应用的其他副本仍可改选。
+        let used = Set(bound.map(\.app.path))
+        let unbound = apps.filter { !used.contains($0.path) }.map { ShortcutRow(app: $0) }
         return (bound.filter { $0.app.matches(query) }, unbound.filter { $0.app.matches(query) })
     }
 

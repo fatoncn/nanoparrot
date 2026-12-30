@@ -186,7 +186,9 @@ final class ShortcutRecorder: ObservableObject {
         guard !isSame else { return }
         onBegin()
         notice = nil
+        // 每个应用只有一条记录：选了另一副本时沿用原记录的 ID，保存成功才改指向。
         draft = row.shortcut ?? AppShortcut(
+            id: manager.shortcuts.first { $0.bundleID == row.app.bundleID }?.id ?? UUID(),
             bundleID: row.app.bundleID, displayName: row.app.name, appURLPath: row.app.path, keyCode: 0, modifiers: []
         )
         target = row.id
