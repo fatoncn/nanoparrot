@@ -228,6 +228,35 @@ final class ThreeLayerTests: XCTestCase {
         return defaults
     }
 
+    /// 输入为 v0.2.5 实际写出的键值，全部写成字面量：不经过生产代码里的 v0.2.5 模板，模板写错时本用例会失败。
+    func testRecordedV025PreferencesDropCloudflare() throws {
+        let defaults = try makeDefaults()
+        defaults.set(#"""
+        [{"routePolicy":"direct","url":"https:\/\/connect.rom.miui.com\/generate_204","isEnabled":true,"storageSlot":1,"name":"大陆","isBuiltIn":true,"id":"cn-direct"},
+        {"routePolicy":"direct","isBuiltIn":true,"isEnabled":true,"url":"https:\/\/detectportal.firefox.com\/success.txt","id":"global-direct","storageSlot":3,"name":"海外"},
+        {"routePolicy":"proxy","isBuiltIn":true,"isEnabled":true,"url":"https:\/\/www.gstatic.com\/generate_204","id":"proxy-exit","storageSlot":2,"name":"Google"},
+        {"routePolicy":"proxy","isBuiltIn":true,"isEnabled":true,"url":"https:\/\/cp.cloudflare.com\/generate_204","id":"proxy-cloudflare","storageSlot":4,"name":"Cloudflare"},
+        {"routePolicy":"proxy","url":"https:\/\/github.githubassets.com\/favicons\/favicon.svg","isEnabled":true,"storageSlot":5,"name":"GitHub","isBuiltIn":true,"id":"proxy-github"}]
+        """#, forKey: "probeSitesJSON")
+        defaults.set(true, forKey: "probeSitesThreeLayerMigrated")
+        defaults.set(["proxy-cloudflare": 4, "proxy-github": 5], forKey: "probeDefaultSiteSlots")
+        defaults.set(6, forKey: "nextProbeSiteSlot")
+
+        XCTAssertTrue(ProbeSiteStore.migrateIfNeeded(defaults: defaults, highestHistorySlot: 5))
+        let sites = ProbeSiteStore.loadSites(defaults: defaults)
+        XCTAssertEqual(sites.map(\.id), ["cn-direct", "global-direct", "proxy-exit", "proxy-github"])
+        XCTAssertEqual(sites.map(\.name), ["大陆", "海外", "Google", "GitHub"])
+        XCTAssertEqual(sites.map(\.url), [
+            "https://connect.rom.miui.com/generate_204", "https://detectportal.firefox.com/success.txt",
+            "https://www.gstatic.com/generate_204", "https://github.githubassets.com/favicons/favicon.svg"
+        ])
+        XCTAssertEqual(sites.map(\.storageSlot), [1, 3, 2, 5])
+        XCTAssertEqual(sites.map(\.routePolicy), [.direct, .direct, .proxy, .proxy])
+        XCTAssertTrue(sites.allSatisfy { $0.isEnabled && $0.isBuiltIn })
+        XCTAssertEqual(defaults.integer(forKey: "nextProbeSiteSlot"), 6)
+        XCTAssertEqual(defaults.dictionary(forKey: "probeDefaultSiteSlots") as? [String: Int], ["proxy-github": 5])
+    }
+
     func testUntouchedV025DefaultsDropCloudflareOnce() throws {
         for (cloudflareSlot, githubSlot) in [(4, 5), (12, 13)] {
             let old = ProbeSite.v025DefaultSites(cloudflareSlot: cloudflareSlot, githubSlot: githubSlot)
