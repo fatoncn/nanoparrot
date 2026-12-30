@@ -63,11 +63,12 @@ final class SettingsWindowTests: XCTestCase {
         XCTAssertTrue(controller.window.canBecomeKey)
         XCTAssertEqual(visibleWhenActivated, [false], "先收起弹窗并激活应用，再前置窗口")
         XCTAssertEqual(controller.navigation.tab, .sites)
-        let content = controller.window.contentView
+        let content = controller.window.contentView?.subviews.first
+        XCTAssertNotNil(content)
 
         model.onOpenSettings?(.shortcuts)
         XCTAssertEqual(controller.navigation.tab, .shortcuts)
-        XCTAssertTrue(controller.window.contentView === content, "已打开时只切页，不重建内容")
+        XCTAssertTrue(controller.window.contentView?.subviews.first === content, "已打开时只切页，不重建内容")
         XCTAssertEqual(NSApp.windows.filter { $0.title == "NanoParrot 设置" && $0.isVisible }.count, 1)
         XCTAssertEqual(controller.window.contentLayoutRect.width, 540, accuracy: 0.5)
     }
@@ -101,6 +102,43 @@ final class SettingsWindowTests: XCTestCase {
         controller.show(.sites)
         pump()
         XCTAssertEqual(fields(controller).count, 2)
+    }
+
+    /// 尺寸限制须在布局稳定后仍然有效：SwiftUI 宿主视图直接当 `contentView` 时会在约 0.4 秒后把它们清掉。
+    func testSizeLimitsSurviveLayoutTabSwitchAndReopen() throws {
+        let controller = makeController(Monitor(defaults: makeDefaults(), gatewayProber: .stub))
+        let window = controller.window
+        func check(_ step: String) throws {
+            pump(0.8)
+            XCTAssertEqual(window.contentMinSize, NSSize(width: 540, height: 320), step)
+            XCTAssertEqual(window.contentMaxSize, NSSize(width: 540, height: 1200), step)
+            for (requested, height) in [(NSSize(width: 300, height: 220), 320.0), (NSSize(width: 900, height: 1500), 1200)] {
+                let frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: requested)).size
+                let allowed = controller.windowWillResize(window, to: frame)
+                XCTAssertEqual(
+                    window.contentRect(forFrameRect: NSRect(origin: .zero, size: allowed)).size,
+                    NSSize(width: 540, height: height), step
+                )
+            }
+            // 内容铺满窗口且不超出，左右两侧都不裁切。
+            window.setContentSize(NSSize(width: 540, height: 400))
+            pump(0.1)
+            let root = try XCTUnwrap(window.contentView)
+            let content = try XCTUnwrap(root.subviews.first)
+            XCTAssertEqual(root.subviews.count, 1, step)
+            XCTAssertEqual(root.bounds.size, NSSize(width: 540, height: 400), step)
+            XCTAssertEqual(content.frame, root.bounds, step)
+        }
+        controller.show(.sites)
+        try check("首次打开")
+        controller.show(.shortcuts)
+        try check("切换页签")
+        window.performClose(nil)
+        pump(0.2)
+        XCTAssertFalse(window.isVisible)
+        XCTAssertEqual(window.contentView?.subviews.count, 0, "关闭后释放内容")
+        controller.show(.sites)
+        try check("关闭后重开")
     }
 
     // MARK: - 编辑快捷键

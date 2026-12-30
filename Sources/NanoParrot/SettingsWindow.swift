@@ -17,6 +17,7 @@ final class SettingsNavigation: ObservableObject {
 @MainActor
 final class SettingsWindowController: NSObject, NSWindowDelegate {
     static let contentSize = NSSize(width: 540, height: 480)
+    private static let heightRange: ClosedRange<CGFloat> = 320...1200
 
     let window: NSWindow
     let navigation = SettingsNavigation()
@@ -34,10 +35,11 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: true
         )
         super.init()
+        window.contentView = NSView(frame: NSRect(origin: .zero, size: Self.contentSize))
         window.title = "NanoParrot 设置"
         window.isReleasedWhenClosed = false
-        window.contentMinSize = NSSize(width: Self.contentSize.width, height: 320)
-        window.contentMaxSize = NSSize(width: Self.contentSize.width, height: 1200)
+        window.contentMinSize = NSSize(width: Self.contentSize.width, height: Self.heightRange.lowerBound)
+        window.contentMaxSize = NSSize(width: Self.contentSize.width, height: Self.heightRange.upperBound)
         window.delegate = self
         window.center()
     }
@@ -47,14 +49,26 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         if !window.isVisible {
             let content = NSHostingView(rootView: SettingsWindowView(model: model, shortcuts: shortcuts, navigation: navigation))
             content.sizingOptions = []
-            window.contentView = content
+            // 宿主视图直接当 contentView 会在布局稳定后清掉窗口的尺寸限制，只能作为子视图挂在固定容器里。
+            if let root = window.contentView {
+                content.frame = root.bounds
+                content.autoresizingMask = [.width, .height]
+                root.addSubview(content)
+            }
         }
         activate()
         window.makeKeyAndOrderFront(nil)
     }
 
     func windowWillClose(_ notification: Notification) {
-        window.contentView = NSView()
+        window.contentView?.subviews.forEach { $0.removeFromSuperview() }
+    }
+
+    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        var content = sender.contentRect(forFrameRect: NSRect(origin: .zero, size: frameSize))
+        content.size.width = Self.contentSize.width
+        content.size.height = min(max(content.height, Self.heightRange.lowerBound), Self.heightRange.upperBound)
+        return sender.frameRect(forContentRect: content).size
     }
 }
 
