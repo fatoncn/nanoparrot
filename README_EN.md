@@ -92,9 +92,9 @@ swift test
   - Lines show averages only, with a y-axis that adapts to the visible lines; they break where every probe in a time slot was lost or where consecutive samples are missing. Because write times drift by a few seconds, the `15m` view tolerates a single empty slot without breaking the line. The table below doubles as the legend and lists current, average, P95, and loss per site.
   - Flushes independent interval buckets approximately every `15s` into a local SQLite WAL database (never smearing prior sliding-window loss across intervals), retaining `30 days` of local history and rendering trends up to `7 days` (`15m / 1h / 24h / 7d`).
   - **Auto-Focus on Faults & Wake Isolation**: Opening the popover automatically switches to the layer of the failing site whenever the current highest-priority alert is attributed to one; sleep/wake transitions, long sampling gaps, or wall-clock rollbacks automatically reset the corresponding probe windows and alert baselines.
-- **Zero-Permission App Shortcuts**: None are set by default; expand **应用快捷键** in Settings to assign `⌃/⌥/⌘` (optionally with `⇧`) plus a letter or digit to an app, then press once to bring it to the front and again to hide it (only when it is frontmost with a visible window on the current screen, to avoid accidental hiding), with no Accessibility, Input Monitoring, or Screen Recording permission.
-- **Inline Dropdown-Free Settings, Login Item & Verified Self-Update**
-  - Configure menu bar display mode, probe sites (add / edit / delete / enable / restore defaults), system proxy mode (Auto / Manual HTTP / Off), and `SMAppService` Launch at Login inline; clicking outside or switching apps cleanly dismisses the popover.
+- **Zero-Permission App Shortcuts**: None are set by default; open **Settings → 应用快捷键…** to assign `⌃/⌥/⌘` (optionally with `⇧`) plus a letter or digit to an app, then press once to bring it to the front and again to hide it (only when it is frontmost with a visible window on the current screen, to avoid accidental hiding), with no Accessibility, Input Monitoring, or Screen Recording permission.
+- **Minimal Inline Settings, Separate Settings Window, Login Item & Verified Self-Update**
+  - The popover keeps only the menu bar display mode, `SMAppService` Launch at Login, and software updates; probe sites (add / edit / delete / enable / restore defaults), system proxy mode (Auto / Manual HTTP / Off), and app shortcuts live in a separate **NanoParrot 设置** window. Clicking outside or switching apps cleanly dismisses the popover.
   - Supports manual "Check for Updates" in Settings and a 30-day automatic update reminder; user-confirmed updates download via credential-free HTTPS, verify Ed25519 signatures before extraction, pre-stage safely before exit, and relaunch cleanly.
 
 ## Probing Mechanics & Alert Thresholds
@@ -109,13 +109,12 @@ The gateway and each enabled site are probed independently every `2s`, so a slow
 | **宽带** (Broadband) | 大陆 (Mainland China) | `https://connect.rom.miui.com/generate_204` | Direct, explicitly bypasses the system proxy | `300ms` |
 | **宽带** (Broadband) | 海外 (Overseas) | `https://detectportal.firefox.com/success.txt` | Direct, explicitly bypasses the system proxy | `500ms` |
 | **代理** (Proxy) | Google | `https://www.gstatic.com/generate_204` | Follows the proxy: system `HTTPS → HTTP → SOCKS` proxy, or a manual HTTP proxy | `500ms` |
-| **代理** (Proxy) | Cloudflare | `https://cp.cloudflare.com/generate_204` | Same as above | `500ms` |
 | **代理** (Proxy) | GitHub | `https://github.githubassets.com/favicons/favicon.svg` | Same as above | `500ms` |
 
 - **LAN gateway**: Re-detected every `60s` and on manual refresh, wake, or clock rollback; statistics restart when the gateway changes. The layer shows `未检出` when there is no IPv4 default route and `无响应` when the gateway does not answer ICMP. Both are reported only in the LAN layer and the tooltip, and never count as an internet outage.
 - **HTTP sites**: Each probe opens a new connection and sends a `HEAD` request (falling back to a first-byte-only `GET` if the site does not support it) with a `3s` timeout. `generate_204` URLs must return `204`; any `2xx` counts as success elsewhere. A direct probe fails if its connection is found to have gone through a proxy.
 - **Window**: Packet loss covers the latest `30` probes (~1 min); average latency and `±` jitter use up to the `5` most recent successful samples.
-- **Custom sites**: Add, edit, delete, enable, or restore defaults under **Settings → 探测站点**. Up to `4` sites per layer (broadband and proxy) and `8` in total, with at least `1` enabled; custom sites use a `500ms` high-latency threshold. If the saved site configuration cannot be read, the defaults are used temporarily and Settings shows a notice; the original is kept until you edit a site or restore defaults.
+- **Custom sites**: Add, edit, delete, enable, or restore defaults under **Settings → 站点与代理…**. Up to `4` sites per layer (broadband and proxy) and `8` in total, with at least `1` enabled; custom sites use a `500ms` high-latency threshold. If the saved site configuration cannot be read, the defaults are used temporarily and Settings shows a notice; the original is kept until you edit a site or restore defaults.
 - **When proxy mode is Off**, sites that follow the proxy are probed directly instead; disable the site if you do not need it.
 - **Rate limiting (429)**: A site answering `429` is shown as `限流` and paused. `Retry-After` is honored; if it is missing or `0`, NanoParrot backs off exponentially from about `15s`, with a base cap of `15 min` that reaches at most `1125s` (about 19 min) after `±25%` jitter. A `Retry-After` of up to `7 days` is never cut short; longer values are treated as `7 days`. Rate limiting never counts as loss or an outage.
 - **How history statistics work**: The history database keeps one row per ~`15s` interval with that interval's average latency and loss, not individual probes. P95 is the 95th-percentile value of those interval averages in the selected window, not a per-probe P95; with fewer than `20` rows it equals the largest one.
@@ -140,14 +139,14 @@ A site counts as down after `3` consecutive failures (or when every probe in the
 - **Repository Layout**:
   - `VERSION` & `CHANGELOG.md`: Single source of truth for semantic versioning and release notes.
   - `Sources/NanoParrotCore/`: Testable core metrics, three-layer network probers, SQLite store, alert hysteresis, and vector icon renderer.
-  - `Sources/NanoParrot/`: Menu bar app lifecycle (`Application.swift`) and SwiftUI popover (`PopoverView.swift`).
+  - `Sources/NanoParrot/`: Menu bar app lifecycle (`Application.swift`), SwiftUI popover (`PopoverView.swift`), and settings window (`SettingsWindow.swift`).
   - `scripts/generate-icon.swift`, `scripts/sign-release.swift` & `scripts/build-app.sh`: Native `AppIcon.icns` generator, CryptoKit Ed25519 release signer/verifier, and local / `--universal` `.zip` + `.pkg` bundler.
   - `.github/workflows/release.yml`: Tag-driven (`v*`) CI pipeline that validates `VERSION`, runs `swift test`, builds the Hardened-Runtime Universal (`arm64 + x86_64`, `minos 14.0`) `.zip` + `.sha256` + `.pkg`, signs `.zip.sig` via `RELEASE_SIGNING_PRIVATE_KEY`, extracts `CHANGELOG.md` notes, and publishes the GitHub Release.
 
 ## Privacy, Local Data & Uninstall
 
 - **Zero Telemetry**: NanoParrot contains zero analytics, crash reporters, or cloud sync. All history stays strictly on your Mac. The only outbound network traffic is:
-  - Read-only network health probes to the enabled probe sites (defaults: `connect.rom.miui.com`, `detectportal.firefox.com`, `www.gstatic.com`, `cp.cloudflare.com`, and `github.githubassets.com`; configurable in Settings). Gateway probes stay on the local network;
+  - Read-only network health probes to the enabled probe sites (defaults: `connect.rom.miui.com`, `detectportal.firefox.com`, `www.gstatic.com`, and `github.githubassets.com`; configurable in Settings). Gateway probes stay on the local network;
   - Credential-free read-only checks to the GitHub Releases API (automatic checks run after launch and on a daily cadence while displayed automatic reminder alerts are throttled to at most once every 30 days; manual checks are unrestricted);
   - User-initiated, credential-free ephemeral HTTPS downloads of signed release archives (`.zip` and `.zip.sig`) restricted strictly to official GitHub release hosts (`github.com`, `api.github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`) — never downloading or installing silently in the background.
 - **Local Paths**:
@@ -163,7 +162,7 @@ defaults delete com.fatoncn.nanoparrot 2>/dev/null || true
 
 ## Known Limitations
 
-- **Probe Site Reachability**: Results only reflect connectivity to the configured sites. If your network blocks a default site, it will be reported as down; change it to a reachable URL or disable it under **Settings → 探测站点**.
+- **Probe Site Reachability**: Results only reflect connectivity to the configured sites. If your network blocks a default site, it will be reported as down; change it to a reachable URL or disable it under **Settings → 站点与代理…**.
 - **History before v0.2.4**: The 大陆 site and the first proxy site continue the earlier history. Broadband data from `v0.2.3` and older came from ICMP and is not directly comparable with today's HTTPS latency.
 - **TUN Routing & PAC Scripts**: "Direct" only bypasses the system proxy settings; when a VPN or proxy client takes over the default route in global TUN mode, direct probes still travel through the virtual interface. Auto proxy mode prefers explicitly configured HTTPS / HTTP / SOCKS system proxies and otherwise (including PAC-only setups) defers to the system network settings; you can also enter a local HTTP proxy manually in Settings.
 - **Ad-hoc Signing & First-Launch Prompt**: Release packages use ad-hoc code signing without notarization. On macOS 15+, opening a browser-downloaded `.pkg` or `.zip` for the first time requires approval via **System Settings → Privacy & Security → Open Anyway** (or `xattr -d com.apple.quarantine` after confirming the official source). In-app self-updates independently verify release authenticity and integrity via the built-in Ed25519 public key.

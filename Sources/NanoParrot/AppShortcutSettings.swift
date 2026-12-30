@@ -34,26 +34,6 @@ struct AppChoice: Hashable, Identifiable, Sendable {
     }
 }
 
-/// 折叠入口，与「登录时启动」同行，收起时不增加设置区高度。
-struct AppShortcutDisclosure: View {
-    @ObservedObject var manager: AppShortcutManager
-
-    var body: some View {
-        Button { manager.isExpanded.toggle() } label: {
-            HStack(spacing: 4) {
-                Image(systemName: manager.isExpanded ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 8, weight: .semibold))
-                    .frame(width: 9)
-                Text("应用快捷键").lineLimit(1).fixedSize()
-            }
-            .foregroundStyle((manager.issues.isEmpty ? Palette.secondaryText : Palette.orangeText).color)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityValue(manager.isExpanded ? "已展开" : "已收起")
-    }
-}
-
 struct AppShortcutSettingsSection: View {
     @ObservedObject var manager: AppShortcutManager
     @State private var apps: [AppChoice] = []
@@ -63,16 +43,15 @@ struct AppShortcutSettingsSection: View {
     @State private var saveError = ""
 
     var body: some View {
-        if manager.isExpanded {
-            VStack(alignment: .leading, spacing: 5) {
-                ForEach(manager.shortcuts) { shortcutRow($0) }
-                editor
-            }
-            .task {
-                let running = NSWorkspace.shared.runningApplications
-                    .filter { $0.activationPolicy == .regular }.compactMap(\.bundleURL)
-                apps = await Task.detached { AppChoice.installed(running: running) }.value
-            }
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(manager.shortcuts) { shortcutRow($0) }
+            if !manager.shortcuts.isEmpty { Divider() }
+            editor
+        }
+        .task {
+            let running = NSWorkspace.shared.runningApplications
+                .filter { $0.activationPolicy == .regular }.compactMap(\.bundleURL)
+            apps = await Task.detached { AppChoice.installed(running: running) }.value
         }
     }
 
@@ -112,7 +91,7 @@ struct AppShortcutSettingsSection: View {
                     if saveError.isEmpty { selectedPath = "" }
                 }
             }
-            if !message.isEmpty { issueText(message) }
+            if !message.isEmpty { SettingsNotice(message) }
         }
         .onChange(of: keyCode) { saveError = "" }
         .onChange(of: modifiers) { saveError = "" }
@@ -143,15 +122,15 @@ struct AppShortcutSettingsSection: View {
                 Text(shortcut.displayName).font(.caption).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 4)
                 Text(shortcut.label).font(.caption).foregroundStyle(Palette.secondaryText.color)
+                if manager.unregistered.contains(shortcut.id) {
+                    Button("重试") { manager.retry(shortcut) }
+                        .buttonStyle(.plain).font(.caption).foregroundStyle(Palette.blueText.color)
+                }
                 Button("删除") { manager.delete(shortcut.id) }
                     .buttonStyle(.plain).font(.caption).foregroundStyle(Palette.redText.color)
             }
             .frame(height: 17)
-            if let issue = manager.issues[shortcut.id] { issueText(issue) }
+            if let issue = manager.issues[shortcut.id] { SettingsNotice(issue) }
         }
-    }
-
-    private func issueText(_ text: String) -> some View {
-        Text(text).font(.caption).foregroundStyle(Palette.orangeText.color).fixedSize(horizontal: false, vertical: true)
     }
 }

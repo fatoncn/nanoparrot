@@ -416,28 +416,27 @@ final class ProbeSitesTests: XCTestCase {
     func testDefaultSitesCRUDMonotonicSlotsAndValidation() throws {
         let defaults = try makeIsolatedDefaults()
 
-        // 默认宽带 2 站、代理 3 站；前三站沿用固定槽位 1 / 3 / 2，全新安装时后两站从 4 起分配
+        // 默认宽带 2 站、代理 2 站；前三站沿用固定槽位 1 / 3 / 2，全新安装时 GitHub 从 4 起分配
         let initial = ProbeSiteStore.loadSites(defaults: defaults)
         XCTAssertEqual(initial, ProbeSite.defaultSites)
-        XCTAssertEqual(initial.map(\.id), ["cn-direct", "global-direct", "proxy-exit", "proxy-cloudflare", "proxy-github"])
-        XCTAssertEqual(initial.map(\.storageSlot), [1, 3, 2, 4, 5])
-        XCTAssertEqual(initial.map(\.name), ["大陆", "海外", "Google", "Cloudflare", "GitHub"])
+        XCTAssertEqual(initial.map(\.id), ["cn-direct", "global-direct", "proxy-exit", "proxy-github"])
+        XCTAssertEqual(initial.map(\.storageSlot), [1, 3, 2, 4])
+        XCTAssertEqual(initial.map(\.name), ["大陆", "海外", "Google", "GitHub"])
         XCTAssertEqual(initial.map(\.url), [
             "https://connect.rom.miui.com/generate_204",
             "https://detectportal.firefox.com/success.txt",
             "https://www.gstatic.com/generate_204",
-            "https://cp.cloudflare.com/generate_204",
             "https://github.githubassets.com/favicons/favicon.svg"
         ])
-        XCTAssertEqual(initial.map(\.routePolicy), [.direct, .direct, .proxy, .proxy, .proxy])
-        XCTAssertEqual(initial.map(\.latencyLimitMs), [300.0, 500.0, 500.0, 500.0, 500.0])
-        XCTAssertEqual(ProbeSiteStore.nextSlot(defaults: defaults), 6)
+        XCTAssertEqual(initial.map(\.routePolicy), [.direct, .direct, .proxy, .proxy])
+        XCTAssertEqual(initial.map(\.latencyLimitMs), [300.0, 500.0, 500.0, 500.0])
+        XCTAssertEqual(ProbeSiteStore.nextSlot(defaults: defaults), 5)
 
-        // 新增 3 个自定义站点（槽位 6, 7, 8），自定义 .direct/.proxy 站点均使用 500ms 高延迟阈值，达上限 8 个后拒绝第 9 个
+        // 新增 4 个自定义站点（槽位 5, 6, 7, 8），自定义 .direct/.proxy 站点均使用 500ms 高延迟阈值，达上限 8 个后拒绝第 9 个
         let s4 = try ProbeSiteStore.addSite(
             name: "  Cloudflare ", url: "https://1.1.1.1/cdn-cgi/trace", routePolicy: .direct, defaults: defaults
         ).get()
-        XCTAssertEqual(s4.last?.storageSlot, 6)
+        XCTAssertEqual(s4.last?.storageSlot, 5)
         XCTAssertEqual(s4.last?.name, "Cloudflare")
         XCTAssertEqual(s4.last?.compactName, "Cloudf")
         XCTAssertEqual(s4.last?.latencyLimitMs, 500.0)
@@ -445,14 +444,18 @@ final class ProbeSitesTests: XCTestCase {
         let s5 = try ProbeSiteStore.addSite(
             name: "海外开发测试站", url: "https://[::1]:8443/health", routePolicy: .proxy, defaults: defaults
         ).get()
-        XCTAssertEqual(s5.last?.storageSlot, 7)
+        XCTAssertEqual(s5.last?.storageSlot, 6)
         XCTAssertEqual(s5.last?.compactName, "海外开发")
 
         let s6 = try ProbeSiteStore.addSite(
             name: "Punycode", url: "https://xn--fiqs8s.cn/status_204", routePolicy: .direct, defaults: defaults
         ).get()
-        XCTAssertEqual(s6.count, 8)
-        XCTAssertEqual(s6.last?.storageSlot, 8)
+        XCTAssertEqual(s6.last?.storageSlot, 7)
+        let s7 = try ProbeSiteStore.addSite(
+            name: "第八站", url: "https://example.org/8", routePolicy: .proxy, defaults: defaults
+        ).get()
+        XCTAssertEqual(s7.count, 8)
+        XCTAssertEqual(s7.last?.storageSlot, 8)
 
         // 超过 8 个站点被拒
         XCTAssertEqual(
@@ -460,9 +463,9 @@ final class ProbeSitesTests: XCTestCase {
             .failure(.tooManySites)
         )
 
-        // 删除槽位 6 和 7 后再新增，槽位必须为 9（绝不复用 6 或 7）
-        let id4 = try XCTUnwrap(s6.first(where: { $0.storageSlot == 6 })?.id)
-        let id5 = try XCTUnwrap(s6.first(where: { $0.storageSlot == 7 })?.id)
+        // 删除槽位 5 和 6 后再新增，槽位必须为 9（绝不复用 5 或 6）
+        let id4 = try XCTUnwrap(s7.first(where: { $0.storageSlot == 5 })?.id)
+        let id5 = try XCTUnwrap(s7.first(where: { $0.storageSlot == 6 })?.id)
         _ = try ProbeSiteStore.deleteSite(id: id4, defaults: defaults).get()
         _ = try ProbeSiteStore.deleteSite(id: id5, defaults: defaults).get()
         let afterReAdd = try ProbeSiteStore.addSite(
@@ -483,22 +486,20 @@ final class ProbeSitesTests: XCTestCase {
         XCTAssertEqual(edited.routePolicy, .direct)
         XCTAssertEqual(edited.storageSlot, 9)
 
-        // 恢复默认：还原 5 个默认站点，槽位只增不减；未经迁移登记的代理站取新槽位，重复恢复不再增长
+        // 恢复默认：还原 4 个默认站点，槽位只增不减；未经迁移登记的 GitHub 取新槽位，重复恢复不再增长
         let restored = ProbeSiteStore.resetToDefaults(defaults: defaults)
         XCTAssertEqual(restored.map(\.id), ProbeSite.defaultSites.map(\.id))
-        XCTAssertEqual(restored.map(\.storageSlot), [1, 3, 2, 10, 11])
+        XCTAssertEqual(restored.map(\.storageSlot), [1, 3, 2, 10])
         XCTAssertEqual(ProbeSiteStore.resetToDefaults(defaults: defaults), restored)
-        XCTAssertEqual(ProbeSiteStore.nextSlot(defaults: defaults), 12)
+        XCTAssertEqual(ProbeSiteStore.nextSlot(defaults: defaults), 11)
         let postResetAdd = try ProbeSiteStore.addSite(
             name: "重置后首站", url: "https://example.net", routePolicy: .proxy, defaults: defaults
         ).get()
-        XCTAssertEqual(postResetAdd.last?.storageSlot, 12)
+        XCTAssertEqual(postResetAdd.last?.storageSlot, 11)
 
         // 强约束：至少保留 1 个启用站点、至少保留 1 个站点
         _ = ProbeSiteStore.resetToDefaults(defaults: defaults)
-        for id in ["proxy-cloudflare", "proxy-github"] {
-            _ = try ProbeSiteStore.deleteSite(id: id, defaults: defaults).get()
-        }
+        _ = try ProbeSiteStore.deleteSite(id: "proxy-github", defaults: defaults).get()
         _ = try ProbeSiteStore.setSiteEnabled(id: "cn-direct", isEnabled: false, defaults: defaults).get()
         _ = try ProbeSiteStore.setSiteEnabled(id: "global-direct", isEnabled: false, defaults: defaults).get()
         // 停用最后一个启用站点 -> 拒绝
@@ -1231,8 +1232,9 @@ final class ProbeSitesTests: XCTestCase {
     @MainActor
     func testRealWindowHostedPopoverSizeSyncAndZeroTextClipping() throws {
         let defaults = try makeIsolatedDefaults()
+        _ = try ProbeSiteStore.addSite(name: "代理三", url: "https://example.org", routePolicy: .proxy, defaults: defaults).get()
         let model = Monitor(defaults: defaults)
-        let sites = ProbeSite.defaultSites
+        let sites = model.sites
         model.selectedLayer = .proxy
 
         let anchorWindow = NSWindow(

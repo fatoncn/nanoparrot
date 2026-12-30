@@ -221,7 +221,7 @@ final class Monitor: ObservableObject {
         }
     }
     @Published var chartPage = 0
-    /// 图表空态请求在设置中为某层新增站点，由设置面板取走后清空。
+    /// 图表空态请求为某层新增站点，由设置窗口取走后清空。
     @Published var addSiteRequest: ProbeRoutePolicy?
     @Published var window = HistoryWindow.quarter {
         didSet {
@@ -242,6 +242,7 @@ final class Monitor: ObservableObject {
     var measuredContentHeight: CGFloat = 0
     var onUpdate: (() -> Void)?
     var onContentSizeChange: ((CGSize) -> Void)?
+    var onOpenSettings: ((SettingsTab) -> Void)?
     var onCheckForUpdates: (() -> Void)?
     var onInstallUpdate: ((AvailableUpdate) -> Void)?
     var onOpenUpdateURL: ((URL) -> Void)?
@@ -834,6 +835,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let shortcuts = AppShortcutManager()
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let popover = NSPopover()
+    private lazy var settingsWindow = SettingsWindowController(model: monitor, shortcuts: shortcuts) { [weak self] in
+        self?.closePopover()
+        self?.activateApp()
+    }
     private let healthyFrames = AppDelegate.nodFrames(.healthy)
     private let warningFrames = AppDelegate.nodFrames(.warning)
     private let criticalFrames = AppDelegate.nodFrames(.critical)
@@ -863,6 +868,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         installSignalHandlers()
         SelfUpdater.scheduleStartupCleanup()
+        NSApp.mainMenu = SettingsMenu.make()
         item.button?.target = self
         item.button?.action = #selector(toggle)
         item.button?.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
@@ -874,6 +880,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         PopoverSizeSync.sync(controller: controller, popover: popover)
         monitor.onUpdate = { [weak self] in self?.syncStatus() }
         monitor.onContentSizeChange = { [weak self] size in self?.syncPopoverSize(preferred: size) }
+        monitor.onOpenSettings = { [weak self] tab in self?.settingsWindow.show(tab) }
         monitor.onCheckForUpdates = { [weak self] in self?.checkForUpdatesManually() }
         monitor.onInstallUpdate = { [weak self] update in self?.startSelfUpdate(update, fromModalAlert: false) }
         monitor.onOpenUpdateURL = { [weak self] url in self?.openValidatedReleaseURL(url) }
@@ -899,6 +906,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in self?.checkForUpdatesIfNeeded() }
         monitor.repeatEvery(86_400) { self.checkForUpdatesIfNeeded() }
     }
+
+    /// 关闭设置窗口后继续常驻菜单栏。
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
         shortcuts.stop()
@@ -1089,8 +1099,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         monitor.metrics.onPopoverOpened()
         monitor.loadChartForOpening()
         syncPopoverSize()
-        NSRunningApplication.current.activate(options: [.activateAllWindows])
-        NSApp.activate(ignoringOtherApps: true)
+        activateApp()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         syncPopoverSize()
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(
@@ -1112,6 +1121,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.closePopover()
             }
         }
+    }
+
+    private func activateApp() {
+        NSRunningApplication.current.activate(options: [.activateAllWindows])
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     private func closePopover() {

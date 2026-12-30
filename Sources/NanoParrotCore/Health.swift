@@ -87,20 +87,26 @@ public struct ProbeSite: Codable, Equatable, Identifiable, Sendable {
                   url: "https://www.gstatic.com/generate_204", routePolicy: .proxy, isBuiltIn: true)
     ]
 
-    /// 全新安装时的默认配置。Cloudflare 与 GitHub 的槽位由 `ProbeSiteStore` 按高水位分配，存量用户可能不是 4 / 5。
-    public static let defaultSites = defaultSites(cloudflareSlot: 4, githubSlot: 5)
+    /// 全新安装时的默认配置。GitHub 的槽位由 `ProbeSiteStore` 按高水位分配，存量用户可能不是 4。
+    public static let defaultSites = defaultSites(githubSlot: 4)
 
-    static func defaultSites(cloudflareSlot: Int, githubSlot: Int) -> [ProbeSite] {
+    static func defaultSites(githubSlot: Int) -> [ProbeSite] {
         [
             legacyDefaultSites[0],
             legacyDefaultSites[1],
             ProbeSite(id: "proxy-exit", storageSlot: 2, name: "Google",
                       url: "https://www.gstatic.com/generate_204", routePolicy: .proxy, isBuiltIn: true),
-            ProbeSite(id: cloudflareID, storageSlot: cloudflareSlot, name: "Cloudflare",
-                      url: "https://cp.cloudflare.com/generate_204", routePolicy: .proxy, isBuiltIn: true),
             ProbeSite(id: githubID, storageSlot: githubSlot, name: "GitHub",
                       url: "https://github.githubassets.com/favicons/favicon.svg", routePolicy: .proxy, isBuiltIn: true)
         ]
+    }
+
+    /// v0.2.5 的默认配置，比现在多一个 Cloudflare；仅用于识别从未改动过的存量配置，槽位按用户实际分配的填入。
+    static func v025DefaultSites(cloudflareSlot: Int, githubSlot: Int) -> [ProbeSite] {
+        var sites = defaultSites(githubSlot: githubSlot)
+        sites.insert(ProbeSite(id: cloudflareID, storageSlot: cloudflareSlot, name: "Cloudflare",
+                               url: "https://cp.cloudflare.com/generate_204", routePolicy: .proxy, isBuiltIn: true), at: 3)
+        return sites
     }
 
     static let cloudflareID = "proxy-cloudflare"
@@ -249,6 +255,7 @@ public enum ProbeSiteStore {
     public static let sitesKey = "probeSitesJSON"
     public static let nextSlotKey = "nextProbeSiteSlot"
     static let migrationKey = "probeSitesThreeLayerMigrated"
+    static let proxyDefaultsTrimmedKey = "probeSitesProxyDefaultsTrimmed"
     static let defaultSlotsKey = "probeDefaultSiteSlots"
     public static let maxSites = 8
     public static let maxSitesPerLayer = 4
@@ -278,40 +285,55 @@ public enum ProbeSiteStore {
         defaults.object(forKey: sitesKey) != nil && storedSites(defaults: defaults) == nil
     }
 
-    /// 后两个代理默认站沿用已分配的槽位；从未分配时取高水位之上的新槽位，不占用已有历史。
+    /// GitHub 沿用已分配的槽位；从未分配时取高水位之上的新槽位，不占用已有历史。
     private static func resolvedDefaultSites(defaults: UserDefaults) -> [ProbeSite] {
-        let assigned = defaults.dictionary(forKey: defaultSlotsKey) as? [String: Int] ?? [:]
-        var next = max(initialCustomSlot, defaults.integer(forKey: nextSlotKey))
-        func slot(_ id: String) -> Int {
-            if let known = assigned[id], known >= initialCustomSlot { return known }
-            defer { next += 1 }
-            return next
-        }
-        return ProbeSite.defaultSites(
-            cloudflareSlot: slot(ProbeSite.cloudflareID), githubSlot: slot(ProbeSite.githubID)
-        )
+        ProbeSite.defaultSites(githubSlot: reservedGitHubSlot(defaults: defaults)
+            ?? max(initialCustomSlot, defaults.integer(forKey: nextSlotKey)))
+    }
+
+    private static func reservedGitHubSlot(defaults: UserDefaults) -> Int? {
+        let assigned = defaults.dictionary(forKey: defaultSlotsKey) as? [String: Int]
+        return assigned?[ProbeSite.githubID].flatMap { $0 >= initialCustomSlot ? $0 : nil }
     }
 
     /// 每次打开历史库都把下一个可用槽位抬到库内最大槽位之上，之后新增站点或恢复默认都不会接到别的站点历史上。
-    /// 站点迁移只做一次：从未改动过 v0.2.4 默认配置的用户补上两个代理站点，其余配置原样保留；
-    /// 完成后写入标记，用户之后删除或停用的站点不会被加回。
+    /// 两步站点迁移各只做一次，只处理从未改动过的默认配置，其余原样保留：
+    /// v0.2.4 的 3 站换成当前默认站点；v0.2.5 的 5 站去掉 Cloudflare。
+    /// 完成后写入标记，用户之后删除的站点不会被加回，重新添加的 Cloudflare 也不会再被移除。
     @discardableResult
     public static func migrateIfNeeded(defaults: UserDefaults = .standard, highestHistorySlot: Int) -> Bool {
         let slotFloor = max(initialCustomSlot, highestHistorySlot + 1)
         if defaults.integer(forKey: nextSlotKey) < slotFloor { defaults.set(slotFloor, forKey: nextSlotKey) }
 
         // 配置可能在迁移之后才损坏，要在标记早退之前处理：只固定一次默认站点的槽位，避免每次启动换槽；不改写原配置。
-        if !hasReservedDefaultSlots(defaults: defaults), hasUnreadableSites(defaults: defaults) {
+        if reservedGitHubSlot(defaults: defaults) == nil, hasUnreadableSites(defaults: defaults) {
             NSLog("module=NanoParrot component=probe_sites operation=migrate status=fallback reason=unreadable_config")
             reserveSlots(for: resolvedDefaultSites(defaults: defaults), defaults: defaults)
         }
 
-        guard !defaults.bool(forKey: migrationKey) else { return false }
-        defer { defaults.set(true, forKey: migrationKey) }
+        guard !defaults.bool(forKey: proxyDefaultsTrimmedKey) else { return false }
+        let hasThreeLayers = defaults.bool(forKey: migrationKey)
+        defer {
+            defaults.set(true, forKey: migrationKey)
+            defaults.set(true, forKey: proxyDefaultsTrimmedKey)
+        }
         if hasUnreadableSites(defaults: defaults) { return false }
-        if let stored = storedSites(defaults: defaults), stored != ProbeSite.legacyDefaultSites { return false }
+        let stored = storedSites(defaults: defaults)
+        if let stored, isUntouchedV025(stored) {
+            // 先按 5 站抬高水位再移除，Cloudflare 的槽位不会分给别的站点。
+            defaults.set(nextSlot(defaults: defaults, existingSites: stored), forKey: nextSlotKey)
+            persistDefaults(stored.filter { $0.id != ProbeSite.cloudflareID }, defaults: defaults)
+            return true
+        }
+        guard !hasThreeLayers, stored == nil || stored == ProbeSite.legacyDefaultSites else { return false }
         persistDefaults(resolvedDefaultSites(defaults: defaults), defaults: defaults)
         return true
+    }
+
+    private static func isUntouchedV025(_ sites: [ProbeSite]) -> Bool {
+        sites.count == 5 && sites == ProbeSite.v025DefaultSites(
+            cloudflareSlot: sites[3].storageSlot, githubSlot: sites[4].storageSlot
+        )
     }
 
     private static func persistDefaults(_ sites: [ProbeSite], defaults: UserDefaults) {
@@ -319,13 +341,8 @@ public enum ProbeSiteStore {
         saveSites(sites, defaults: defaults)
     }
 
-    private static func hasReservedDefaultSlots(defaults: UserDefaults) -> Bool {
-        let assigned = defaults.dictionary(forKey: defaultSlotsKey) as? [String: Int] ?? [:]
-        return [ProbeSite.cloudflareID, ProbeSite.githubID].allSatisfy { (assigned[$0] ?? 0) >= initialCustomSlot }
-    }
-
     private static func reserveSlots(for sites: [ProbeSite], defaults: UserDefaults) {
-        let slots = sites.filter { [ProbeSite.cloudflareID, ProbeSite.githubID].contains($0.id) }
+        let slots = sites.filter { $0.id == ProbeSite.githubID }
         defaults.set(Dictionary(uniqueKeysWithValues: slots.map { ($0.id, $0.storageSlot) }), forKey: defaultSlotsKey)
         defaults.set(nextSlot(defaults: defaults, existingSites: sites), forKey: nextSlotKey)
     }

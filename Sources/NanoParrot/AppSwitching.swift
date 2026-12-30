@@ -110,7 +110,7 @@ final class AppSwitcher {
     init(workspace: WorkspaceControlling? = nil) { self.workspace = workspace ?? SystemWorkspace() }
 
     /// 只有「在最前且当前屏幕确有可见窗口」才隐藏。窗口全部最小化或在别的桌面时，系统仍可能把目标报告为最前，此时应当打开。
-    /// `completion` 收到失败原因，成功为 nil；隐藏与打开都只代表系统接受了请求。
+    /// `completion` 收到找不到应用或打开失败的原因，其余为 nil；隐藏只发出请求，不报告结果。
     func toggle(_ shortcut: AppShortcut, completion: @escaping @MainActor (String?) -> Void) {
         guard let url = resolve(shortcut) else {
             beginAction(shortcut.id)
@@ -123,7 +123,9 @@ final class AppSwitcher {
         let frontmost = workspace.frontmostApp.flatMap { isTarget($0) ? $0 : nil }
         if let frontmost, !frontmost.isHidden, workspace.hasOnScreenStandardWindow(pid: frontmost.processIdentifier) {
             beginAction(shortcut.id)
-            return completion(frontmost.hide() ? nil : "隐藏请求失败，请再按一次")
+            // 返回值不代表结果：隐藏是异步的，实测成功隐藏时也返回 false。
+            frontmost.hide()
+            return completion(nil)
         }
         let bundleID = shortcut.bundleID
         guard opening.insert(bundleID).inserted else { return }
@@ -163,7 +165,8 @@ final class AppShortcutManager: ObservableObject {
 
     @Published private(set) var shortcuts: [AppShortcut]
     @Published private(set) var issues: [UUID: String] = [:]
-    @Published var isExpanded = false
+    /// 启动时注册失败、当前不生效的快捷键，可在设置中重试。
+    @Published private(set) var unregistered: Set<UUID> = []
     private let defaults: UserDefaults
     private let hotKeys: AppHotKeys
     private let switcher: AppSwitcher
@@ -185,6 +188,7 @@ final class AppShortcutManager: ObservableObject {
         for shortcut in shortcuts {
             guard let failure = register(shortcut) else { continue }
             issues[shortcut.id] = failure
+            unregistered.insert(shortcut.id)
             Self.log("register", failure)
         }
     }
@@ -207,14 +211,20 @@ final class AppShortcutManager: ObservableObject {
             shortcuts.append(candidate)
         }
         issues[candidate.id] = nil
+        unregistered.remove(candidate.id)
         persist()
         return nil
+    }
+
+    func retry(_ shortcut: AppShortcut) {
+        if let failure = save(shortcut) { issues[shortcut.id] = failure }
     }
 
     func delete(_ id: UUID) {
         hotKeys.remove(id)
         shortcuts.removeAll { $0.id == id }
         issues[id] = nil
+        unregistered.remove(id)
         persist()
     }
 
