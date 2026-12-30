@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import Combine
 
 enum ShortcutModifier: String, Codable, CaseIterable {
     case control, option, shift, command
@@ -178,11 +179,48 @@ final class AppSwitcher {
     }
 }
 
+// MARK: - 远程桌面让路
+
+enum RemoteDesktopApps {
+    /// 一律小写，比对前先归一。
+    private static let bundleIDs: Set<String> = [
+        // 屏幕共享与远程桌面
+        "com.apple.screensharing", "com.apple.remotedesktop", "com.microsoft.rdc.macos",
+        "com.rustdesk.rustdesk", "com.carriez.rustdesk", "tv.parsec.www", "com.parsec.www",
+        "com.moonlight-stream.moonlight", "com.realvnc.vncviewer",
+        "com.edovia.screens5.mac", "com.edovia.screens4.mac", "com.edovia.screens.mac",
+        "com.teamviewer.teamviewer", "com.philandro.anydesk", "com.jumpdesktop.mac", "com.p5sys.jump.mac.viewer.web",
+        "com.teradici.pcoipclient", "com.vmware.horizon", "com.omnissa.horizon.client.mac",
+        "com.citrix.xenappviewer", "com.nomachine.nxdock",
+        // 桌面虚拟机
+        "com.parallels.desktop.console", "com.vmware.fusion", "com.utmapp.utm", "org.virtualbox.app.virtualboxvm"
+    ]
+
+    static func contains(_ bundleID: String?) -> Bool { bundleID.map { bundleIDs.contains($0.lowercased()) } ?? false }
+}
+
+/// 前台应用的来源：读一次当前值，之后只靠系统通知更新，不轮询，也不需要权限。
+@MainActor
+struct FrontmostAppSource {
+    var center = NSWorkspace.shared.notificationCenter
+    var current: () -> String? = { NSWorkspace.shared.frontmostApplication?.bundleIdentifier }
+
+    /// 返回值释放时自动移除观察者。系统在主线程发送此通知。
+    func observe(_ onChange: @escaping @MainActor (String?) -> Void) -> AnyCancellable {
+        let current = current
+        return center.publisher(for: NSWorkspace.didActivateApplicationNotification).sink { note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            MainActor.assumeIsolated { onChange(app?.bundleIdentifier ?? current()) }
+        }
+    }
+}
+
 // MARK: - 配置
 
 @MainActor
 final class AppShortcutManager: ObservableObject {
     static let defaultsKey = "appShortcuts.v1"
+    static let yieldDefaultsKey = "appShortcuts.yieldInRemoteDesktop"
 
     @Published private(set) var shortcuts: [AppShortcut]
     @Published private(set) var issues: [UUID: String] = [:]
@@ -191,23 +229,72 @@ final class AppShortcutManager: ObservableObject {
     private let defaults: UserDefaults
     private let hotKeys: AppHotKeys
     private let switcher: AppSwitcher
-    private var isSuspended = false
+    /// 远程桌面或虚拟机在前台时让出快捷键，默认开启。
+    @Published private(set) var yieldInRemoteDesktop: Bool
+    private var frontmostBundleID: String?
+    private var frontmostObserver: AnyCancellable?
+    private var isRecordingShortcut = false
+    /// `stop()` 之后不再因前台切换等变化重新注册。
+    private var isActive = false
+    /// 挂起与否只由这几个条件算出，不单独存状态，各原因互不覆盖。
+    private var shouldSuspendHotKeys: Bool {
+        isRecordingShortcut || (yieldInRemoteDesktop && RemoteDesktopApps.contains(frontmostBundleID))
+    }
     private(set) lazy var recorder = ShortcutRecorder(manager: self)
 
     /// 只读取配置；`start()` 之前不注册任何快捷键。
-    init(defaults: UserDefaults = .standard, hotKeys: AppHotKeys? = nil, switcher: AppSwitcher? = nil) {
+    init(
+        defaults: UserDefaults = .standard, hotKeys: AppHotKeys? = nil, switcher: AppSwitcher? = nil,
+        frontmost: FrontmostAppSource? = nil
+    ) {
+        let frontmost = frontmost ?? FrontmostAppSource()
         self.defaults = defaults
         self.hotKeys = hotKeys ?? AppHotKeys()
         self.switcher = switcher ?? AppSwitcher()
+        yieldInRemoteDesktop = defaults.object(forKey: Self.yieldDefaultsKey) as? Bool ?? true
+        frontmostBundleID = frontmost.current()
         shortcuts = []
         if let data = defaults.data(forKey: Self.defaultsKey) {
             do { shortcuts = try JSONDecoder().decode([AppShortcut].self, from: data).filter(\.isValid) }
             catch { Self.log("load", String(describing: error)) }
         }
         self.hotKeys.onPress = { [weak self] in self?.trigger($0) }
+        frontmostObserver = frontmost.observe { [weak self] bundleID in
+            self?.updateConditions { $0.frontmostBundleID = bundleID }
+        }
     }
 
     func start() {
+        isActive = true
+        syncHotKeys()
+    }
+
+    func stop() {
+        isActive = false
+        isRecordingShortcut = false
+        syncHotKeys()
+    }
+
+    /// 已注册的组合会被系统截走，录制窗口收不到，还会误切换应用；录制期间全部注销。
+    func suspendHotKeys() { updateConditions { $0.isRecordingShortcut = true } }
+
+    /// 只撤销录制这一个原因；远程桌面仍在前台时继续挂起。
+    func resumeHotKeys() { updateConditions { $0.isRecordingShortcut = false } }
+
+    func setYieldInRemoteDesktop(_ enabled: Bool) {
+        defaults.set(enabled, forKey: Self.yieldDefaultsKey)
+        updateConditions { $0.yieldInRemoteDesktop = enabled }
+    }
+
+    /// 结果没变时不重复注册，否则每次切换应用都会重试被占用的组合。
+    private func updateConditions(_ change: (AppShortcutManager) -> Void) {
+        let wasSuspended = shouldSuspendHotKeys
+        change(self)
+        if shouldSuspendHotKeys != wasSuspended { syncHotKeys() }
+    }
+
+    private func syncHotKeys() {
+        guard isActive, !shouldSuspendHotKeys else { return hotKeys.removeAll() }
         for shortcut in shortcuts {
             guard let failure = register(shortcut) else {
                 if unregistered.remove(shortcut.id) != nil { issues[shortcut.id] = nil }
@@ -219,33 +306,17 @@ final class AppShortcutManager: ObservableObject {
         }
     }
 
-    func stop() {
-        isSuspended = false
-        hotKeys.removeAll()
-    }
-
-    /// 已注册的组合会被系统截走，录制窗口收不到，还会误切换应用；录制期间全部注销。
-    func suspendHotKeys() {
-        isSuspended = true
-        hotKeys.removeAll()
-    }
-
-    func resumeHotKeys() {
-        guard isSuspended else { return }
-        isSuspended = false
-        start()
-    }
-
     func problem(with candidate: AppShortcut) -> String? {
         guard candidate.isValid else { return candidate.hasPrimaryModifier ? AppShortcut.keyHint : AppShortcut.modifierHint }
         return shortcuts.first { $0.id != candidate.id && $0.combo == candidate.combo }
             .map { "\(candidate.label) 已用于「\($0.displayName)」" }
     }
 
-    /// 按 `id` 新增或替换。失败时返回原因，已有配置和快捷键保持不变。
+    /// 按 `id` 新增或替换。失败时返回原因，已有配置和快捷键保持不变。挂起期间只保存，恢复时再注册。
     func save(_ candidate: AppShortcut) -> String? {
         if let problem = problem(with: candidate) { return problem }
-        if let failure = register(candidate) { return failure }
+        isActive = true
+        if !shouldSuspendHotKeys, let failure = register(candidate) { return failure }
         if let index = shortcuts.firstIndex(where: { $0.id == candidate.id }) {
             shortcuts[index] = candidate
         } else {

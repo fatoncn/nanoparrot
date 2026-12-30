@@ -4,6 +4,12 @@
 
 日志格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
 
+## [0.2.8] - 2026-12-30
+
+### 新增
+
+- **远程桌面在前台时自动让出应用快捷键**：切到「屏幕共享」、常见远程桌面客户端或虚拟机窗口时，本机的应用快捷键会临时停用，同样的组合键由远端系统接收；切回其他应用立即恢复。默认开启，可在「应用快捷键」页关闭，不需要任何系统权限。
+
 ## [0.2.7] - 2026-12-30
 
 ### 新增
@@ -164,6 +170,7 @@
 - **故障层自动定位与顺滑交互**：当当前最高优先级告警归因于某网络层时，点开弹窗自动切换至该故障层；点击弹窗外部区域或切换前台应用自动收起弹窗；内联无下拉框设置条支持修改直连目标、代理模式与 `SMAppService` 登录时自启，底栏展示当前版本号。
 - **通用二进制发行包与自动发版流程**：新增正式圆角应用图标 `AppIcon.icns`、`VERSION` 单一版本真源、`./scripts/build-app.sh --universal`（同时包含 `arm64` 与 `x86_64` 的 macOS Universal `.zip` 与 `.sha256` 校验文件）以及基于 Git Tag 的 GitHub Release 自动打包发布工作流。
 
+[0.2.8]: https://github.com/fatoncn/nanoparrot/compare/v0.2.7...v0.2.8
 [0.2.7]: https://github.com/fatoncn/nanoparrot/compare/v0.2.6...v0.2.7
 [0.2.6]: https://github.com/fatoncn/nanoparrot/compare/v0.2.5...v0.2.6
 [0.2.5]: https://github.com/fatoncn/nanoparrot/compare/v0.2.4...v0.2.5
