@@ -129,25 +129,33 @@ final class AppShortcutTests: XCTestCase {
             kVK_ANSI_A, kVK_ANSI_B, kVK_ANSI_C, kVK_ANSI_D, kVK_ANSI_E, kVK_ANSI_F, kVK_ANSI_G, kVK_ANSI_H, kVK_ANSI_I,
             kVK_ANSI_J, kVK_ANSI_K, kVK_ANSI_L, kVK_ANSI_M, kVK_ANSI_N, kVK_ANSI_O, kVK_ANSI_P, kVK_ANSI_Q, kVK_ANSI_R,
             kVK_ANSI_S, kVK_ANSI_T, kVK_ANSI_U, kVK_ANSI_V, kVK_ANSI_W, kVK_ANSI_X, kVK_ANSI_Y, kVK_ANSI_Z,
-            kVK_ANSI_0, kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9
+            kVK_ANSI_0, kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9,
+            50, 27, 24, 33, 30, 42, 41, 39, 43, 47, 44, 49, 36, 48, 123, 124, 126, 125,
+            122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111
         ].map(UInt32.init)
         XCTAssertEqual(AppShortcut.keys.map(\.code), expected)
-        XCTAssertEqual(AppShortcut.keys.map(\.label).joined(), "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+        XCTAssertEqual(
+            AppShortcut.keys.map(\.label).joined(),
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789`-=[]\\;',./Space↩⇥←→↑↓F1F2F3F4F5F6F7F8F9F10F11F12"
+        )
+        XCTAssertEqual(Set(AppShortcut.keys.map(\.code)).count, AppShortcut.keys.count)
         XCTAssertEqual(shortcut().label, "⌃⌥E")
         let all = shortcut(key: kVK_ANSI_7, modifiers: [.command, .shift, .option, .control])
         XCTAssertEqual(all.label, "⌃⌥⇧⌘7")
         XCTAssertEqual(all.combo.carbonModifiers, UInt32(controlKey | optionKey | shiftKey | cmdKey))
     }
 
-    func testValidationRequiresPrimaryModifierAndLetterOrDigit() {
+    func testValidationRequiresPrimaryModifierAndSupportedKey() {
         for modifier in [ShortcutModifier.command, .option, .control] {
             XCTAssertTrue(shortcut(modifiers: [modifier]).isValid)
             XCTAssertTrue(shortcut(modifiers: [modifier, .shift]).isValid)
         }
         XCTAssertFalse(shortcut(modifiers: []).isValid)
         XCTAssertFalse(shortcut(modifiers: [.shift]).isValid)
-        XCTAssertFalse(shortcut(key: kVK_Space).isValid)
-        XCTAssertFalse(shortcut(key: kVK_F1).isValid)
+        XCTAssertTrue(shortcut(key: kVK_Space).isValid)
+        XCTAssertTrue(shortcut(key: kVK_F1).isValid)
+        XCTAssertFalse(shortcut(key: kVK_F1, modifiers: []).isValid)
+        for key in [kVK_F13, kVK_Escape, kVK_Delete, kVK_ANSI_Keypad1] { XCTAssertFalse(shortcut(key: key).isValid) }
 
         let backend = FakeBackend()
         let manager = manager(makeDefaults(), backend)
@@ -642,55 +650,54 @@ final class AppShortcutTests: XCTestCase {
         XCTAssertEqual(restarted.shortcuts, [item])
     }
 
-    /// 保存成功后表单保留刚用过的组合；未选应用时不得把它提示为重复。
-    func testNoDuplicateWarningUntilAnAppIsSelected() {
-        func height(savedKey: Int) -> CGFloat {
-            let manager = manager(makeDefaults(), FakeBackend())
-            XCTAssertNil(manager.save(shortcut(key: savedKey)))
-            return host(AppShortcutSettingsSection(manager: manager).frame(width: 310)).fittingSize.height
-        }
-        // 表单默认组合是 ⌃⌥A；提示会多占一行。
-        XCTAssertEqual(height(savedKey: kVK_ANSI_A), height(savedKey: kVK_ANSI_E), accuracy: 0.5)
-    }
-
+    /// 已绑定行、录制态、冲突提示与搜索空态里的每段文字；坐标取自固定宽度 330 的版式。
     func testShortcutSectionContrast() throws {
+        let apps = [AppChoice(bundleID: "com.example.free", path: "/Apps/Free.app", name: "Free")]
         for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
-            let manager = sampleManager(makeDefaults())
-            let content = AppShortcutSettingsSection(manager: manager)
-            let view = host(
-                content.font(.system(size: 12)).controlSize(.small).padding(10).frame(width: 330).cardSurface()
-                    .background { PopoverBackdrop() },
-                appearance
-            )
-            let rep = try XCTUnwrap(NSBitmapImageRep(
-                bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width * 2), pixelsHigh: Int(view.bounds.height * 2),
-                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
-            ))
-            rep.size = view.bounds.size
-            view.cacheDisplay(in: view.bounds, to: rep)
-            if let directory = ProcessInfo.processInfo.environment["NANOPARROT_PREVIEW_DIR"] {
-                try rep.representation(using: .png, properties: [:])?
-                    .write(to: URL(fileURLWithPath: directory).appendingPathComponent("shortcuts-\(name).png"))
-            }
-            // 第一行 10…27，第二行 33…50，冲突提示 52 起；单位 pt。
-            let regions: [(String, Range<Int>, Range<Int>)] = [
-                ("应用名", 34..<70, 12..<26), ("组合键", 255..<290, 12..<26), ("删除", 295..<319, 12..<26),
-                ("重试", 268..<291, 35..<49), ("冲突提示", 12..<200, 53..<64)
-            ]
-            for (label, xs, ys) in regions {
-                var counts: [[Int]: Int] = [:]
-                for y in (ys.lowerBound * 2)..<(ys.upperBound * 2) {
-                    for x in (xs.lowerBound * 2)..<(xs.upperBound * 2) {
-                        var pixel = [0, 0, 0, 0]
-                        rep.getPixel(&pixel, atX: x, y: y)
-                        counts[pixel, default: 0] += 1
-                    }
+            func check(_ manager: AppShortcutManager, query: String = "", _ regions: [(String, Range<Int>, Range<Int>)]) throws {
+                let content = AppShortcutSettingsSection(manager: manager, apps: apps, query: query)
+                let view = host(
+                    content.font(.system(size: 12)).controlSize(.small).padding(10).frame(width: 330).cardSurface()
+                        .background { PopoverBackdrop() },
+                    appearance
+                )
+                let rep = try XCTUnwrap(NSBitmapImageRep(
+                    bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width * 2), pixelsHigh: Int(view.bounds.height * 2),
+                    bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                    colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+                ))
+                rep.size = view.bounds.size
+                view.cacheDisplay(in: view.bounds, to: rep)
+                if let directory = ProcessInfo.processInfo.environment["NANOPARROT_PREVIEW_DIR"] {
+                    try rep.representation(using: .png, properties: [:])?
+                        .write(to: URL(fileURLWithPath: directory).appendingPathComponent("shortcuts-\(name)-\(regions[0].0).png"))
                 }
-                let base = try XCTUnwrap(counts.max { $0.value < $1.value }).key
-                let ratio = counts.keys.map { contrast($0, base) }.max() ?? 0
-                XCTAssertGreaterThanOrEqual(ratio, 4.5, "\(name) \(label)")
+                for (label, xs, ys) in regions {
+                    var counts: [[Int]: Int] = [:]
+                    for y in (ys.lowerBound * 2)..<(ys.upperBound * 2) {
+                        for x in (xs.lowerBound * 2)..<(xs.upperBound * 2) {
+                            var pixel = [0, 0, 0, 0]
+                            rep.getPixel(&pixel, atX: x, y: y)
+                            counts[pixel, default: 0] += 1
+                        }
+                    }
+                    let base = try XCTUnwrap(counts.max { $0.value < $1.value }).key
+                    let ratio = counts.keys.map { contrast($0, base) }.max() ?? 0
+                    XCTAssertGreaterThanOrEqual(ratio, 4.5, "\(name) \(label)")
+                }
             }
+            // 搜索框 10…32，第一行 40…60，第二行 66…86，冲突提示 88 起，添加列表 119 起；单位 pt。
+            let idle = sampleManager(makeDefaults())
+            try check(idle, [
+                ("搜索占位", 18..<200, 14..<28), ("应用名", 34..<70, 43..<57), ("组合键", 262..<288, 44..<56),
+                ("删除", 295..<319, 43..<57), ("重试", 268..<291, 69..<83), ("冲突提示", 12..<200, 89..<100),
+                ("录入入口", 245..<312, 123..<135)
+            ])
+            let recording = sampleManager(makeDefaults())
+            recording.recorder.toggle(ShortcutRow.rows(shortcuts: recording.shortcuts, apps: apps).bound[0])
+            defer { recording.recorder.cancel() }
+            try check(recording, [("录制中", 215..<282, 44..<56)])
+            try check(idle, query: "无匹配", [("空态", 100..<230, 62..<82), ("清空按钮", 298..<312, 14..<28)])
         }
     }
 
@@ -724,5 +731,257 @@ final class AppShortcutTests: XCTestCase {
         XCTAssertEqual(Set(apps.map(\.path)).count, apps.count)
         XCTAssertEqual(Set(apps.map(\.name)).count, apps.count)
         XCTAssertEqual(apps.map(\.name), apps.map(\.name).sorted { $0.localizedStandardCompare($1) == .orderedAscending })
+        XCTAssertTrue(apps.filter { $0.matches("terminal") }.contains { $0.bundleID == "com.apple.Terminal" }, "英文文件名不随系统语言变化")
+        XCTAssertEqual(AppChoice.defaultDirectories.last?.path, NSHomeDirectory() + "/Applications")
+    }
+
+    // MARK: - 搜索
+
+    func testScanCoversInjectedUserDirectoryAndOneNestedLevel() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("nanoparrot-scan-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        func install(_ path: String, _ info: [String: String]) throws {
+            let contents = root.appendingPathComponent(path).appendingPathComponent("Contents", isDirectory: true)
+            try fm.createDirectory(at: contents, withIntermediateDirectories: true)
+            try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+                .write(to: contents.appendingPathComponent("Info.plist"))
+        }
+        try install("Applications/Alpha.app", [
+            "CFBundleIdentifier": "com.example.alpha", "CFBundleName": "ShortName", "CFBundleDisplayName": "Long Title"
+        ])
+        try install("Applications/Web Apps/Beta.app", ["CFBundleIdentifier": "com.example.beta"])
+        try install("Applications/a/b/TooDeep.app", ["CFBundleIdentifier": "com.example.deep"])
+        try install("Applications/NoID.app", ["CFBundleName": "NoID"])
+        let apps = AppChoice.installed(running: [], directories: [root.appendingPathComponent("Applications"), root.appendingPathComponent("Missing")])
+        XCTAssertEqual(apps.map(\.bundleID), ["com.example.alpha", "com.example.beta"])
+        let alpha = try XCTUnwrap(apps.first)
+        XCTAssertEqual(alpha.bundleFileName, "Alpha")
+        XCTAssertEqual(alpha.infoNames, ["ShortName", "Long Title"])
+        for query in ["alpha", "shortname", "long t"] { XCTAssertEqual(apps.filter { $0.matches(query) }.map(\.name), ["Alpha"], query) }
+    }
+
+    private let sampleApps = [
+        AppChoice(
+            bundleID: "com.apple.Terminal", path: "/Apps/Utilities/Terminal.app", name: "终端",
+            bundleFileName: "Terminal", infoNames: ["Terminal"]
+        ),
+        AppChoice(bundleID: "com.apple.Notes", path: "/Apps/Notes.app", name: "备忘录", bundleFileName: "Notes"),
+        AppChoice(bundleID: "com.example.target", path: "/Apps/Target.app", name: "目标", bundleFileName: "Target", infoNames: ["Tgt"])
+    ]
+
+    func testSearchMatchesLocalizedNameFileNameInfoNameAndBundleID() {
+        func found(_ query: String) -> [String] { sampleApps.filter { $0.matches(query) }.map(\.name) }
+        XCTAssertEqual(found("终端"), ["终端"])
+        XCTAssertEqual(found("  tErMi \n"), ["终端"])
+        XCTAssertEqual(found("备忘"), ["备忘录"])
+        XCTAssertEqual(found("notes"), ["备忘录"])
+        XCTAssertEqual(found("TGT"), ["目标"])
+        XCTAssertEqual(found("com.APPLE"), ["终端", "备忘录"])
+        XCTAssertEqual(found(" "), ["终端", "备忘录", "目标"])
+        XCTAssertEqual(found("不存在"), [])
+    }
+
+    func testRowsPutBoundAppsFirstAndKeepUninstalledOnes() {
+        let gone = shortcut("Gone", key: kVK_ANSI_G)
+        let all = ShortcutRow.rows(shortcuts: [shortcut(), gone], apps: sampleApps)
+        XCTAssertEqual(all.bound.map(\.name), ["Target", "Gone"])
+        XCTAssertEqual(all.unbound.map(\.name), ["终端", "备忘录"], "已绑定的不再出现在添加列表")
+        func bound(_ query: String) -> [String] { ShortcutRow.rows(shortcuts: [shortcut(), gone], apps: sampleApps, query: query).bound.map(\.name) }
+        XCTAssertEqual(bound("目标"), ["Target"], "已绑定的也按当前应用名匹配")
+        XCTAssertEqual(bound("gone"), ["Gone"])
+        XCTAssertEqual(bound("com.example"), ["Target", "Gone"])
+        XCTAssertEqual(bound("终端"), [])
+    }
+
+    // MARK: - 录制判定
+
+    private func interpret(_ key: Int, _ flags: NSEvent.ModifierFlags = [], isRepeat: Bool = false) -> ShortcutKeyRecorder.Action {
+        ShortcutKeyRecorder.interpret(type: .keyDown, keyCode: UInt16(key), flags: flags, isRepeat: isRepeat)
+    }
+
+    func testInterpretRecordsEverySupportedKey() {
+        for key in AppShortcut.keys {
+            XCTAssertEqual(
+                interpret(Int(key.code), [.control, .option]), .record(keyCode: key.code, modifiers: [.control, .option]), key.label
+            )
+        }
+        // 功能键与方向键自带 `.function` / `.numericPad`，大写锁定也不影响判定。
+        XCTAssertEqual(
+            interpret(kVK_LeftArrow, [.command, .shift, .function, .numericPad, .capsLock]),
+            .record(keyCode: UInt32(kVK_LeftArrow), modifiers: [.shift, .command])
+        )
+        XCTAssertEqual(shortcut(key: kVK_Space).label, "⌃⌥Space")
+        XCTAssertEqual(shortcut(key: kVK_F12, modifiers: [.command]).label, "⌘F12")
+        XCTAssertEqual(shortcut(key: kVK_ANSI_Backslash).label, "⌃⌥\\")
+    }
+
+    func testInterpretRejectsBareUnsupportedAndReservedKeys() {
+        for flags in [NSEvent.ModifierFlags(), .shift, .capsLock, .function] {
+            XCTAssertEqual(interpret(kVK_ANSI_T, flags), .reject("快捷键需至少包含 ⌃、⌥ 或 ⌘ 之一"))
+        }
+        for key in [kVK_F13, kVK_ANSI_Keypad1, kVK_Escape, kVK_Delete] {
+            XCTAssertEqual(interpret(key, .control), .reject("不支持这个按键，请换一个"))
+        }
+        let reserved: [(Int, NSEvent.ModifierFlags)] = [
+            (kVK_ANSI_W, .command), (kVK_ANSI_Q, .command), (kVK_ANSI_H, .command), (kVK_ANSI_M, .command),
+            (kVK_ANSI_H, [.command, .option]), (kVK_ANSI_Q, [.command, .shift]), (kVK_ANSI_Q, [.command, .control]),
+            (kVK_Tab, .command), (kVK_Space, .command), (kVK_ANSI_V, .command), (kVK_ANSI_Comma, .command)
+        ]
+        for (key, flags) in reserved {
+            guard case .reject(let reason) = interpret(key, flags) else { XCTFail("\(key) 应被拒绝"); continue }
+            XCTAssertTrue(reason.contains("系统保留快捷键"), reason)
+        }
+        let allowed: [(Int, NSEvent.ModifierFlags)] = [
+            (kVK_ANSI_W, .control), (kVK_ANSI_Q, [.control, .option, .command]), (kVK_ANSI_V, [.command, .option])
+        ]
+        for (key, flags) in allowed {
+            guard case .record = interpret(key, flags) else { XCTFail("\(key) 应可录制"); continue }
+        }
+    }
+
+    func testInterpretCancelsPreviewsAndIgnoresRepeat() {
+        for key in [kVK_Escape, kVK_Delete, kVK_ForwardDelete] {
+            XCTAssertEqual(interpret(key), .cancel)
+            XCTAssertEqual(interpret(key, [.shift, .function]), .cancel)
+        }
+        XCTAssertEqual(interpret(kVK_ANSI_T, .control, isRepeat: true), .ignore)
+        XCTAssertEqual(interpret(kVK_Escape, isRepeat: true), .ignore)
+        func changed(_ flags: NSEvent.ModifierFlags) -> ShortcutKeyRecorder.Action {
+            ShortcutKeyRecorder.interpret(type: .flagsChanged, keyCode: UInt16(kVK_Control), flags: flags)
+        }
+        XCTAssertEqual(changed([.command, .option, .control]), .preview([.control, .option, .command]))
+        XCTAssertEqual(changed([]), .preview([]))
+        XCTAssertEqual(ShortcutKeyRecorder.interpret(type: .keyUp, keyCode: 0, flags: .control), .ignore)
+    }
+
+    // MARK: - 录制流程
+
+    private func row(_ manager: AppShortcutManager, _ index: Int = 0) -> ShortcutRow {
+        ShortcutRow.rows(shortcuts: manager.shortcuts, apps: sampleApps).bound[index]
+    }
+
+    func testRecordingSuspendsHotKeysAndSavesInPlace() {
+        let defaults = makeDefaults()
+        let backend = FakeBackend()
+        let manager = manager(defaults, backend)
+        let items = [shortcut(), shortcut("Other", key: kVK_ANSI_O)]
+        items.forEach { XCTAssertNil(manager.save($0)) }
+        let recorder = manager.recorder
+
+        recorder.toggle(row(manager))
+        XCTAssertTrue(backend.active.isEmpty, "录制期间全部挂起")
+        XCTAssertEqual(backend.removals, 1)
+        XCTAssertFalse(backend.press(items[0].combo))
+        XCTAssertTrue(recorder.handle(.preview([.control])))
+        XCTAssertEqual(recorder.preview, [.control])
+        XCTAssertTrue(recorder.handle(.ignore))
+        XCTAssertTrue(recorder.handle(.reject("x")))
+        XCTAssertEqual(recorder.notice?.text, "x")
+        XCTAssertNotNil(recorder.target, "拒绝后继续等待按键")
+        XCTAssertTrue(backend.active.isEmpty)
+
+        XCTAssertTrue(recorder.handle(.record(keyCode: UInt32(kVK_F5), modifiers: [.option])))
+        XCTAssertNil(recorder.target)
+        XCTAssertNil(recorder.notice)
+        XCTAssertEqual(manager.shortcuts.map(\.id), items.map(\.id), "原地改键")
+        XCTAssertEqual(manager.shortcuts[0].label, "⌥F5")
+        XCTAssertEqual(Set(backend.active.values), Set(manager.shortcuts.map(\.combo)))
+        XCTAssertEqual(backend.active.count, 2)
+        XCTAssertEqual(self.manager(defaults, FakeBackend()).shortcuts, manager.shortcuts, "已落盘")
+        XCTAssertFalse(recorder.handle(.cancel), "非录制态不拦截按键")
+
+        // 未绑定的应用：新增一条。
+        recorder.toggle(ShortcutRow(app: sampleApps[0]))
+        recorder.handle(.record(keyCode: UInt32(kVK_ANSI_T), modifiers: [.control, .option]))
+        XCTAssertEqual(manager.shortcuts.last?.bundleID, "com.apple.Terminal")
+        XCTAssertEqual(manager.shortcuts.last?.displayName, "终端")
+        XCTAssertEqual(backend.active.count, 3)
+    }
+
+    func testRecordingConflictsKeepEveryWorkingKey() {
+        let backend = FakeBackend()
+        let manager = manager(makeDefaults(), backend)
+        let items = [shortcut(), shortcut("Other", key: kVK_ANSI_O)]
+        items.forEach { XCTAssertNil(manager.save($0)) }
+        let taken = shortcut(key: kVK_ANSI_R).combo
+        backend.failures = [taken: OSStatus(eventHotKeyExistsErr)]
+        for (combo, message) in [(items[1].combo, "⌃⌥O 已用于「Other」"), (taken, "⌃⌥R 已被其他应用占用，请换一个组合")] {
+            manager.recorder.toggle(row(manager))
+            XCTAssertNil(manager.recorder.notice, "新一次录制清除旧提示")
+            manager.recorder.handle(.record(keyCode: combo.keyCode, modifiers: [.control, .option]))
+            XCTAssertNil(manager.recorder.target)
+            XCTAssertEqual(manager.recorder.notice?.text, message)
+            XCTAssertEqual(manager.recorder.notice?.target, items[0].id.uuidString)
+            XCTAssertEqual(manager.shortcuts, items)
+            XCTAssertEqual(Set(backend.active.values), Set(items.map(\.combo)))
+        }
+    }
+
+    func testCancelSwitchRowAndStopAreIdempotent() {
+        let backend = FakeBackend()
+        let manager = manager(makeDefaults(), backend)
+        let items = [shortcut(), shortcut("Other", key: kVK_ANSI_O)]
+        items.forEach { XCTAssertNil(manager.save($0)) }
+        let recorder = manager.recorder
+        func assertRestored(_ step: String) {
+            XCTAssertNil(recorder.target, step)
+            XCTAssertNil(recorder.notice, step)
+            XCTAssertEqual(manager.shortcuts, items, step)
+            XCTAssertEqual(backend.active.values.map(\.keyCode).sorted(), items.map(\.keyCode).sorted(), step)
+        }
+        recorder.toggle(row(manager))
+        recorder.toggle(row(manager, 1))
+        XCTAssertEqual(recorder.target, items[1].id.uuidString, "同一时刻只录制一行")
+        XCTAssertTrue(backend.active.isEmpty)
+        recorder.toggle(row(manager, 1))
+        assertRestored("再次点击")
+        recorder.toggle(row(manager))
+        recorder.handle(.cancel)
+        assertRestored("Esc")
+        let count = backend.log.count
+        recorder.cancel()
+        manager.resumeHotKeys()
+        XCTAssertEqual(backend.log.count, count, "重复恢复不再注册")
+
+        recorder.toggle(row(manager))
+        manager.stop()
+        recorder.cancel()
+        XCTAssertTrue(backend.active.isEmpty, "退出应用后不再恢复")
+    }
+
+    /// 录制期间组合被别的应用抢走：恢复时标出来并可重试；启动时失败、恢复时成功的则清除提示。
+    func testResumeReportsLostKeysAndClearsRecoveredOnes() {
+        let backend = FakeBackend()
+        let manager = manager(makeDefaults(), backend)
+        let item = shortcut()
+        XCTAssertNil(manager.save(item))
+        manager.recorder.toggle(row(manager))
+        backend.failures = [item.combo: OSStatus(eventHotKeyExistsErr)]
+        manager.recorder.cancel()
+        XCTAssertEqual(manager.unregistered, [item.id])
+        XCTAssertNotNil(manager.issues[item.id])
+        backend.failures = [:]
+        manager.recorder.toggle(row(manager))
+        manager.recorder.cancel()
+        XCTAssertTrue(manager.unregistered.isEmpty)
+        XCTAssertNil(manager.issues[item.id])
+        XCTAssertEqual(Array(backend.active.values), [item.combo])
+    }
+
+    /// v0.2.6 写入的原始 JSON，字段与键码固定写出，不经当前代码生成。
+    func testStoredV026RecordsLoadUnchanged() throws {
+        let defaults = makeDefaults()
+        let json = #"[{"id":"6B1F3C52-0B0E-4B6A-9E0B-2D1B7C1C5A01","bundleID":"com.apple.Terminal","displayName":"终端","# +
+            #""appURLPath":"/System/Applications/Utilities/Terminal.app","keyCode":17,"modifiers":["control","option"]},"# +
+            #"{"id":"6B1F3C52-0B0E-4B6A-9E0B-2D1B7C1C5A02","bundleID":"com.example.w","displayName":"W","keyCode":13,"modifiers":["command"]}]"#
+        defaults.set(Data(json.utf8), forKey: AppShortcutManager.defaultsKey)
+        let backend = FakeBackend()
+        let manager = manager(defaults, backend)
+        manager.start()
+        XCTAssertEqual(manager.shortcuts.map(\.label), ["⌃⌥T", "⌘W"], "已保存的保留组合照常可用")
+        XCTAssertEqual(manager.shortcuts.map(\.id.uuidString.last), ["1", "2"])
+        XCTAssertEqual(backend.active.count, 2)
+        XCTAssertEqual(defaults.data(forKey: AppShortcutManager.defaultsKey), Data(json.utf8), "读取不改写存量数据")
     }
 }

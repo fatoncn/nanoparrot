@@ -42,6 +42,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         window.contentMaxSize = NSSize(width: Self.contentSize.width, height: Self.heightRange.upperBound)
         window.delegate = self
         window.center()
+        // 辅助功能可在窗口未激活时触发录制；此时收不到按键，也等不到失焦，先前置窗口。
+        shortcuts.recorder.onBegin = { [weak window] in
+            guard let window, !window.isKeyWindow else { return }
+            activate()
+            window.makeKeyAndOrderFront(nil)
+        }
     }
 
     func show(_ tab: SettingsTab) {
@@ -60,7 +66,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         window.makeKeyAndOrderFront(nil)
     }
 
+    func windowDidResignKey(_ notification: Notification) { shortcuts.recorder.cancel() }
+
     func windowWillClose(_ notification: Notification) {
+        shortcuts.recorder.cancel()
         window.contentView?.subviews.forEach { $0.removeFromSuperview() }
     }
 
@@ -116,6 +125,7 @@ struct SettingsWindowView: View {
         .controlSize(.small)
         .frame(width: SettingsWindowController.contentSize.width)
         .background { PopoverBackdrop() }
+        .onChange(of: navigation.tab) { shortcuts.recorder.cancel() }
     }
 
     private func page<Content: View>(_ tab: SettingsTab, @ViewBuilder content: () -> Content) -> some View {

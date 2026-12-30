@@ -5,23 +5,38 @@ struct AppChoice: Hashable, Identifiable, Sendable {
     let bundleID: String
     let path: String
     var name: String
+    /// `.app` 包的文件名，通常是英文名。
+    var bundleFileName = ""
+    /// `CFBundleName` 与 `CFBundleDisplayName`，未经本地化。
+    var infoNames: [String] = []
     var id: String { path }
 
+    static let defaultDirectories = [
+        URL(fileURLWithPath: "/Applications"), URL(fileURLWithPath: "/System/Applications"),
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
+    ]
+
     /// 正在运行的普通应用，加上系统与用户应用目录（含一层子目录，如「实用工具」）中的应用。
-    static func installed(running: [URL]) -> [AppChoice] {
+    static func installed(running: [URL], directories: [URL] = defaultDirectories) -> [AppChoice] {
         let fm = FileManager.default
         func contents(_ url: URL) -> [URL] {
             (try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: [.isDirectoryKey], options: .skipsHiddenFiles)) ?? []
         }
-        let top = ["/Applications", "/System/Applications"].flatMap { contents(URL(fileURLWithPath: $0)) }
+        let top = directories.flatMap(contents)
         let nested = top.filter { $0.pathExtension != "app" && $0.hasDirectoryPath }.flatMap(contents)
         var byPath: [String: AppChoice] = [:]
         for url in running + top + nested where url.pathExtension == "app" {
-            let path = url.resolvingSymlinksInPath().path
-            guard byPath[path] == nil, let bundleID = url.appBundleID,
-                  bundleID != Bundle.main.bundleIdentifier else { continue }
+            let resolved = url.resolvingSymlinksInPath()
+            let path = resolved.path
+            guard byPath[path] == nil else { continue }
+            let info = url.appInfo
+            guard let bundleID = info["CFBundleIdentifier"] as? String, bundleID != Bundle.main.bundleIdentifier else { continue }
             let name = fm.displayName(atPath: path)
-            byPath[path] = AppChoice(bundleID: bundleID, path: path, name: name.hasSuffix(".app") ? String(name.dropLast(4)) : name)
+            byPath[path] = AppChoice(
+                bundleID: bundleID, path: path, name: name.hasSuffix(".app") ? String(name.dropLast(4)) : name,
+                bundleFileName: resolved.deletingPathExtension().lastPathComponent,
+                infoNames: ["CFBundleName", "CFBundleDisplayName"].compactMap { info[$0] as? String }
+            )
         }
         // 同名应用附上所在目录，便于区分多个副本。
         let names = Dictionary(grouping: byPath.values, by: \.name)
@@ -32,105 +47,134 @@ struct AppChoice: Hashable, Identifiable, Sendable {
             return copy
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
+
+    func matches(_ query: String) -> Bool {
+        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return query.isEmpty || ([name, bundleFileName, bundleID] + infoNames).contains { $0.localizedStandardContains(query) }
+    }
+}
+
+/// 列表中的一行：已绑定的应用带快捷键记录，未绑定的没有。
+struct ShortcutRow: Identifiable {
+    let app: AppChoice
+    var shortcut: AppShortcut?
+    var id: String { shortcut?.id.uuidString ?? app.path }
+    var name: String { shortcut?.displayName ?? app.name }
+
+    /// 已绑定的在前；应用已卸载时仍保留记录，可按保存的名称搜索。
+    static func rows(shortcuts: [AppShortcut], apps: [AppChoice], query: String = "") -> (bound: [ShortcutRow], unbound: [ShortcutRow]) {
+        let bound = shortcuts.map { shortcut in
+            let app = apps.first { $0.path == shortcut.appURLPath } ?? apps.first { $0.bundleID == shortcut.bundleID }
+            var choice = app ?? AppChoice(bundleID: shortcut.bundleID, path: shortcut.appURLPath ?? "", name: shortcut.displayName)
+            choice.infoNames.append(shortcut.displayName)
+            return ShortcutRow(app: choice, shortcut: shortcut)
+        }
+        let used = Set(shortcuts.map(\.bundleID))
+        let unbound = apps.filter { !used.contains($0.bundleID) }.map { ShortcutRow(app: $0) }
+        return (bound.filter { $0.app.matches(query) }, unbound.filter { $0.app.matches(query) })
+    }
 }
 
 struct AppShortcutSettingsSection: View {
-    @ObservedObject var manager: AppShortcutManager
-    @State private var apps: [AppChoice] = []
-    @State private var selectedPath = ""
-    @State private var modifiers: Set<ShortcutModifier> = [.control, .option]
-    @State private var keyCode = AppShortcut.keys[0].code
-    @State private var saveError = ""
+    @ObservedObject private var manager: AppShortcutManager
+    @ObservedObject private var recorder: ShortcutRecorder
+    @State private var apps: [AppChoice]?
+    @State private var query: String
+    @FocusState private var searching: Bool
+
+    /// `apps` 与 `query` 仅供测试和预览注入；默认扫描本机应用。
+    init(manager: AppShortcutManager, apps: [AppChoice]? = nil, query: String = "") {
+        self.manager = manager
+        recorder = manager.recorder
+        _apps = State(initialValue: apps)
+        _query = State(initialValue: query)
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(manager.shortcuts) { shortcutRow($0) }
-            if !manager.shortcuts.isEmpty { Divider() }
-            editor
+        let isFiltering = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let rows = ShortcutRow.rows(shortcuts: manager.shortcuts, apps: apps ?? [], query: query)
+        return VStack(alignment: .leading, spacing: 8) {
+            BoxedField(prompt: "搜索应用（支持中英文名称或 Bundle ID）…", text: $query, clearable: true)
+                .focused($searching)
+            if isFiltering {
+                list(rows.bound + rows.unbound, empty: "未找到匹配的应用")
+            } else {
+                if !rows.bound.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) { ForEach(rows.bound, content: rowView) }
+                    Divider()
+                }
+                list(rows.unbound, empty: "没有可添加的应用")
+            }
         }
         .task {
+            guard apps == nil else { return }
             let running = NSWorkspace.shared.runningApplications
                 .filter { $0.activationPolicy == .regular }.compactMap(\.bundleURL)
             apps = await Task.detached { AppChoice.installed(running: running) }.value
         }
+        .onChange(of: searching) { if searching { recorder.cancel() } }
+        .onChange(of: query) { recorder.cancel() }
+        .onDisappear { recorder.cancel() }
     }
 
-    /// 同一应用再次保存即改键，沿用原记录。
-    private var draft: AppShortcut? {
-        guard let app = apps.first(where: { $0.path == selectedPath }) else { return nil }
-        return AppShortcut(
-            id: manager.shortcuts.first { $0.bundleID == app.bundleID }?.id ?? UUID(),
-            bundleID: app.bundleID, displayName: app.name, appURLPath: app.path, keyCode: keyCode,
-            modifiers: ShortcutModifier.allCases.filter(modifiers.contains)
-        )
-    }
-
-    private var editor: some View {
-        let draft = draft
-        let problem = draft.flatMap(manager.problem)
-        let canSave = draft != nil && problem == nil
-        let message = problem ?? saveError
-        return VStack(alignment: .leading, spacing: 5) {
-            Picker("应用", selection: $selectedPath) {
-                Text(apps.isEmpty ? "正在读取应用…" : "选择应用").tag("")
-                ForEach(apps) { Text($0.name).tag($0.path) }
-            }
-            .labelsHidden()
-            .frame(maxWidth: .infinity, alignment: .leading)
-            HStack(spacing: 5) {
-                ForEach(ShortcutModifier.allCases, id: \.self, content: modifierChip)
-                Picker("主键", selection: $keyCode) {
-                    ForEach(AppShortcut.keys, id: \.code) { Text($0.label).tag($0.code) }
+    private func list(_ rows: [ShortcutRow], empty: String) -> some View {
+        ScrollView(.vertical) {
+            LazyVStack(alignment: .leading, spacing: 6) {
+                if rows.isEmpty {
+                    Text(apps == nil ? "正在读取应用…" : empty)
+                        .font(.caption).foregroundStyle(Palette.secondaryText.color)
+                        .frame(maxWidth: .infinity).padding(.top, 24)
                 }
-                .labelsHidden()
-                .frame(width: 62)
-                Spacer(minLength: 4)
-                InlineActionChip(title: "保存", enabled: canSave, prominent: canSave) {
-                    guard let draft else { return }
-                    saveError = manager.save(draft) ?? ""
-                    if saveError.isEmpty { selectedPath = "" }
-                }
+                ForEach(rows, content: rowView)
             }
-            if !message.isEmpty { SettingsNotice(message) }
         }
-        .onChange(of: keyCode) { saveError = "" }
-        .onChange(of: modifiers) { saveError = "" }
+        .frame(height: 220)
     }
 
-    private func modifierChip(_ modifier: ShortcutModifier) -> some View {
-        let selected = modifiers.contains(modifier)
-        return Button { modifiers.formSymmetricDifference([modifier]) } label: {
-            Text(modifier.symbol)
-                .fontWeight(selected ? .semibold : .regular)
-                .foregroundStyle(selected ? Palette.selectedText.color : .primary)
-                .frame(width: 30, height: 20)
-                .segmentSurface(selected: selected, cornerRadius: 5)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(modifier.rawValue)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    private func shortcutRow(_ shortcut: AppShortcut) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+    private func rowView(_ row: ShortcutRow) -> some View {
+        let notice = recorder.notice.flatMap { $0.target == row.id ? $0.text : nil }
+        return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
-                Image(nsImage: NSWorkspace.shared.icon(forFile: shortcut.appURLPath ?? ""))
+                Image(nsImage: NSWorkspace.shared.icon(forFile: row.app.path))
                     .resizable()
                     .frame(width: 16, height: 16)
                     .accessibilityHidden(true)
-                Text(shortcut.displayName).font(.caption).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                Text(row.name).font(.caption).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 4)
-                Text(shortcut.label).font(.caption).foregroundStyle(Palette.secondaryText.color)
-                if manager.unregistered.contains(shortcut.id) {
-                    Button("重试") { manager.retry(shortcut) }
-                        .buttonStyle(.plain).font(.caption).foregroundStyle(Palette.blueText.color)
-                }
-                Button("删除") { manager.delete(shortcut.id) }
-                    .buttonStyle(.plain).font(.caption).foregroundStyle(Palette.redText.color)
+                recordChip(row)
+                if let shortcut = row.shortcut { actions(shortcut) }
             }
-            .frame(height: 17)
-            if let issue = manager.issues[shortcut.id] { SettingsNotice(issue) }
+            .frame(height: 20)
+            if let text = notice ?? row.shortcut.flatMap({ manager.issues[$0.id] }) { SettingsNotice(text) }
         }
+    }
+
+    private func recordChip(_ row: ShortcutRow) -> some View {
+        let recording = recorder.target == row.id
+        let pressed = recorder.preview.map(\.symbol).joined()
+        let title = recording ? (pressed.isEmpty ? "请按下快捷键…" : pressed + "…") : row.shortcut?.label ?? "点击录入快捷键"
+        return InlineActionChip(title: title, enabled: true, prominent: recording) {
+            // 先让搜索框失焦，之后再点它才能识别为退出录制。
+            searching = false
+            recorder.toggle(row)
+        }
+        .accessibilityLabel("\(row.name) 快捷键")
+        .accessibilityValue(title)
+    }
+
+    @ViewBuilder
+    private func actions(_ shortcut: AppShortcut) -> some View {
+        if manager.unregistered.contains(shortcut.id) {
+            Button("重试") {
+                recorder.reset()
+                manager.retry(shortcut)
+            }
+            .buttonStyle(.plain).font(.caption).foregroundStyle(Palette.blueText.color)
+        }
+        Button("删除") {
+            recorder.reset()
+            manager.delete(shortcut.id)
+        }
+        .buttonStyle(.plain).font(.caption).foregroundStyle(Palette.redText.color)
     }
 }

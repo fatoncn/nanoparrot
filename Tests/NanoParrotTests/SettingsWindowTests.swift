@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import SwiftUI
 import XCTest
 @testable import NanoParrot
@@ -23,9 +24,11 @@ final class SettingsWindowTests: XCTestCase {
         return UserDefaults(suiteName: suite)!
     }
 
-    private func makeController(_ model: Monitor, activate: @escaping () -> Void = {}) -> SettingsWindowController {
+    private func makeController(
+        _ model: Monitor, shortcuts: AppShortcutManager? = nil, activate: @escaping () -> Void = {}
+    ) -> SettingsWindowController {
         let controller = SettingsWindowController(
-            model: model, shortcuts: AppShortcutManager(defaults: model.defaults), activate: activate
+            model: model, shortcuts: shortcuts ?? AppShortcutManager(defaults: model.defaults), activate: activate
         )
         controller.window.alphaValue = 0
         controller.window.setFrameOrigin(NSPoint(x: -4000, y: -4000))
@@ -35,8 +38,22 @@ final class SettingsWindowTests: XCTestCase {
 
     private func pump(_ seconds: Double = 0.1) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
 
-    private func fields(_ controller: SettingsWindowController) -> [NSTextField] {
+    private func allFields(_ controller: SettingsWindowController) -> [NSTextField] {
         controller.window.contentView.map(OffscreenPopover.editableFields) ?? []
+    }
+
+    /// 快捷键页常驻一个搜索框，靠同页内嵌的应用列表识别；站点表单的断言不计入它。
+    private func isSearchField(_ field: NSTextField) -> Bool {
+        func hasList(_ view: NSView) -> Bool { view is NSScrollView || view.subviews.contains(where: hasList) }
+        return field.enclosingScrollView?.documentView.map(hasList) ?? false
+    }
+
+    private func searchField(_ controller: SettingsWindowController) throws -> NSTextField {
+        try XCTUnwrap(allFields(controller).first(where: isSearchField))
+    }
+
+    private func fields(_ controller: SettingsWindowController) -> [NSTextField] {
+        allFields(controller).filter { !isSearchField($0) }
     }
 
     private func type(_ text: String, into field: NSTextField, in window: NSWindow) throws {
@@ -207,6 +224,165 @@ final class SettingsWindowTests: XCTestCase {
         try send("关闭")
         pump(0.2)
         XCTAssertFalse(window.isVisible)
+    }
+
+    // MARK: - 录制快捷键
+
+    private final class FakeBackend: CarbonHotKeyBackend {
+        private(set) var active: Set<UInt32> = []
+        func installHandler(_ onPress: @escaping @MainActor (UInt32) -> Bool) -> OSStatus { noErr }
+        func removeHandler() -> OSStatus { noErr }
+        func register(_ combo: KeyCombo, id: UInt32, ref: inout EventHotKeyRef?) -> OSStatus {
+            active.insert(id)
+            ref = OpaquePointer(bitPattern: UInt(id))
+            return noErr
+        }
+        func unregister(_ ref: EventHotKeyRef) { active.remove(UInt32(UInt(bitPattern: ref))) }
+    }
+
+    private func recordingFixture() -> (SettingsWindowController, AppShortcutManager, FakeBackend) {
+        let backend = FakeBackend()
+        let model = Monitor(defaults: makeDefaults(), gatewayProber: .stub)
+        let shortcuts = AppShortcutManager(defaults: model.defaults, hotKeys: AppHotKeys(backend: backend))
+        for (name, key) in [("A", UInt32(0)), ("B", 11)] {
+            XCTAssertNil(shortcuts.save(AppShortcut(
+                bundleID: "com.example.\(name)", displayName: name, keyCode: key, modifiers: [.control, .option]
+            )))
+        }
+        let controller = makeController(model, shortcuts: shortcuts)
+        controller.show(.shortcuts)
+        pump()
+        return (controller, shortcuts, backend)
+    }
+
+    private func send(
+        _ characters: String, code: UInt16, flags: NSEvent.ModifierFlags = [], to window: NSWindow
+    ) throws {
+        NSApp.sendEvent(try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters,
+            isARepeat: false, keyCode: code
+        )))
+        pump(0.05)
+    }
+
+    func testEveryExitPathRestoresHotKeys() throws {
+        let (controller, shortcuts, backend) = recordingFixture()
+        let window = controller.window
+        let recorder = shortcuts.recorder
+        let paths: [(String, () throws -> Void)] = [
+            ("保存", { try self.send("e", code: 14, flags: [.control, .option], to: window) }),
+            ("Esc", { try self.send("\u{1b}", code: 53, to: window) }),
+            ("切页", { controller.navigation.tab = .sites }),
+            ("失焦", { NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window) }),
+            ("点击搜索框", { XCTAssertTrue(window.makeFirstResponder(try self.searchField(controller))) }),
+            ("关窗", { window.performClose(nil) })
+        ]
+        for (name, leave) in paths {
+            controller.show(.shortcuts)
+            window.makeFirstResponder(nil)
+            pump()
+            recorder.toggle(ShortcutRow.rows(shortcuts: shortcuts.shortcuts, apps: []).bound[0])
+            XCTAssertNotNil(recorder.target, name)
+            XCTAssertTrue(backend.active.isEmpty, name)
+            try leave()
+            pump()
+            XCTAssertNil(recorder.target, name)
+            XCTAssertEqual(backend.active.count, 2, name)
+        }
+        XCTAssertFalse(window.isVisible)
+        XCTAssertEqual(shortcuts.shortcuts.map(\.label), ["⌃⌥E", "⌃⌥B"])
+    }
+
+    /// 搜索框有焦点时点胶囊进入录制，随后再点搜索框即退出；再次点击胶囊同样退出。
+    func testClickingChipAndSearchFieldTogglesRecording() throws {
+        let (controller, shortcuts, backend) = recordingFixture()
+        let window = controller.window
+        let root = try XCTUnwrap(window.contentView)
+        func click(x: CGFloat, fromTop y: CGFloat) throws {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(
+                    with: type, location: NSPoint(x: x, y: root.bounds.height - y), modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+                )))
+            }
+            pump()
+        }
+        let recorder = shortcuts.recorder
+        let first = shortcuts.shortcuts[0].id.uuidString
+        XCTAssertTrue(window.makeFirstResponder(try searchField(controller)))
+        pump()
+        // 首个已绑定行中线距顶 115pt，胶囊在右侧「删除」之前。
+        try click(x: 460, fromTop: 115)
+        XCTAssertEqual(recorder.target, first)
+        XCTAssertTrue(backend.active.isEmpty)
+        XCTAssertFalse(window.firstResponder is NSTextView, "搜索框应已失焦")
+        XCTAssertTrue(window.makeFirstResponder(try searchField(controller)))
+        pump()
+        XCTAssertNil(recorder.target)
+        XCTAssertEqual(backend.active.count, 2)
+
+        try click(x: 460, fromTop: 115)
+        XCTAssertEqual(recorder.target, first)
+        // 录制中的胶囊变宽，右缘不变。
+        try click(x: 460, fromTop: 115)
+        XCTAssertNil(recorder.target)
+        XCTAssertEqual(backend.active.count, 2)
+    }
+
+    /// 真实按键事件经应用分发：录制时 `⌘W` / `⌘Q` 只给提示，不关窗也不退出。
+    func testReservedKeysAreSwallowedOnlyWhileRecording() throws {
+        let (controller, shortcuts, backend) = recordingFixture()
+        let recorder = shortcuts.recorder
+        let window = controller.window
+        let previousMenu = NSApp.mainMenu
+        defer { NSApp.mainMenu = previousMenu }
+        let menu = SettingsMenu.make()
+        let recorded = ActionRecorder()
+        for item in menu.items.compactMap(\.submenu).flatMap(\.items) {
+            item.representedObject = item.title
+            item.target = recorded
+            item.action = #selector(ActionRecorder.record(_:))
+        }
+        NSApp.mainMenu = menu
+
+        recorder.toggle(ShortcutRow.rows(shortcuts: shortcuts.shortcuts, apps: []).bound[0])
+        for (key, code) in [("w", UInt16(13)), ("q", 12), ("h", 4), ("m", 46), ("v", 9)] {
+            try send(key, code: code, flags: .command, to: window)
+            XCTAssertEqual(recorder.notice?.text.contains("系统保留快捷键"), true, key)
+            XCTAssertNotNil(recorder.target, key)
+        }
+        XCTAssertEqual(recorded.actions, [])
+        XCTAssertTrue(window.isVisible)
+        XCTAssertTrue(backend.active.isEmpty)
+        recorder.cancel()
+
+        for (key, code) in [("v", UInt16(9)), ("c", 8), ("a", 0), ("x", 7), ("z", 6), ("w", 13)] {
+            try send(key, code: code, flags: .command, to: window)
+        }
+        XCTAssertEqual(recorded.actions, ["粘贴", "拷贝", "全选", "剪切", "撤销", "关闭"], "非录制态照常分发")
+    }
+
+    func testSearchFieldEditsAndKeepsQueryAcrossTabs() throws {
+        let (controller, shortcuts, _) = recordingFixture()
+        let field = try searchField(controller)
+        try type("no-such-app", into: field, in: controller.window)
+        XCTAssertEqual(try searchField(controller).stringValue, "no-such-app")
+        let editor = try XCTUnwrap(controller.window.firstResponder as? NSTextView)
+        editor.setSelectedRange(NSRange(location: 0, length: 0))
+        XCTAssertTrue(editor.tryToPerform(#selector(NSText.selectAll(_:)), with: nil))
+        XCTAssertEqual(editor.selectedRange().length, 11)
+        controller.show(.sites)
+        pump()
+        controller.show(.shortcuts)
+        pump()
+        XCTAssertEqual(try searchField(controller).stringValue, "no-such-app")
+        XCTAssertEqual(shortcuts.shortcuts.count, 2)
+        controller.window.makeFirstResponder(editor)
+        XCTAssertTrue(controller.window.tryToPerform(#selector(NSWindow.performClose(_:)), with: nil))
+        pump(0.2)
+        XCTAssertFalse(controller.window.isVisible)
     }
 
     // MARK: - 站点与代理
