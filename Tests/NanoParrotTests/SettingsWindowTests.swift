@@ -251,6 +251,7 @@ final class SettingsWindowTests: XCTestCase {
         let shortcuts = AppShortcutManager(
             defaults: model.defaults, hotKeys: AppHotKeys(backend: backend), frontmost: front ?? localFront
         )
+        shortcuts.start()
         for (name, key) in [("A", UInt32(0)), ("B", 11)] {
             XCTAssertNil(shortcuts.save(AppShortcut(
                 bundleID: "com.example.\(name)", displayName: name, keyCode: key, modifiers: [.control, .option]

@@ -239,7 +239,7 @@ final class AppShortcutManager: ObservableObject {
     private var frontmostBundleID: String?
     private var frontmostObserver: AnyCancellable?
     private var isRecordingShortcut = false
-    /// `stop()` 之后不再因前台切换等变化重新注册。
+    /// 只由 `start()` / `stop()` 改写；此外的时间里保存、前台切换都不注册。
     private var isActive = false
     /// 挂起与否只由这几个条件算出，不单独存状态，各原因互不覆盖。
     private var shouldSuspendHotKeys: Bool {
@@ -317,11 +317,10 @@ final class AppShortcutManager: ObservableObject {
             .map { "\(candidate.label) 已用于「\($0.displayName)」" }
     }
 
-    /// 按 `id` 新增或替换。失败时返回原因，已有配置和快捷键保持不变。挂起期间只保存，恢复时再注册。
+    /// 按 `id` 新增或替换。失败时返回原因，已有配置和快捷键保持不变。未启动或挂起期间只保存，之后再注册。
     func save(_ candidate: AppShortcut) -> String? {
         if let problem = problem(with: candidate) { return problem }
-        isActive = true
-        if !shouldSuspendHotKeys, let failure = register(candidate) { return failure }
+        if isActive, !shouldSuspendHotKeys, let failure = register(candidate) { return failure }
         if let index = shortcuts.firstIndex(where: { $0.id == candidate.id }) {
             shortcuts[index] = candidate
         } else {

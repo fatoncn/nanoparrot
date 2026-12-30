@@ -185,6 +185,7 @@ final class AppShortcutTests: XCTestCase {
 
         let backend = FakeBackend()
         let manager = manager(makeDefaults(), backend)
+        manager.start()
         XCTAssertNotNil(manager.save(shortcut(modifiers: [.shift])))
         XCTAssertTrue(manager.shortcuts.isEmpty)
         XCTAssertEqual(backend.installs, 0)
@@ -228,6 +229,7 @@ final class AppShortcutTests: XCTestCase {
     func testEditRegistersNewKeyBeforeReleasingOldOne() {
         let backend = FakeBackend()
         let manager = manager(makeDefaults(), backend)
+        manager.start()
         var edited = shortcut(key: kVK_ANSI_E)
         XCTAssertNil(manager.save(edited))
         edited.keyCode = UInt32(kVK_ANSI_R)
@@ -242,6 +244,7 @@ final class AppShortcutTests: XCTestCase {
         let workspace = FakeWorkspace()
         let defaults = makeDefaults()
         let manager = manager(defaults, backend, workspace)
+        manager.start()
         let original = shortcut(key: kVK_ANSI_E)
         let other = shortcut("Other", key: kVK_ANSI_O)
         XCTAssertNil(manager.save(original))
@@ -264,6 +267,7 @@ final class AppShortcutTests: XCTestCase {
         let workspace = FakeWorkspace()
         workspace.bundles["/Apps/Other.app"] = "com.example.other"
         let manager = manager(makeDefaults(), backend, workspace)
+        manager.start()
         var item = shortcut()
         XCTAssertNil(manager.save(item))
         item.bundleID = "com.example.other"
@@ -277,6 +281,7 @@ final class AppShortcutTests: XCTestCase {
     func testDuplicateAndSystemFailuresAreReported() {
         let backend = FakeBackend()
         let manager = manager(makeDefaults(), backend)
+        manager.start()
         XCTAssertNil(manager.save(shortcut()))
         XCTAssertEqual(manager.save(shortcut("Other")), "⌃⌥E 已用于「Target」")
         XCTAssertEqual(backend.log.count, 1, "本地重复不应触达系统注册")
@@ -303,6 +308,7 @@ final class AppShortcutTests: XCTestCase {
     func testSuccessStatusWithoutReferenceIsNotTreatedAsRegistered() {
         let backend = FakeBackend()
         let manager = manager(makeDefaults(), backend)
+        manager.start()
         let item = shortcut()
         backend.failures = [item.combo: noErr]
         XCTAssertEqual(manager.save(item), "⌃⌥E 注册失败（OSStatus \(paramErr)）")
@@ -453,6 +459,7 @@ final class AppShortcutTests: XCTestCase {
         let backend = FakeBackend()
         let workspace = FakeWorkspace()
         let manager = manager(makeDefaults(), backend, workspace, front: front)
+        manager.start()
         let item = shortcut()
         XCTAssertNil(manager.save(item))
         front.activate(screenSharing)
@@ -485,6 +492,31 @@ final class AppShortcutTests: XCTestCase {
         idleFront.activate("com.apple.finder")
         XCTAssertTrue(idleBackend.log.isEmpty)
         XCTAssertEqual(idle.shortcuts.count, 2)
+    }
+
+    /// 保存不等于启动：`start()` 之前、`stop()` 之后保存都只落盘，随后切换前台或结束录制也不注册。
+    func testSavingOutsideLifetimeOnlyPersists() {
+        for stopped in [false, true] {
+            let front = FakeFrontmost()
+            let defaults = makeDefaults()
+            let backend = FakeBackend()
+            let manager = manager(defaults, backend, front: front)
+            if stopped {
+                manager.start()
+                manager.stop()
+            }
+            let items = [shortcut(), shortcut("Other", key: kVK_ANSI_O)]
+            items.forEach { XCTAssertNil(manager.save($0)) }
+            front.activate(screenSharing)
+            front.activate("com.apple.finder")
+            manager.recorder.toggle(row(manager))
+            manager.recorder.cancel()
+            XCTAssertTrue(backend.log.isEmpty, "stopped=\(stopped)")
+            XCTAssertEqual(backend.installs, 0)
+            XCTAssertEqual(self.manager(defaults, FakeBackend()).shortcuts, items, "配置已落盘")
+            manager.start()
+            assertActive(backend, items, "启动后才注册")
+        }
     }
 
     func testYieldSwitchDefaultsOnAppliesImmediatelyAndPersists() {
@@ -666,6 +698,7 @@ final class AppShortcutTests: XCTestCase {
         let backend = FakeBackend()
         let workspace = FakeWorkspace()
         let manager = manager(makeDefaults(), backend, workspace)
+        manager.start()
         let item = shortcut()
         XCTAssertNil(manager.save(item))
         XCTAssertTrue(backend.press(item.combo))
@@ -687,6 +720,7 @@ final class AppShortcutTests: XCTestCase {
         let backend = FakeBackend()
         let workspace = FakeWorkspace()
         let manager = manager(makeDefaults(), backend, workspace)
+        manager.start()
         let item = shortcut()
         XCTAssertNil(manager.save(item))
         XCTAssertTrue(backend.press(item.combo))
@@ -810,6 +844,7 @@ final class AppShortcutTests: XCTestCase {
         let workspace = FakeWorkspace()
         let backend = FakeBackend()
         let manager = manager(makeDefaults(), backend, workspace)
+        manager.start()
         let switcher = AppSwitcher(workspace: workspace)
         let item = shortcut()
         XCTAssertNil(manager.save(item))
@@ -1163,6 +1198,7 @@ final class AppShortcutTests: XCTestCase {
         let defaults = makeDefaults()
         let backend = FakeBackend()
         let manager = manager(defaults, backend)
+        manager.start()
         let items = [shortcut(), shortcut("Other", key: kVK_ANSI_O)]
         items.forEach { XCTAssertNil(manager.save($0)) }
         let recorder = manager.recorder
@@ -1202,6 +1238,7 @@ final class AppShortcutTests: XCTestCase {
         let defaults = makeDefaults()
         let backend = FakeBackend()
         let manager = manager(defaults, backend)
+        manager.start()
         XCTAssertNil(manager.save(shortcut()))
         let stored = defaults.data(forKey: AppShortcutManager.defaultsKey)
         manager.recorder.toggle(row(manager))
@@ -1228,6 +1265,7 @@ final class AppShortcutTests: XCTestCase {
     func testRecordingConflictsKeepEveryWorkingKey() {
         let backend = FakeBackend()
         let manager = manager(makeDefaults(), backend)
+        manager.start()
         let items = [shortcut(), shortcut("Other", key: kVK_ANSI_O)]
         items.forEach { XCTAssertNil(manager.save($0)) }
         let taken = shortcut(key: kVK_ANSI_R).combo
@@ -1250,6 +1288,7 @@ final class AppShortcutTests: XCTestCase {
         let backend = FakeBackend()
         let workspace = FakeWorkspace()
         let manager = manager(defaults, backend, workspace)
+        manager.start()
         let (a, b) = ("/Apps/Target.app", "/Copy/Target.app")
         workspace.bundles[b] = "com.example.target"
         let copies = [a, b].map { AppChoice(bundleID: "com.example.target", path: $0, name: "Target（\($0)）") }
@@ -1289,6 +1328,7 @@ final class AppShortcutTests: XCTestCase {
         let backend = FakeBackend()
         let workspace = FakeWorkspace()
         let manager = manager(makeDefaults(), backend, workspace)
+        manager.start()
         let item = shortcut()
         XCTAssertNil(manager.save(item))
         let paths = ["/One/Target.app", "/Two/Target.app"]
@@ -1313,6 +1353,7 @@ final class AppShortcutTests: XCTestCase {
     func testCancelSwitchRowAndStopAreIdempotent() {
         let backend = FakeBackend()
         let manager = manager(makeDefaults(), backend)
+        manager.start()
         let items = [shortcut(), shortcut("Other", key: kVK_ANSI_O)]
         items.forEach { XCTAssertNil(manager.save($0)) }
         let recorder = manager.recorder
@@ -1346,6 +1387,7 @@ final class AppShortcutTests: XCTestCase {
     func testResumeReportsLostKeysAndClearsRecoveredOnes() {
         let backend = FakeBackend()
         let manager = manager(makeDefaults(), backend)
+        manager.start()
         let item = shortcut()
         XCTAssertNil(manager.save(item))
         manager.recorder.toggle(row(manager))
