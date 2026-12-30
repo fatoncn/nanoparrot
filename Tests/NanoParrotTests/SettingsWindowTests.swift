@@ -320,12 +320,13 @@ final class SettingsWindowTests: XCTestCase {
         let (controller, shortcuts, backend) = recordingFixture(front: front)
         let window = controller.window
         let defaults = try XCTUnwrap(UserDefaults(suiteName: try XCTUnwrap(suites.last)))
-        let root = try XCTUnwrap(window.contentView)
+        // 只在快捷键页内查找：部分系统版本里，隐藏的站点页的按钮也是 `NSButton`。
+        let page = try XCTUnwrap(try searchField(controller).enclosingScrollView?.documentView)
         func checkboxes(_ view: NSView) -> [NSButton] {
             (view as? NSButton).map { [$0] } ?? view.subviews.flatMap(checkboxes)
         }
-        let checkbox = try XCTUnwrap(checkboxes(root).first)
-        XCTAssertEqual(checkboxes(root).count, 1)
+        let checkbox = try XCTUnwrap(checkboxes(page).first)
+        XCTAssertEqual(checkboxes(page).count, 1)
         XCTAssertEqual(checkbox.state, .on)
         XCTAssertTrue(backend.active.isEmpty, "挂起期间只保存")
         XCTAssertEqual(shortcuts.shortcuts.count, 2)
