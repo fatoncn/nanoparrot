@@ -410,6 +410,14 @@ final class AppShortcutTests: XCTestCase {
         }
     }
 
+    /// 各发行版实际使用的 ID：App Store 版 Jump Desktop、Screens 5、NoMachine 会话窗口、Parallels 独立虚拟机进程。
+    func testShippingVariantBundleIDsAreRecognized() {
+        for id in [
+            "com.p5sys.jump.mac.viewer", "com.edovia.screens.5", "com.nomachine.nxplayer", "com.parallels.vm",
+            "com.p5sys.Jump.Mac.Viewer", "com.edovia.Screens.5", "com.nomachine.NXPlayer", "com.Parallels.VM"
+        ] { XCTAssertTrue(RemoteDesktopApps.contains(id), id) }
+    }
+
     func testRemoteDesktopInFrontReleasesKeysAndLeavingRestoresThem() {
         let front = FakeFrontmost()
         let (manager, backend, _, items) = yieldFixture(front: front)

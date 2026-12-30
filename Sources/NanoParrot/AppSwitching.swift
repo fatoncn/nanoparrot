@@ -188,12 +188,13 @@ enum RemoteDesktopApps {
         "com.apple.screensharing", "com.apple.remotedesktop", "com.microsoft.rdc.macos",
         "com.rustdesk.rustdesk", "com.carriez.rustdesk", "tv.parsec.www", "com.parsec.www",
         "com.moonlight-stream.moonlight", "com.realvnc.vncviewer",
-        "com.edovia.screens5.mac", "com.edovia.screens4.mac", "com.edovia.screens.mac",
-        "com.teamviewer.teamviewer", "com.philandro.anydesk", "com.jumpdesktop.mac", "com.p5sys.jump.mac.viewer.web",
+        "com.edovia.screens.5", "com.edovia.screens5.mac", "com.edovia.screens4.mac", "com.edovia.screens.mac",
+        "com.teamviewer.teamviewer", "com.philandro.anydesk",
+        "com.jumpdesktop.mac", "com.p5sys.jump.mac.viewer", "com.p5sys.jump.mac.viewer.web",
         "com.teradici.pcoipclient", "com.vmware.horizon", "com.omnissa.horizon.client.mac",
-        "com.citrix.xenappviewer", "com.nomachine.nxdock",
+        "com.citrix.xenappviewer", "com.nomachine.nxdock", "com.nomachine.nxplayer",
         // 桌面虚拟机
-        "com.parallels.desktop.console", "com.vmware.fusion", "com.utmapp.utm", "org.virtualbox.app.virtualboxvm"
+        "com.parallels.desktop.console", "com.parallels.vm", "com.vmware.fusion", "com.utmapp.utm", "org.virtualbox.app.virtualboxvm"
     ]
 
     static func contains(_ bundleID: String?) -> Bool { bundleID.map { bundleIDs.contains($0.lowercased()) } ?? false }
