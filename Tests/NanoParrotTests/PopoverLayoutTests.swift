@@ -199,6 +199,34 @@ final class PopoverLayoutTests: XCTestCase {
         }
     }
 
+    /// 全程不让出主线程，超时任务没有机会执行；此时能否退出只看截止时刻。
+    func testLateSecondClickNeverQuitsWhenTimeoutIsDelayed() {
+        var now = ContinuousClock.now
+        let model = Monitor(defaults: makeDefaults(), quitNow: { now })
+        var quits = 0
+        func click() { model.requestQuit { quits += 1 } }
+
+        click()
+        now += .seconds(3)
+        XCTAssertTrue(model.isConfirmingQuit, "复位任务尚未执行")
+        click()
+        XCTAssertEqual(quits, 0, "已到截止时刻，不得退出")
+        XCTAssertTrue(model.isConfirmingQuit, "视为新的首次点击")
+
+        // 截止时刻随之重置：再过 2.9 秒仍可确认。
+        now += .seconds(2.9)
+        click()
+        XCTAssertEqual(quits, 1)
+        XCTAssertFalse(model.isConfirmingQuit)
+
+        // 取消后截止时刻一并清空。
+        click()
+        model.cancelQuitConfirmation()
+        click()
+        XCTAssertEqual(quits, 1)
+        XCTAssertTrue(model.isConfirmingQuit)
+    }
+
     /// 在 2x 离屏位图上取一行中线，返回给定横向搜索区间内首末个异于卡片底色的位置（pt）。
     /// `contentX` 是内容区在视图中的横向偏移，搜索区间与返回值都相对内容区。
     private func controlEdges(
