@@ -780,6 +780,11 @@ final class AppShortcutTests: XCTestCase {
         XCTAssertEqual(found("com.APPLE"), ["终端", "备忘录"])
         XCTAssertEqual(found(" "), ["终端", "备忘录", "目标"])
         XCTAssertEqual(found("不存在"), [])
+        // 只有文件名含关键词。
+        let word = AppChoice(
+            bundleID: "org.company.one", path: "/Apps/Word.app", name: "文字", bundleFileName: "Word", infoNames: ["Office"]
+        )
+        XCTAssertTrue(word.matches("word"))
     }
 
     func testRowsPutBoundAppsFirstAndKeepUninstalledOnes() {
