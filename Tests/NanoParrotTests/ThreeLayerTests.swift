@@ -194,28 +194,138 @@ final class ThreeLayerTests: XCTestCase {
 
     // MARK: - 配置迁移与分层上限
 
-    func testMigrationAddsProxySitesOnceAboveUsedSlots() throws {
-        // 从未改动的 v0.2.4 配置：有 JSON 与没有 JSON 两种存法；新槽位取高水位与库内最大槽位的较大者
-        for (hasJSON, nextSlot, historySlot, expected) in [
-            (true, 0, 3, [4, 5]), (true, 8, 3, [8, 9]), (false, 0, 11, [12, 13]), (false, 0, 0, [4, 5])
+    func testMigrationReplacesUntouchedLegacyDefaultsOnceAboveUsedSlots() throws {
+        // 全新安装，或从未改动的 v0.2.4 配置（有 JSON 与没有 JSON 两种存法）；新槽位取高水位与库内最大槽位的较大者
+        for (hasJSON, nextSlot, historySlot, githubSlot) in [
+            (true, 0, 3, 4), (true, 8, 3, 8), (false, 0, 11, 12), (false, 0, 0, 4)
         ] {
             let defaults = try makeDefaults()
             if hasJSON { try store(ProbeSite.legacyDefaultSites, in: defaults) }
             if nextSlot > 0 { defaults.set(nextSlot, forKey: ProbeSiteStore.nextSlotKey) }
             XCTAssertTrue(ProbeSiteStore.migrateIfNeeded(defaults: defaults, highestHistorySlot: historySlot))
             let sites = ProbeSiteStore.loadSites(defaults: defaults)
-            XCTAssertEqual(sites.map(\.name), ["大陆", "海外", "Google", "Cloudflare", "GitHub"])
-            XCTAssertEqual(sites.map(\.storageSlot), [1, 3, 2] + expected)
-            XCTAssertEqual(ProbeSiteStore.nextSlot(defaults: defaults), expected[1] + 1)
+            XCTAssertEqual(sites.map(\.name), ["大陆", "海外", "Google", "GitHub"])
+            XCTAssertEqual(sites.map(\.storageSlot), [1, 3, 2, githubSlot])
+            XCTAssertEqual(ProbeSiteStore.nextSlot(defaults: defaults), githubSlot + 1)
 
             // 用户删除、停用后不再加回；恢复默认时沿用原槽位
             _ = try ProbeSiteStore.deleteSite(id: "proxy-github", defaults: defaults).get()
-            _ = try ProbeSiteStore.setSiteEnabled(id: "proxy-cloudflare", isEnabled: false, defaults: defaults).get()
+            _ = try ProbeSiteStore.setSiteEnabled(id: "proxy-exit", isEnabled: false, defaults: defaults).get()
             let edited = ProbeSiteStore.loadSites(defaults: defaults)
             XCTAssertFalse(ProbeSiteStore.migrateIfNeeded(defaults: defaults, highestHistorySlot: 50))
             XCTAssertEqual(ProbeSiteStore.loadSites(defaults: defaults), edited)
             XCTAssertEqual(ProbeSiteStore.resetToDefaults(defaults: defaults), sites)
         }
+    }
+
+    /// 按 v0.2.5 实际写入的键还原存量配置。
+    private func makeV025Defaults(_ sites: [ProbeSite], cloudflareSlot: Int, githubSlot: Int) throws -> UserDefaults {
+        let defaults = try makeDefaults()
+        try store(sites, in: defaults)
+        defaults.set(true, forKey: ProbeSiteStore.migrationKey)
+        defaults.set(["proxy-cloudflare": cloudflareSlot, "proxy-github": githubSlot], forKey: ProbeSiteStore.defaultSlotsKey)
+        defaults.set(githubSlot + 1, forKey: ProbeSiteStore.nextSlotKey)
+        return defaults
+    }
+
+    /// 输入为 v0.2.5 实际写出的键值，全部写成字面量：不经过生产代码里的 v0.2.5 模板，模板写错时本用例会失败。
+    func testRecordedV025PreferencesDropCloudflare() throws {
+        let defaults = try makeDefaults()
+        defaults.set(#"""
+        [{"routePolicy":"direct","url":"https:\/\/connect.rom.miui.com\/generate_204","isEnabled":true,"storageSlot":1,"name":"大陆","isBuiltIn":true,"id":"cn-direct"},
+        {"routePolicy":"direct","isBuiltIn":true,"isEnabled":true,"url":"https:\/\/detectportal.firefox.com\/success.txt","id":"global-direct","storageSlot":3,"name":"海外"},
+        {"routePolicy":"proxy","isBuiltIn":true,"isEnabled":true,"url":"https:\/\/www.gstatic.com\/generate_204","id":"proxy-exit","storageSlot":2,"name":"Google"},
+        {"routePolicy":"proxy","isBuiltIn":true,"isEnabled":true,"url":"https:\/\/cp.cloudflare.com\/generate_204","id":"proxy-cloudflare","storageSlot":4,"name":"Cloudflare"},
+        {"routePolicy":"proxy","url":"https:\/\/github.githubassets.com\/favicons\/favicon.svg","isEnabled":true,"storageSlot":5,"name":"GitHub","isBuiltIn":true,"id":"proxy-github"}]
+        """#, forKey: "probeSitesJSON")
+        defaults.set(true, forKey: "probeSitesThreeLayerMigrated")
+        defaults.set(["proxy-cloudflare": 4, "proxy-github": 5], forKey: "probeDefaultSiteSlots")
+        defaults.set(6, forKey: "nextProbeSiteSlot")
+
+        XCTAssertTrue(ProbeSiteStore.migrateIfNeeded(defaults: defaults, highestHistorySlot: 5))
+        let sites = ProbeSiteStore.loadSites(defaults: defaults)
+        XCTAssertEqual(sites.map(\.id), ["cn-direct", "global-direct", "proxy-exit", "proxy-github"])
+        XCTAssertEqual(sites.map(\.name), ["大陆", "海外", "Google", "GitHub"])
+        XCTAssertEqual(sites.map(\.url), [
+            "https://connect.rom.miui.com/generate_204", "https://detectportal.firefox.com/success.txt",
+            "https://www.gstatic.com/generate_204", "https://github.githubassets.com/favicons/favicon.svg"
+        ])
+        XCTAssertEqual(sites.map(\.storageSlot), [1, 3, 2, 5])
+        XCTAssertEqual(sites.map(\.routePolicy), [.direct, .direct, .proxy, .proxy])
+        XCTAssertTrue(sites.allSatisfy { $0.isEnabled && $0.isBuiltIn })
+        XCTAssertEqual(defaults.integer(forKey: "nextProbeSiteSlot"), 6)
+        XCTAssertEqual(defaults.dictionary(forKey: "probeDefaultSiteSlots") as? [String: Int], ["proxy-github": 5])
+    }
+
+    func testUntouchedV025DefaultsDropCloudflareOnce() throws {
+        for (cloudflareSlot, githubSlot) in [(4, 5), (12, 13)] {
+            let old = ProbeSite.v025DefaultSites(cloudflareSlot: cloudflareSlot, githubSlot: githubSlot)
+            XCTAssertEqual(old.map(\.name), ["大陆", "海外", "Google", "Cloudflare", "GitHub"])
+            let defaults = try makeV025Defaults(old, cloudflareSlot: cloudflareSlot, githubSlot: githubSlot)
+            XCTAssertTrue(ProbeSiteStore.migrateIfNeeded(defaults: defaults, highestHistorySlot: githubSlot))
+            let trimmed = ProbeSiteStore.loadSites(defaults: defaults)
+            XCTAssertEqual(trimmed, old.filter { $0.id != "proxy-cloudflare" })
+            XCTAssertEqual(trimmed.map(\.storageSlot), [1, 3, 2, githubSlot])
+            XCTAssertEqual(ProbeSiteStore.nextSlot(defaults: defaults), githubSlot + 1, "高水位不变")
+
+            // 手动加回 Cloudflare 后不再移除，也不会接到旧槽位；恢复默认仍是 4 站并复用 GitHub 槽位
+            let readded = try ProbeSiteStore.addSite(
+                name: "Cloudflare", url: "https://cp.cloudflare.com/generate_204", routePolicy: .proxy, defaults: defaults
+            ).get()
+            XCTAssertEqual(readded.last?.storageSlot, githubSlot + 1)
+            XCTAssertFalse(ProbeSiteStore.migrateIfNeeded(defaults: defaults, highestHistorySlot: githubSlot + 1))
+            XCTAssertEqual(ProbeSiteStore.loadSites(defaults: defaults), readded)
+            // 即使存储内容与 v0.2.5 默认配置完全相同也不再处理
+            try store(old, in: defaults)
+            XCTAssertFalse(ProbeSiteStore.migrateIfNeeded(defaults: defaults, highestHistorySlot: githubSlot + 1))
+            XCTAssertEqual(ProbeSiteStore.loadSites(defaults: defaults), old)
+            XCTAssertEqual(ProbeSiteStore.resetToDefaults(defaults: defaults), trimmed)
+        }
+    }
+
+    func testCustomizedV025ConfigurationIsLeftUntouched() throws {
+        let old = ProbeSite.v025DefaultSites(cloudflareSlot: 4, githubSlot: 5)
+        func edited(_ index: Int, _ change: (inout ProbeSite) -> Void) -> [ProbeSite] {
+            var sites = old
+            change(&sites[index])
+            return sites
+        }
+        let extra = ProbeSite(id: "custom-6", storageSlot: 6, name: "自建", url: "https://example.org", routePolicy: .direct)
+        let variants = [
+            edited(3) { $0.isEnabled = false }, edited(0) { $0.isEnabled = false }, edited(4) { $0.name = "代码" },
+            edited(1) { $0.url = "https://example.org" }, edited(2) { $0.routePolicy = .direct },
+            old + [extra], Array(old.dropLast()), old.filter { $0.id != "global-direct" }, old.reversed()
+        ]
+        for sites in variants {
+            let defaults = try makeV025Defaults(sites, cloudflareSlot: 4, githubSlot: 5)
+            for _ in 0..<2 {
+                XCTAssertFalse(ProbeSiteStore.migrateIfNeeded(defaults: defaults, highestHistorySlot: 5))
+                XCTAssertEqual(ProbeSiteStore.loadSites(defaults: defaults), sites)
+            }
+            // 自定义过的配置点「恢复默认站点」同样得到 4 站，GitHub 沿用已分配的槽位
+            let restored = ProbeSiteStore.resetToDefaults(defaults: defaults)
+            XCTAssertEqual(restored.map(\.name), ["大陆", "海外", "Google", "GitHub"])
+            XCTAssertEqual(restored.map(\.storageSlot), [1, 3, 2, 5])
+        }
+    }
+
+    /// 收口只改站点配置，已移除站点的历史行仍在库中。
+    @MainActor
+    func testTrimmingKeepsCloudflareHistoryRows() async throws {
+        let history = try HistoryStore(path: ":memory:")
+        try await history.record(slots: [(4, Measurement(avg: 90, loss: 0)), (5, Measurement(avg: 70, loss: 0))])
+        let defaults = try makeV025Defaults(
+            ProbeSite.v025DefaultSites(cloudflareSlot: 4, githubSlot: 5), cloudflareSlot: 4, githubSlot: 5
+        )
+        let monitor = Monitor(
+            defaults: defaults, prober: NetworkProber(proxySettingsReader: { [:] }, executor: { _ in 20 }),
+            gatewayProber: .stub, history: history
+        )
+        monitor.start()
+        monitor.stop()
+        XCTAssertEqual(monitor.sites.map(\.name), ["大陆", "海外", "Google", "GitHub"])
+        let rows = try await history.series(slots: [4, 5], window: .quarter, now: Date())
+        XCTAssertEqual(rows.map(\.average), [90, 70])
     }
 
     func testMigrationLeavesCustomizedConfigurationUntouched() throws {
@@ -259,8 +369,8 @@ final class ThreeLayerTests: XCTestCase {
             monitor.stop()
             XCTAssertEqual(monitor.sites, sites)
             XCTAssertEqual(ProbeSiteStore.nextSlot(defaults: defaults), 12)
-            XCTAssertEqual(ProbeSiteStore.resetToDefaults(defaults: defaults).map(\.storageSlot), [1, 3, 2, 12, 13])
-            XCTAssertEqual(ProbeSiteStore.nextSlot(defaults: defaults), 14)
+            XCTAssertEqual(ProbeSiteStore.resetToDefaults(defaults: defaults).map(\.storageSlot), [1, 3, 2, 12])
+            XCTAssertEqual(ProbeSiteStore.nextSlot(defaults: defaults), 13)
         }
 
         // 已高于库内槽位时不回退
@@ -284,9 +394,9 @@ final class ThreeLayerTests: XCTestCase {
                 XCTAssertFalse(ProbeSiteStore.migrateIfNeeded(defaults: defaults, highestHistorySlot: highest))
                 XCTAssertEqual(defaults.string(forKey: ProbeSiteStore.sitesKey), raw)
                 XCTAssertTrue(ProbeSiteStore.hasUnreadableSites(defaults: defaults))
-                XCTAssertEqual(ProbeSiteStore.loadSites(defaults: defaults).map(\.storageSlot), [1, 3, 2, 7, 8])
+                XCTAssertEqual(ProbeSiteStore.loadSites(defaults: defaults).map(\.storageSlot), [1, 3, 2, 7])
             }
-            XCTAssertEqual(ProbeSiteStore.resetToDefaults(defaults: defaults).map(\.storageSlot), [1, 3, 2, 7, 8])
+            XCTAssertEqual(ProbeSiteStore.resetToDefaults(defaults: defaults).map(\.storageSlot), [1, 3, 2, 7])
             XCTAssertFalse(ProbeSiteStore.hasUnreadableSites(defaults: defaults))
         }
         let defaults = try makeDefaults()
@@ -296,7 +406,7 @@ final class ThreeLayerTests: XCTestCase {
         XCTAssertEqual(defaults.data(forKey: ProbeSiteStore.sitesKey), data)
     }
 
-    /// 自定义配置迁移时没有给默认代理站分配槽位；之后才损坏时，多次重启也必须沿用同一组槽位。
+    /// 自定义配置迁移时没有给 GitHub 分配槽位；之后才损坏时，多次重启也必须沿用同一组槽位。
     func testConfigurationDamagedAfterMigrationKeepsDefaultSlots() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("np-layers-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -316,12 +426,12 @@ final class ThreeLayerTests: XCTestCase {
             let history = try HistoryStore(path: path)
             for _ in 0..<2 {
                 XCTAssertFalse(ProbeSiteStore.migrateIfNeeded(defaults: defaults, highestHistorySlot: history.highestSlotAtOpen))
-                XCTAssertEqual(ProbeSiteStore.loadSites(defaults: defaults).map(\.storageSlot), [1, 3, 2, 7, 8])
+                XCTAssertEqual(ProbeSiteStore.loadSites(defaults: defaults).map(\.storageSlot), [1, 3, 2, 7])
                 XCTAssertEqual(defaults.string(forKey: ProbeSiteStore.sitesKey), "{broken")
             }
             try await history.record(slots: [(7, Measurement(avg: 90, loss: 0)), (extraSlot, Measurement(avg: 90, loss: 0))])
         }
-        XCTAssertEqual(ProbeSiteStore.resetToDefaults(defaults: defaults).map(\.storageSlot), [1, 3, 2, 7, 8])
+        XCTAssertEqual(ProbeSiteStore.resetToDefaults(defaults: defaults).map(\.storageSlot), [1, 3, 2, 7])
     }
 
     @MainActor
@@ -370,7 +480,7 @@ final class ThreeLayerTests: XCTestCase {
         )
         monitor.start()
         monitor.stop()
-        XCTAssertEqual(monitor.sites.map(\.storageSlot), [1, 3, 2, 8, 9])
+        XCTAssertEqual(monitor.sites.map(\.storageSlot), [1, 3, 2, 8])
     }
 
     func testPerLayerLimitAndLegacyOverflow() throws {
@@ -381,6 +491,7 @@ final class ThreeLayerTests: XCTestCase {
             ) { return error }
             return nil
         }
+        XCTAssertNil(add(.proxy))
         XCTAssertNil(add(.proxy))
         XCTAssertEqual(add(.proxy), .tooManySitesInLayer)
         XCTAssertEqual(
@@ -730,7 +841,9 @@ final class ThreeLayerTests: XCTestCase {
     @MainActor
     func testLayerPagingFocusAndPopoverHeights() throws {
         let defaults = try makeDefaults()
-        _ = try ProbeSiteStore.addSite(name: "第四代理", url: "https://example.org", routePolicy: .proxy, defaults: defaults).get()
+        for name in ["第三代理", "第四代理"] {
+            _ = try ProbeSiteStore.addSite(name: name, url: "https://example.org", routePolicy: .proxy, defaults: defaults).get()
+        }
         for name in ["直连三", "直连四"] {
             _ = try ProbeSiteStore.addSite(name: name, url: "https://example.org/ok", routePolicy: .direct, defaults: defaults).get()
         }

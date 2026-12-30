@@ -38,16 +38,12 @@ struct PopoverView: View {
     @State private var expanded: Bool
     @State private var contentHeight: CGFloat = 0
     @State private var lastReportedHeight: CGFloat = 0
-    private let initialEditorMode: SiteEditorMode?
     private let shortcuts: AppShortcutManager
 
-    init(
-        model: Monitor, expanded: Bool = false, initialEditorMode: SiteEditorMode? = nil, shortcuts: AppShortcutManager? = nil
-    ) {
+    init(model: Monitor, expanded: Bool = false, shortcuts: AppShortcutManager? = nil) {
         self.model = model
         self.shortcuts = shortcuts ?? AppShortcutManager(defaults: model.defaults)
         _expanded = State(initialValue: expanded)
-        self.initialEditorMode = initialEditorMode
     }
 
     var body: some View {
@@ -88,7 +84,7 @@ struct PopoverView: View {
             SystemCard(metrics: model.metrics, defaults: model.defaults)
             NetworkSection(model: model) { policy in
                 model.addSiteRequest = policy
-                expanded = true
+                model.onOpenSettings?(.sites)
             }
             Divider()
             HStack {
@@ -111,7 +107,7 @@ struct PopoverView: View {
                     .frame(maxWidth: 130)
                     .allowsHitTesting(false)
             }
-            if expanded { SettingsStrip(model: model, shortcuts: shortcuts, initialEditorMode: initialEditorMode) }
+            if expanded { SettingsStrip(model: model, shortcuts: shortcuts) }
         }
         .font(.system(size: 12))
         .monospacedDigit()
@@ -512,7 +508,7 @@ struct TrendsChart: View {
         if let policy = model.selectedLayer.routePolicy {
             let hasDisabled = model.sites.contains { $0.routePolicy == policy }
             VStack(spacing: 8) {
-                Text(hasDisabled ? "\(model.selectedLayer.label)站点均已停用，可在设置中启用" : "\(model.selectedLayer.label)层还没有探测站点")
+                Text(hasDisabled ? "\(model.selectedLayer.label)站点均已停用，可在「站点与代理」中启用" : "\(model.selectedLayer.label)层还没有探测站点")
                     .foregroundStyle(Palette.secondaryText.color)
                 if ProbeSiteStore.canAddSite(to: policy, in: model.sites) {
                     InlineActionChip(title: "+ 新增站点", enabled: true) { onAddSite(policy) }
@@ -650,103 +646,37 @@ struct TrendsChart: View {
     }
 }
 
-enum SiteEditorMode: Equatable {
-    case adding
-    case editing(String)
-}
-
 private struct SettingsStrip: View {
     @ObservedObject var model: Monitor
-    let shortcuts: AppShortcutManager
+    @ObservedObject var shortcuts: AppShortcutManager
     @AppStorage private var display: DisplayMode
-    @State private var mode: ProxyChoice
-    @State private var host: String
-    @State private var port: String
     @State private var login = SMAppService.mainApp.status == .enabled
     @State private var message = ""
-    @State private var editorMode: SiteEditorMode?
-    @State private var draftName = ""
-    @State private var draftURL = ""
-    @State private var draftPolicy = ProbeRoutePolicy.proxy
-    @State private var siteError = ""
 
-    init(model: Monitor, shortcuts: AppShortcutManager, initialEditorMode: SiteEditorMode? = nil) {
+    init(model: Monitor, shortcuts: AppShortcutManager) {
         self.model = model
         self.shortcuts = shortcuts
-        let prefs = model.defaults
-        _display = AppStorage(wrappedValue: .iconOnlyAlertOnIssue, "display", store: prefs)
-        _mode = State(initialValue: ProxyChoice(rawValue: prefs.string(forKey: "proxyMode") ?? "") ?? .systemAuto)
-        _host = State(initialValue: prefs.string(forKey: "proxyHost") ?? "")
-        let rawPort = prefs.string(forKey: "proxyPort") ?? ""
-        _port = State(initialValue: rawPort == "0" ? "" : rawPort)
-        _editorMode = State(initialValue: initialEditorMode)
-        if case .editing(let id) = initialEditorMode,
-           let target = model.sites.first(where: { $0.id == id }) {
-            _draftName = State(initialValue: target.name)
-            _draftURL = State(initialValue: target.url)
-            _draftPolicy = State(initialValue: target.routePolicy)
-        } else if initialEditorMode == .adding {
-            _draftURL = State(initialValue: "https://")
-        }
-    }
-
-    private var validProxy: Bool {
-        NetworkProber.validProxySettings(manual: mode == .manual, host: host, port: port)
+        _display = AppStorage(wrappedValue: .iconOnlyAlertOnIssue, "display", store: model.defaults)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            row("菜单栏") {
+            SettingsRow("菜单栏") {
                 SegmentedChoice(label: "菜单栏", options: DisplayMode.allCases, title: \.name, selection: $display)
             }
             .onChange(of: display) { model.onUpdate?() }
 
-            probeSitesSection
-
-            row("系统代理") {
-                SegmentedChoice(label: "系统代理", options: ProxyChoice.allCases, title: \.rawValue, selection: $mode)
-            }
-            if mode == .manual {
-                row("代理地址") {
-                    BoxedField(prompt: "HTTP 代理主机", text: $host)
-                    BoxedField(prompt: "端口", text: $port).frame(width: 70)
-                }
-            }
-            HStack {
+            HStack(spacing: 6) {
                 Toggle("登录时启动", isOn: Binding(get: { login }, set: setLogin))
-                Spacer()
-                AppShortcutDisclosure(manager: shortcuts)
-                Spacer()
-                Button("应用探测设置") {
-                    let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let cleanPort = port.trimmingCharacters(in: .whitespacesAndNewlines)
-                    host = cleanHost
-                    port = cleanPort
-                    let prefs = model.defaults
-                    prefs.set(mode.rawValue, forKey: "proxyMode")
-                    if mode == .manual {
-                        prefs.set(cleanHost, forKey: "proxyHost")
-                        prefs.set(Int(cleanPort), forKey: "proxyPort")
-                    }
-                    model.refresh(manual: true)
-                }.disabled(!validProxy)
+                Spacer(minLength: 4)
+                settingsButton(.sites, hasIssue: hasUnreadableSites)
+                settingsButton(.shortcuts, hasIssue: !shortcuts.issues.isEmpty)
             }
-            AppShortcutSettingsSection(manager: shortcuts)
-            row("软件更新") {
-                updateControl
-            }
-            if !validProxy {
-                Text("请检查代理主机和端口")
-                    .font(.caption)
-                    .foregroundStyle(Palette.orangeText.color)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if !message.isEmpty {
-                Text(message)
-                    .font(.caption)
-                    .foregroundStyle(Palette.secondaryText.color)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            .frame(height: settingsControlHeight)
+            if hasUnreadableSites { SettingsNotice("站点配置无法读取，请打开「站点与代理…」处理") }
+            if !message.isEmpty { SettingsNotice(message, tone: Palette.secondaryText) }
+
+            SettingsRow("软件更新") { updateControl }
         }
         .controlSize(.small)
         .padding(.horizontal, 10)
@@ -754,194 +684,12 @@ private struct SettingsStrip: View {
         .cardSurface()
     }
 
-    private var probeSitesSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            row("内网") {
-                HStack(spacing: 6) {
-                    Text("自动网关" + (model.gatewayReading.address.map { " · \($0)" } ?? ""))
-                        .font(.caption)
-                        .foregroundStyle(Palette.secondaryText.color)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    InlineActionChip(title: "恢复默认站点", enabled: true, action: restoreDefaultSites)
-                }
-                .frame(height: settingsControlHeight)
-            }
+    private var hasUnreadableSites: Bool { ProbeSiteStore.hasUnreadableSites(defaults: model.defaults) }
 
-            if ProbeSiteStore.hasUnreadableSites(defaults: model.defaults) {
-                Text("站点配置无法读取，暂用默认站点。原配置仍保留，修改站点或点「恢复默认站点」后会被替换。")
-                    .font(.caption).foregroundStyle(Palette.orangeText.color).fixedSize(horizontal: false, vertical: true)
-            }
-
-            ForEach([Layer.direct, .proxy], id: \.self) { siteGroup($0) }
-
-            if editorMode != nil {
-                siteEditorForm
-            } else if !siteError.isEmpty {
-                Text(siteError).font(.caption).foregroundStyle(Palette.orangeText.color).fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .onAppear(perform: consumeAddSiteRequest)
-        .onChange(of: model.addSiteRequest) { consumeAddSiteRequest() }
-    }
-
-    @ViewBuilder
-    private func siteGroup(_ layer: Layer) -> some View {
-        if let policy = layer.routePolicy {
-            let sites = model.sites.filter { $0.routePolicy == policy }
-            row(layer.label) {
-                InlineActionChip(
-                    title: "+ 新增站点", enabled: ProbeSiteStore.canAddSite(to: policy, in: model.sites)
-                ) { beginAddSite(policy) }
-                Spacer(minLength: 4)
-                Text("\(sites.count)/\(ProbeSiteStore.maxSitesPerLayer)")
-                    .font(.caption)
-                    .foregroundStyle(Palette.secondaryText.color)
-            }
-            .frame(height: 20)
-            VStack(spacing: 3) { ForEach(sites) { siteRow($0) } }
-        }
-    }
-
-    private func consumeAddSiteRequest() {
-        guard let policy = model.addSiteRequest else { return }
-        model.addSiteRequest = nil
-        beginAddSite(policy)
-    }
-
-    private func siteRow(_ site: ProbeSite) -> some View {
-        let enabledCount = model.sites.filter(\.isEnabled).count
-        let canDelete = model.sites.count > 1 && !(site.isEnabled && enabledCount <= 1)
-        return HStack(spacing: 5) {
-            Button {
-                toggleSiteEnabled(site)
-            } label: {
-                Image(systemName: site.isEnabled ? "checkmark.square.fill" : "square")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle((site.isEnabled ? Palette.blueText : Palette.secondaryText).color)
-                    .frame(width: 14, height: 17)
-            }
-            .buttonStyle(.plain)
-            .help(site.isEnabled ? "点击停用站点" : "点击启用站点")
-            .accessibilityLabel("\(site.name) 启用状态")
-
-            Text(site.name)
-                .font(.caption)
-                .fontWeight(.medium)
-                .foregroundStyle(site.isEnabled ? Color.primary : Palette.secondaryText.color)
-                .lineLimit(1)
-                .frame(width: 64, alignment: .leading)
-
-            Text(site.url)
-                .font(.caption)
-                .foregroundStyle(Palette.secondaryText.color)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .help(site.url)
-
-            Button("编辑") { beginEditSite(site) }
-                .buttonStyle(.plain).font(.caption).foregroundStyle(Palette.blueText.color)
-            Button("删除") { deleteSite(site) }
-                .buttonStyle(.plain).font(.caption)
-                .foregroundStyle((canDelete ? Palette.redText : Palette.secondaryText).color)
-        }
-        .frame(height: 17)
-    }
-
-    private var siteEditorForm: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            row("站点名称") { BoxedField(prompt: "1–12 个字符", text: $draftName) }
-            row("探测地址") { BoxedField(prompt: "https://example.com", text: $draftURL) }
-            row("探测通道") {
-                SegmentedChoice(label: "探测通道", options: ProbeRoutePolicy.allCases, title: \.formLabel, selection: $draftPolicy)
-            }
-            if !siteError.isEmpty {
-                Text(siteError).font(.caption).foregroundStyle(Palette.orangeText.color).fixedSize(horizontal: false, vertical: true)
-            }
-            HStack(spacing: 6) {
-                Spacer()
-                InlineActionChip(title: "取消", enabled: true) { editorMode = nil; siteError = "" }
-                InlineActionChip(title: "保存", enabled: true, prominent: true, action: saveSiteForm)
-            }
-        }
-        .padding(.top, 2)
-    }
-
-    private func beginAddSite(_ policy: ProbeRoutePolicy) {
-        draftName = ""
-        draftURL = "https://"
-        draftPolicy = policy
-        siteError = ""
-        editorMode = .adding
-    }
-
-    private func beginEditSite(_ site: ProbeSite) {
-        draftName = site.name
-        draftURL = site.url
-        draftPolicy = site.routePolicy
-        siteError = ""
-        editorMode = .editing(site.id)
-    }
-
-    private func toggleSiteEnabled(_ site: ProbeSite) {
-        switch ProbeSiteStore.setSiteEnabled(id: site.id, isEnabled: !site.isEnabled, defaults: model.defaults) {
-        case .success(let updated):
-            siteError = ""
-            model.applyUpdatedSites(updated)
-        case .failure(let err):
-            siteError = err.localizedDescription
-        }
-    }
-
-    private func deleteSite(_ site: ProbeSite) {
-        switch ProbeSiteStore.deleteSite(id: site.id, defaults: model.defaults) {
-        case .success(let updated):
-            if editorMode == .editing(site.id) {
-                editorMode = nil
-            }
-            siteError = ""
-            model.applyUpdatedSites(updated)
-        case .failure(let err):
-            siteError = err.localizedDescription
-        }
-    }
-
-    private func restoreDefaultSites() {
-        let restored = ProbeSiteStore.resetToDefaults(defaults: model.defaults)
-        editorMode = nil
-        siteError = ""
-        model.applyUpdatedSites(restored)
-    }
-
-    private func saveSiteForm() {
-        guard let currentMode = editorMode else { return }
-        let result: Result<[ProbeSite], ProbeSiteValidationError>
-        switch currentMode {
-        case .adding:
-            result = ProbeSiteStore.addSite(
-                name: draftName,
-                url: draftURL,
-                routePolicy: draftPolicy,
-                isEnabled: true,
-                defaults: model.defaults
-            )
-        case .editing(let id):
-            result = ProbeSiteStore.updateSite(
-                id: id,
-                name: draftName,
-                url: draftURL,
-                routePolicy: draftPolicy,
-                defaults: model.defaults
-            )
-        }
-        switch result {
-        case .success(let updated):
-            editorMode = nil
-            siteError = ""
-            model.applyUpdatedSites(updated)
-        case .failure(let err):
-            siteError = err.localizedDescription
+    /// 对应页面有待处理的问题时文字变橙。
+    private func settingsButton(_ tab: SettingsTab, hasIssue: Bool) -> some View {
+        Button { model.onOpenSettings?(tab) } label: {
+            Text("\(tab.title)…").foregroundStyle(hasIssue ? Palette.orangeText.color : .primary)
         }
     }
 
@@ -1021,16 +769,6 @@ private struct SettingsStrip: View {
         }
     }
 
-    private func row<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
-        HStack(spacing: 6) {
-            Text(label)
-                .foregroundStyle(Palette.secondaryText.color)
-                .lineLimit(1)
-                .frame(width: 54, alignment: .leading)
-            content()
-        }
-    }
-
     private func setLogin(_ enabled: Bool) {
         let service = SMAppService.mainApp
         do {
@@ -1041,103 +779,5 @@ private struct SettingsStrip: View {
             message = "无法更改登录项，请检查系统设置"
         }
         login = service.status == .enabled
-    }
-}
-
-private let settingsControlHeight: CGFloat = 22
-
-struct InlineActionChip: View {
-    let title: String
-    let enabled: Bool
-    var prominent = false
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Text(title)
-                .font(.caption)
-                .fontWeight(prominent ? .semibold : .medium)
-                .foregroundStyle(foregroundColor)
-                .lineLimit(1)
-                .padding(.horizontal, 8)
-                .frame(height: 20)
-                .segmentSurface(selected: prominent, cornerRadius: 5)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(!enabled)
-    }
-
-    private var foregroundColor: Color {
-        if !enabled { return Palette.secondaryText.color }
-        if prominent { return Palette.selectedText.color }
-        return .primary
-    }
-}
-
-/// 等宽分段选择：原生 `.segmented` Picker 按内容宽度收缩并居中，无法与输入框左右对齐。
-private struct SegmentedChoice<Option: Hashable>: View {
-    let label: String
-    let options: [Option]
-    let title: (Option) -> String
-    @Binding var selection: Option
-
-    var body: some View {
-        HStack(spacing: 6) {
-            ForEach(options, id: \.self) { option in
-                let selected = selection == option
-                Button { selection = option } label: {
-                    Text(title(option))
-                        .fontWeight(selected ? .semibold : .regular)
-                        .foregroundStyle(selected ? Palette.selectedText.color : .primary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: settingsControlHeight)
-                        .segmentSurface(selected: selected, cornerRadius: 6)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-            }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(label)
-    }
-}
-
-/// 自绘描边输入框：`.roundedBorder` 的可见边界相对布局框有内缩，会与分段控件错开。
-private struct BoxedField: View {
-    let prompt: String
-    @Binding var text: String
-    @FocusState private var focused: Bool
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 6)
-        ZStack(alignment: .leading) {
-            if text.isEmpty && !focused {
-                Text(prompt)
-                    .foregroundStyle(Palette.secondaryText.color)
-                    .lineLimit(1)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
-            TextField("", text: $text)
-                .textFieldStyle(.plain)
-                .focused($focused)
-                .accessibilityLabel(prompt)
-        }
-        .padding(.horizontal, 7)
-        .frame(maxWidth: .infinity)
-        .frame(height: settingsControlHeight)
-        .background {
-            shape.fill(Palette.field.color)
-                .contentShape(Rectangle())
-                .onTapGesture { focused = true }
-        }
-        .overlay {
-            shape.strokeBorder(focused ? Color.accentColor : Palette.fieldBorder.color, lineWidth: 1)
-                .allowsHitTesting(false)
-        }
     }
 }

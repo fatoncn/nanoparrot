@@ -99,15 +99,13 @@ final class PopoverContrastTests: XCTestCase {
             SiteReading(site: sites[0], target: "直连 · connect.rom.miui.com", measurement: Measurement(avg: 14, jitter: 1.8, loss: 0, disconnected: false, severity: .healthy)),
             SiteReading(site: sites[1], target: "直连 · detectportal.firefox.com", measurement: Measurement(avg: 198, jitter: 12, loss: 0, disconnected: false, severity: .healthy)),
             SiteReading(site: sites[2], target: "proxy.example.org:8080 · www.gstatic.com", measurement: Measurement(avg: 182, jitter: 12, loss: 0, disconnected: false, severity: .healthy)),
-            SiteReading(site: sites[3], target: "proxy.example.org:8080 · cp.cloudflare.com", measurement: Measurement(avg: 164, jitter: 9, loss: 0, disconnected: false, severity: .healthy)),
-            SiteReading(site: sites[4], target: "proxy.example.org:8080 · github.githubassets.com", measurement: Measurement(avg: 236, jitter: 15, loss: 0, disconnected: false, severity: .healthy))
+            SiteReading(site: sites[3], target: "proxy.example.org:8080 · github.githubassets.com", measurement: Measurement(avg: 236, jitter: 15, loss: 0, disconnected: false, severity: .healthy))
         ]
         model.end = Date(timeIntervalSince1970: 1_798_467_000)
         model.series = [
             ChartFixture.series(slot: 0, level: 3, end: model.end), ChartFixture.series(slot: 1, level: 24, end: model.end),
             ChartFixture.series(slot: 3, level: 198, end: model.end, outageAt: 41),
-            ChartFixture.series(slot: 2, level: 182, end: model.end), ChartFixture.series(slot: 4, level: 160, end: model.end),
-            ChartFixture.series(slot: 5, level: 236, end: model.end)
+            ChartFixture.series(slot: 2, level: 182, end: model.end), ChartFixture.series(slot: 4, level: 236, end: model.end)
         ]
         return model
     }
@@ -273,6 +271,28 @@ final class PopoverContrastTests: XCTestCase {
         }
     }
 
+    /// 多条线叠在一起时靠色相区分：任意两色的 HSV 色相至少相差 55°，深色下不能偏粉白。
+    func testSeriesColorsAreFarApartInHue() {
+        func hsv(_ tone: Tone.Value) -> (hue: Double, saturation: Double) {
+            let color = NSColor(srgbRed: tone.red, green: tone.green, blue: tone.blue, alpha: 1)
+            return (Double(color.hueComponent) * 360, Double(color.saturationComponent))
+        }
+        XCTAssertEqual(Palette.series.count, 4)
+        for scheme in Self.schemes {
+            let colors = Palette.series.map { hsv(value($0, scheme.isDark)) }
+            for (index, first) in colors.enumerated() {
+                for (offset, second) in colors.enumerated().dropFirst(index + 1) {
+                    let raw = abs(first.hue - second.hue)
+                    let gap = min(raw, 360 - raw)
+                    XCTAssertGreaterThanOrEqual(gap, 55, "\(scheme.name) 折线\(index + 1) 与折线\(offset + 1)")
+                }
+                if scheme.isDark {
+                    XCTAssertGreaterThanOrEqual(first.saturation, 0.45, "深色折线\(index + 1) 饱和度")
+                }
+            }
+        }
+    }
+
     func testRenderedBadgeContrast() throws {
         var warning = SystemMetrics()
         warning.systemAlert = .cpuSustained(98)
@@ -416,55 +436,49 @@ final class PopoverContrastTests: XCTestCase {
         }
     }
 
-    /// 只覆盖自绘标签、分段、站点列表与输入框；`.borderedProminent`、复选框和禁用态等系统原生控件外观由系统决定，不在此断言。
+    /// 只覆盖自绘标签、分段与输入框；复选框、按钮和禁用态等系统原生控件外观由系统决定，不在此断言。
     func testRenderedSettingsContrast() throws {
         for scheme in Self.schemes {
-            let emptyProxyDefaults = makeDefaults(proxy: .manual, proxyHost: "")
-            let model = sampleModel(defaults: emptyProxyDefaults)
-            let view = host(PopoverView(model: model, expanded: true, initialEditorMode: .editing("cn-direct")), scheme.appearance)
-            try OffscreenPopover.scrollToBottom(view, naturalHeight: model.measuredContentHeight)
-            let bitmap = try snapshot(view)
-            var siteNameMidY: CGFloat?
-            var proxyPortMidY: CGFloat?
-            func visit(_ node: NSView) {
-                if let field = node as? NSTextField, field.isEditable {
-                    if field.stringValue == "大陆" {
-                        siteNameMidY = field.convert(field.bounds, to: view).midY
-                    } else if field.stringValue == "8080" {
-                        proxyPortMidY = field.convert(field.bounds, to: view).midY
-                    }
+            func check(_ bitmap: Bitmap, _ regions: [(name: String, left: CGFloat, right: CGFloat, midY: CGFloat)]) throws {
+                for region in regions {
+                    let mid = Int(region.midY * 2)
+                    let ratio = try textContrast(
+                        bitmap, x: Int(region.left * 2)..<Int(region.right * 2), y: (mid - 14)..<(mid + 14)
+                    )
+                    XCTAssertGreaterThanOrEqual(ratio, 4.5, "\(scheme.name) \(region.name)")
                 }
-                node.subviews.forEach(visit)
-            }
-            visit(view)
-            let siteNameY = try XCTUnwrap(siteNameMidY)
-            let proxyY = try XCTUnwrap(proxyPortMidY)
-            let regions: [(name: String, left: CGFloat, right: CGFloat, midY: CGFloat)] = [
-                ("菜单栏标签", 24, 78, siteNameY - 206),
-                ("选中分段", 90, 157, siteNameY - 206),
-                ("未选分段", 176, 242, siteNameY - 206),
-                ("站点名称输入框文字", 90, 180, siteNameY),
-                ("系统代理标签", 24, 78, proxyY - 28),
-                ("代理主机输入框提示", 90, 240, proxyY)
-            ]
-            for region in regions {
-                let mid = Int(region.midY * 2)
-                let ratio = try textContrast(
-                    bitmap, x: Int(region.left * 2)..<Int(region.right * 2), y: (mid - 14)..<(mid + 14)
-                )
-                XCTAssertGreaterThanOrEqual(ratio, 4.5, "\(scheme.name) \(region.name)")
             }
 
-            // 代理设置有效且滚动到底部时，更新行位于设置卡最底行（外底边距 10 + 卡片内边距 8 + 控件半高 11 = 29pt）。
-            let validDefaults = makeDefaults(proxy: .manual, proxyHost: "proxy.example.org")
-            let validModel = sampleModel(defaults: validDefaults)
-            let validView = host(PopoverView(model: validModel, expanded: true), scheme.appearance)
-            try OffscreenPopover.scrollToBottom(validView, naturalHeight: validModel.measuredContentHeight)
-            let valid = try snapshot(validView)
-            let mid = valid.height - 58
-            XCTAssertGreaterThanOrEqual(
-                try textContrast(valid, x: 168..<310, y: (mid - 14)..<(mid + 14)), 4.5, "\(scheme.name) 当前版本"
+            // 主面板设置卡自下而上：软件更新（距底 29pt）、登录时启动（57pt）、菜单栏（85pt）。
+            let model = sampleModel(alert: nil)
+            let popover = host(PopoverView(model: model, expanded: true), scheme.appearance)
+            try OffscreenPopover.scrollToBottom(popover, naturalHeight: model.measuredContentHeight)
+            let bottom = popover.bounds.maxY
+            try check(try snapshot(popover), [
+                ("菜单栏标签", 24, 78, bottom - 85), ("选中分段", 90, 157, bottom - 85),
+                ("未选分段", 176, 242, bottom - 85), ("当前版本", 84, 155, bottom - 29)
+            ])
+
+            let settingsModel = sampleModel(defaults: makeDefaults(proxy: .manual))
+            let shortcuts = AppShortcutManager(defaults: makeDefaults())
+            let settings = host(
+                SettingsWindowView(model: settingsModel, shortcuts: shortcuts, navigation: SettingsNavigation(),
+                                   initialEditorMode: .editing("cn-direct"))
+                    .frame(height: 560),
+                scheme.appearance
             )
+            let bitmap = try snapshot(settings)
+            func midY(_ text: String) throws -> CGFloat {
+                let field = try XCTUnwrap(OffscreenPopover.editableFields(in: settings).first { $0.stringValue == text })
+                return field.convert(field.bounds, to: settings).midY
+            }
+            let nameY = try midY("大陆")
+            let proxyY = try midY("8080")
+            try check(bitmap, [
+                ("选中页签", 30, 250, 23), ("未选页签", 290, 510, 23),
+                ("站点名称标签", 28, 80, nameY), ("站点名称", 98, 200, nameY),
+                ("系统代理标签", 28, 80, proxyY - 28), ("代理主机输入框提示", 98, 240, proxyY)
+            ])
         }
     }
 
@@ -506,12 +520,14 @@ final class PopoverContrastTests: XCTestCase {
                 let png = try XCTUnwrap(bitmap.rep.representation(using: .png, properties: [:]))
                 try png.write(to: URL(fileURLWithPath: directory).appendingPathComponent("preview-\(scheme.name)-\(layer).png"))
             }
-            // 设置面板滚到底，图表停在第 2 页并带一个限流站点。
+            // 图表停在第 2 页并带一个限流站点。
             let defaults = makeDefaults()
-            _ = try ProbeSiteStore.addSite(name: "自定义代理", url: "https://example.org", routePolicy: .proxy, defaults: defaults).get()
+            for name in ["代理三", "代理四"] {
+                _ = try ProbeSiteStore.addSite(name: name, url: "https://example.org", routePolicy: .proxy, defaults: defaults).get()
+            }
             let model = sampleModel(defaults: defaults, alert: nil)
             model.focus(siteID: try XCTUnwrap(model.sites.last?.id))
-            model.readings.append(SiteReading(site: model.sites[5], target: "example.org", measurement: nil, rateLimitedUntil: model.end))
+            model.readings.append(SiteReading(site: try XCTUnwrap(model.sites.last), target: "example.org", measurement: nil, rateLimitedUntil: model.end))
             for expanded in [false, true] {
                 let view = host(PopoverView(model: model, expanded: expanded), scheme.appearance)
                 if expanded { try OffscreenPopover.scrollToBottom(view, naturalHeight: model.measuredContentHeight) }
@@ -525,6 +541,11 @@ final class PopoverContrastTests: XCTestCase {
 
 @MainActor
 enum OffscreenPopover {
+    static func editableFields(in root: NSView) -> [NSTextField] {
+        let own = (root as? NSTextField).flatMap { $0.isEditable ? [$0] : nil } ?? []
+        return own + root.subviews.flatMap(editableFields)
+    }
+
     static func scrollToBottom(_ root: NSView, naturalHeight: CGFloat) throws {
         // 先触发一次离屏渲染让 SwiftUI ScrollView 物化内部视图与高度偏好，再按真实内容高度滚到底部
         let rep = try XCTUnwrap(NSBitmapImageRep(

@@ -392,25 +392,29 @@ final class AppShortcutTests: XCTestCase {
         XCTAssertEqual(ambiguous.error, "找不到该应用或有多个副本，请重新选择")
     }
 
-    func testRejectedHideIsReportedInsteadOfClearingTheIssue() {
+    /// 系统的 `hide()` 成功时也会返回 false，不得据此报错；隐藏还会清掉该条目之前的打开错误。
+    func testHideNeverReportsAnIssueAndClearsEarlierOpenFailure() {
         let backend = FakeBackend()
         let workspace = FakeWorkspace()
         let manager = manager(makeDefaults(), backend, workspace)
         let item = shortcut()
         XCTAssertNil(manager.save(item))
+        XCTAssertTrue(backend.press(item.combo))
+        workspace.finish(CocoaError(.fileNoSuchFile))
+        XCTAssertEqual(manager.issues[item.id]?.hasPrefix("打开失败"), true, "打开失败仍须提示")
+
         let app = FakeApp("/Apps/Target.app") { [unowned workspace] in workspace.record($0) }
         workspace.frontmostApp = app
         workspace.hasWindow = true
-        app.hideSucceeds = false
-        XCTAssertTrue(backend.press(item.combo))
-        XCTAssertEqual(manager.issues[item.id], "隐藏请求失败，请再按一次")
-        app.hideSucceeds = true
-        XCTAssertTrue(backend.press(item.combo))
-        XCTAssertNil(manager.issues[item.id])
-        XCTAssertEqual(workspace.calls, ["hide", "hide"])
+        for succeeds in [false, true] {
+            app.hideSucceeds = succeeds
+            XCTAssertTrue(backend.press(item.combo))
+            XCTAssertNil(manager.issues[item.id])
+        }
+        XCTAssertEqual(workspace.calls, ["open /Apps/Target.app", "hide", "hide"])
     }
 
-    func testStaleOpenResultDoesNotOverwriteNewerFailure() {
+    func testStaleOpenResultDoesNotOverwriteNewerAction() {
         let backend = FakeBackend()
         let workspace = FakeWorkspace()
         let manager = manager(makeDefaults(), backend, workspace)
@@ -418,15 +422,13 @@ final class AppShortcutTests: XCTestCase {
         XCTAssertNil(manager.save(item))
         XCTAssertTrue(backend.press(item.combo))
 
-        // 窗口已出现，但打开回调还没到；此时隐藏被拒。
+        // 窗口已出现，但打开回调还没到；此时已改为隐藏，迟到的打开错误作废。
         let app = FakeApp("/Apps/Target.app") { [unowned workspace] in workspace.record($0) }
-        app.hideSucceeds = false
         workspace.frontmostApp = app
         workspace.hasWindow = true
         XCTAssertTrue(backend.press(item.combo))
-        XCTAssertEqual(manager.issues[item.id], "隐藏请求失败，请再按一次")
-        workspace.finish()
-        XCTAssertEqual(manager.issues[item.id], "隐藏请求失败，请再按一次")
+        workspace.finish(CocoaError(.fileNoSuchFile))
+        XCTAssertNil(manager.issues[item.id])
 
         // 作废的回调仍须清除在途状态；纯重复按键不作废原回调。
         workspace.hasWindow = false
@@ -608,109 +610,36 @@ final class AppShortcutTests: XCTestCase {
         return view
     }
 
-    func testCollapsedEntryAddsNoHeightAndExpandedStateStaysCapped() {
-        func measure(expanded: Bool, configure: (AppShortcutManager) -> Void) -> (natural: CGFloat, view: CGFloat) {
+    /// 快捷键列表只在设置窗口里，数量不影响主面板高度。
+    func testShortcutCountDoesNotAffectPopoverHeight() {
+        func height(extra: Int?) -> CGFloat {
             let defaults = makeDefaults()
             let model = Monitor(defaults: defaults)
-            let manager = sampleManager(defaults, extra: 20)
-            configure(manager)
-            let view = host(PopoverView(model: model, expanded: expanded, shortcuts: manager))
-            XCTAssertEqual(view.fittingSize.width, PopoverView.popoverWidth, accuracy: 0.5)
-            return (model.measuredContentHeight, view.fittingSize.height)
+            let manager = extra.map { sampleManager(defaults, extra: $0) } ?? manager(defaults, FakeBackend())
+            return host(PopoverView(model: model, expanded: true, shortcuts: manager)).fittingSize.height
         }
-        XCTAssertFalse(AppShortcutManager(defaults: makeDefaults()).isExpanded, "默认折叠")
-        let baseline = measure(expanded: true) { manager in manager.shortcuts.forEach { manager.delete($0.id) } }
-        let collapsed = measure(expanded: true) { _ in }
-        let open = measure(expanded: true) { $0.isExpanded = true }
-        // 默认五站的设置页已达封顶高度，增减要看未封顶的内容高度。
-        XCTAssertEqual(collapsed.natural, baseline.natural, accuracy: 0.5, "收起时快捷键数量不影响高度")
-        XCTAssertGreaterThan(open.natural, collapsed.natural)
-        XCTAssertLessThanOrEqual(open.view, PopoverView.maxPopoverHeight + 0.5)
-        XCTAssertEqual(
-            measure(expanded: false) { $0.isExpanded = true }.view, measure(expanded: false) { _ in }.view,
-            accuracy: 0.5, "主面板不受影响"
-        )
+        XCTAssertEqual(height(extra: 20), height(extra: nil), accuracy: 0.5)
     }
 
-    /// 「软件更新」始终是最底行：滚到底后，底部一行在收起与展开时逐像素相同，其上方则换成快捷键面板。
-    func testUpdateRowStaysAtBottomWhenExpanded() throws {
-        func bottomRows(isExpanded: Bool) throws -> (colors: Set<Int>, update: [[Int]], above: [[Int]]) {
-            let defaults = makeDefaults()
-            let model = Monitor(defaults: defaults)
-            let manager = sampleManager(defaults)
-            manager.isExpanded = isExpanded
-            let view = host(PopoverView(model: model, expanded: true, shortcuts: manager))
-            XCTAssertEqual(view.bounds.height, PopoverView.maxPopoverHeight, accuracy: 0.5)
-            try OffscreenPopover.scrollToBottom(view, naturalHeight: model.measuredContentHeight)
-            let rep = try XCTUnwrap(NSBitmapImageRep(
-                bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width * 2), pixelsHigh: Int(view.bounds.height * 2),
-                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
-            ))
-            rep.size = view.bounds.size
-            view.cacheDisplay(in: view.bounds, to: rep)
-            // 「软件更新」行中线距底边 29pt、高 22pt；上方隔 6pt 是另一行。
-            func rows(_ fromBottom: Range<Int>) -> [[Int]] {
-                fromBottom.map { offset in
-                    (0..<rep.pixelsWide).map { x in
-                        var pixel = [0, 0, 0, 0]
-                        rep.getPixel(&pixel, atX: x, y: rep.pixelsHigh - 1 - offset)
-                        return pixel[0] << 16 | pixel[1] << 8 | pixel[2]
-                    }
-                }
-            }
-            let update = rows(0..<82)
-            return (Set(update.joined()), update, rows(92..<136))
-        }
-        let collapsed = try bottomRows(isExpanded: false)
-        let open = try bottomRows(isExpanded: true)
-        XCTAssertGreaterThan(collapsed.colors.count, 20, "底行必须有实际内容")
-        XCTAssertTrue(collapsed.update == open.update, "展开后「软件更新」仍须完整位于最底行")
-        XCTAssertFalse(collapsed.above == open.above, "快捷键面板须在「软件更新」上方")
-    }
-
-    func testExpandingInRealPopoverConvergesWithoutOscillation() {
-        let window = NSWindow(contentRect: NSRect(x: -4000, y: -4000, width: 240, height: 60), styleMask: .borderless, backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.alphaValue = 0
-        let anchor = NSView(frame: NSRect(x: 80, y: 10, width: 40, height: 24))
-        window.contentView?.addSubview(anchor)
-        window.orderBack(nil)
-        defer { window.close() }
-
+    /// 启动时被占用的快捷键可直接重试；打开、隐藏失败不属于注册失败，不提供重试。
+    func testRetryRegistersKeyThatFailedAtStartup() {
         let defaults = makeDefaults()
-        let model = Monitor(defaults: defaults)
-        let manager = sampleManager(defaults, extra: 20)
-        let popover = NSPopover()
-        popover.behavior = .applicationDefined
-        let controller = NSHostingController(rootView: PopoverView(model: model, expanded: true, shortcuts: manager))
-        controller.sizingOptions = [.preferredContentSize, .intrinsicContentSize]
-        popover.contentViewController = controller
-        var callbacks = 0
-        model.onContentSizeChange = { [weak controller, weak popover] size in
-            callbacks += 1
-            guard let controller, let popover else { return }
-            PopoverSizeSync.sync(controller: controller, popover: popover, preferredSize: size)
-        }
-        PopoverSizeSync.sync(controller: controller, popover: popover)
-        popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
-        defer { popover.close() }
-        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-        let collapsedHeight = popover.contentSize.height
+        let item = shortcut()
+        XCTAssertNil(manager(defaults, FakeBackend()).save(item))
+        let backend = FakeBackend()
+        backend.failures = [item.combo: OSStatus(eventHotKeyExistsErr)]
+        let restarted = manager(defaults, backend)
+        restarted.start()
+        XCTAssertEqual(restarted.unregistered, [item.id])
 
-        manager.isExpanded = true
-        // 应用列表异步读取，等它落地后再检查稳定性。
-        RunLoop.main.run(until: Date().addingTimeInterval(1))
-        let (settledCallbacks, settledNatural) = (callbacks, model.measuredContentHeight)
-        XCTAssertGreaterThan(settledNatural, PopoverView.maxPopoverHeight, "样本必须超过封顶高度")
-        XCTAssertEqual(popover.contentSize.height, PopoverView.maxPopoverHeight, accuracy: 0.5)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
-        XCTAssertEqual(callbacks, settledCallbacks)
-        XCTAssertEqual(model.measuredContentHeight, settledNatural)
-
-        manager.isExpanded = false
-        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-        XCTAssertEqual(popover.contentSize.height, collapsedHeight, accuracy: 0.5)
+        restarted.retry(item)
+        XCTAssertEqual(restarted.unregistered, [item.id], "仍被占用时保留重试入口")
+        XCTAssertNotNil(restarted.issues[item.id])
+        backend.failures = [:]
+        restarted.retry(item)
+        XCTAssertTrue(restarted.unregistered.isEmpty)
+        XCTAssertNil(restarted.issues[item.id])
+        XCTAssertEqual(restarted.shortcuts, [item])
     }
 
     /// 保存成功后表单保留刚用过的组合；未选应用时不得把它提示为重复。
@@ -718,21 +647,16 @@ final class AppShortcutTests: XCTestCase {
         func height(savedKey: Int) -> CGFloat {
             let manager = manager(makeDefaults(), FakeBackend())
             XCTAssertNil(manager.save(shortcut(key: savedKey)))
-            manager.isExpanded = true
             return host(AppShortcutSettingsSection(manager: manager).frame(width: 310)).fittingSize.height
         }
         // 表单默认组合是 ⌃⌥A；提示会多占一行。
         XCTAssertEqual(height(savedKey: kVK_ANSI_A), height(savedKey: kVK_ANSI_E), accuracy: 0.5)
     }
 
-    func testExpandedSectionContrast() throws {
+    func testShortcutSectionContrast() throws {
         for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
             let manager = sampleManager(makeDefaults())
-            manager.isExpanded = true
-            let content = VStack(alignment: .leading, spacing: 6) {
-                AppShortcutDisclosure(manager: manager).frame(height: 17)
-                AppShortcutSettingsSection(manager: manager)
-            }
+            let content = AppShortcutSettingsSection(manager: manager)
             let view = host(
                 content.font(.system(size: 12)).controlSize(.small).padding(10).frame(width: 330).cardSurface()
                     .background { PopoverBackdrop() },
@@ -749,10 +673,10 @@ final class AppShortcutTests: XCTestCase {
                 try rep.representation(using: .png, properties: [:])?
                     .write(to: URL(fileURLWithPath: directory).appendingPathComponent("shortcuts-\(name).png"))
             }
-            // 入口 10…27，第一行 33…50，第二行 55…72，冲突提示 74 起；单位 pt。
+            // 第一行 10…27，第二行 33…50，冲突提示 52 起；单位 pt。
             let regions: [(String, Range<Int>, Range<Int>)] = [
-                ("入口", 24..<90, 12..<26), ("应用名", 34..<70, 35..<49), ("组合键", 255..<290, 35..<49),
-                ("删除", 295..<319, 35..<49), ("冲突提示", 12..<200, 75..<86)
+                ("应用名", 34..<70, 12..<26), ("组合键", 255..<290, 12..<26), ("删除", 295..<319, 12..<26),
+                ("重试", 268..<291, 35..<49), ("冲突提示", 12..<200, 53..<64)
             ]
             for (label, xs, ys) in regions {
                 var counts: [[Int]: Int] = [:]
