@@ -4,6 +4,21 @@
 
 日志格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。
 
+## [0.2.7] - 2026-12-30
+
+### 新增
+
+- **趋势图重新显示丢包**：有丢包的时间格在折线后面画半透明红柱，高度取当前页各站点中最大的丢包率，满高即 100% 丢包，并在右侧标出 `0%` 与 `100%`。没有丢包时不画红柱也不显示右轴；电脑休眠等没有采样的时段保持空白，与断网区分开。
+
+### 优化
+
+- **退出需要再点一次确认**：点击「退出 NanoParrot」后按钮原地变为「确认退出？」，3 秒内再点一次才退出，超时或收起面板后自动复原。
+- **底栏固定在内容最下方**：展开设置时，设置卡出现在底栏上方，「收起设置」、版本号与「退出 NanoParrot」不再夹在图表与设置之间。
+
+### 修复
+
+- **全程断网时图表不再空白**：所选时间窗内全部丢包时，图表显示满高红柱，只有完全没有采样时才提示「此时段暂无采样」。
+
 ## [0.2.6] - 2026-12-30
 
 ### 新增
@@ -148,6 +163,8 @@
 - **故障层自动定位与顺滑交互**：当当前最高优先级告警归因于某网络层时，点开弹窗自动切换至该故障层；点击弹窗外部区域或切换前台应用自动收起弹窗；内联无下拉框设置条支持修改直连目标、代理模式与 `SMAppService` 登录时自启，底栏展示当前版本号。
 - **通用二进制发行包与自动发版流程**：新增正式圆角应用图标 `AppIcon.icns`、`VERSION` 单一版本真源、`./scripts/build-app.sh --universal`（同时包含 `arm64` 与 `x86_64` 的 macOS Universal `.zip` 与 `.sha256` 校验文件）以及基于 Git Tag 的 GitHub Release 自动打包发布工作流。
 
+[0.2.7]: https://github.com/fatoncn/nanoparrot/compare/v0.2.6...v0.2.7
+[0.2.6]: https://github.com/fatoncn/nanoparrot/compare/v0.2.5...v0.2.6
 [0.2.5]: https://github.com/fatoncn/nanoparrot/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/fatoncn/nanoparrot/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/fatoncn/nanoparrot/compare/v0.2.2...v0.2.3
