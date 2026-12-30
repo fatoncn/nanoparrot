@@ -604,14 +604,13 @@ struct TrendsChart: View {
     /// 100% 丢包恰好满高。
     private func lossMark(_ bar: LossBar, scale: Double) -> some ChartContent {
         let top: Double = bar.loss / 100 * scale
-        let percent: String = String(format: "%.1f%%", bar.loss)
         return RectangleMark(
             xStart: .value("时间", bar.start), xEnd: .value("时间", bar.end),
             yStart: .value("丢包率", 0.0), yEnd: .value("丢包率", top)
         )
         .foregroundStyle(Palette.lossBar.color)
         .accessibilityLabel("丢包")
-        .accessibilityValue(percent)
+        .accessibilityValue(LossBar.formattedPercent(bar.loss))
     }
 
     private static let columnWidth: CGFloat = 46

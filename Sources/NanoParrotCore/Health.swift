@@ -920,6 +920,13 @@ public struct LossBar: Sendable, Equatable {
     /// `0...100`，恒大于 0。
     public let loss: Double
 
+    /// 保留一位小数，但不把极小的丢包写成 0，也不把未满的丢包写成 100%。
+    public static func formattedPercent(_ loss: Double) -> String {
+        if loss > 0, loss < 0.1 { return "<0.1%" }
+        if loss >= 99.95, loss < 100 { return "99.9%" }
+        return loss >= 100 ? "100.0%" : String(format: "%.1f%%", loss)
+    }
+
     /// 没有采样或没有丢包的分桶不产生柱子；时间区间夹在窗口内且互不重叠。
     public static func bars(from series: [[Bucket]], window: HistoryWindow, end: Date) -> [LossBar] {
         let step = Double(window.step)

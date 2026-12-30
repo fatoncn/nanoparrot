@@ -747,6 +747,15 @@ final class ThreeLayerTests: XCTestCase {
         }
     }
 
+    func testLossPercentNeverRoundsAwayPartialLoss() {
+        let cases: [(Double, String)] = [
+            (0, "0.0%"), (0.042, "<0.1%"), (0.1, "0.1%"), (60, "60.0%"), (99.94, "99.9%"), (99.96, "99.9%"), (100, "100.0%")
+        ]
+        for (loss, expected) in cases {
+            XCTAssertEqual(LossBar.formattedPercent(loss), expected, "loss=\(loss)")
+        }
+    }
+
     /// 无网关或整层限流时没有任何落库，时间窗与统计仍须推进；弹窗隐藏时不查询。
     @MainActor
     func testChartAdvancesWithoutNewRecords() async throws {
