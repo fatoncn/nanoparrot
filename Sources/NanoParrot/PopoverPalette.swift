@@ -56,6 +56,8 @@ enum Palette {
     static let selectedText = Tone(light: .init(0x0A2F66), dark: .init(0xFFFFFF))
 
     static let gridLine = Tone(light: .init(0x000000, 0.16), dark: .init(0xFFFFFF, 0.20))
+    /// 垫在折线下面的丢包柱；四色折线叠在上面仍不低于 3:1。
+    static let lossBar = Tone(light: .init(0xE5202B, 0.20), dark: .init(0xFF453A, 0.34))
     static let axisTick = Tone(light: .init(0x000000, 0.40), dark: .init(0xFFFFFF, 0.45))
 }
 

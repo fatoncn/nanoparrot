@@ -234,11 +234,19 @@ final class Monitor: ObservableObject {
     var visible = false {
         didSet {
             guard !visible else { return }
+            cancelQuitConfirmation()
             // 隐藏即取消已排队的刷新，否则快速重开时会在重新加载之后再查一次。
             chartReloadTask?.cancel()
             chartReloadTask = nil
         }
     }
+    /// 点过一次「退出」、正在等第二次点击确认。
+    var isConfirmingQuit: Bool { quitDeadline != nil }
+    /// 确认的截止时刻。主线程繁忙时超时任务可能晚于点击执行，能否退出以此为准。
+    @Published private var quitDeadline: ContinuousClock.Instant?
+    private let quitNow: () -> ContinuousClock.Instant
+    private var quitConfirmationTimeout: Task<Void, Never>?
+    static let quitConfirmationSeconds = 3.0
     var measuredContentHeight: CGFloat = 0
     var onUpdate: (() -> Void)?
     var onContentSizeChange: ((CGSize) -> Void)?
@@ -246,6 +254,26 @@ final class Monitor: ObservableObject {
     var onCheckForUpdates: (() -> Void)?
     var onInstallUpdate: ((AvailableUpdate) -> Void)?
     var onOpenUpdateURL: ((URL) -> Void)?
+
+    /// 第一次点击只进入待确认，限时内再次点击才执行 `quit`。
+    func requestQuit(_ quit: () -> Void) {
+        let now = quitNow()
+        let confirmed = quitDeadline.map { now < $0 } ?? false
+        cancelQuitConfirmation()
+        if confirmed { return quit() }
+        quitDeadline = now + .seconds(Self.quitConfirmationSeconds)
+        quitConfirmationTimeout = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(Self.quitConfirmationSeconds))
+            guard !Task.isCancelled else { return }
+            self?.cancelQuitConfirmation()
+        }
+    }
+
+    func cancelQuitConfirmation() {
+        quitConfirmationTimeout?.cancel()
+        quitConfirmationTimeout = nil
+        if quitDeadline != nil { quitDeadline = nil }
+    }
 
     func retryUpdate(_ update: AvailableUpdate?) {
         if let update { onInstallUpdate?(update) } else { onCheckForUpdates?() }
@@ -279,7 +307,8 @@ final class Monitor: ObservableObject {
         prober: NetworkProber = NetworkProber(),
         gatewayProber: GatewayProber = GatewayProber(),
         history: HistoryStore? = nil,
-        chartNow: @escaping () -> Date = { Date() }
+        chartNow: @escaping () -> Date = { Date() },
+        quitNow: @escaping () -> ContinuousClock.Instant = { .now }
     ) {
         self.metrics = metrics ?? LiveMetrics()
         self.defaults = defaults
@@ -287,6 +316,7 @@ final class Monitor: ObservableObject {
         self.gatewayProber = gatewayProber
         self.history = history
         self.chartNow = chartNow
+        self.quitNow = quitNow
         let loaded = ProbeSiteStore.loadSites(defaults: defaults)
         self.sites = loaded
         self.readings = Self.placeholderReadings(for: loaded)

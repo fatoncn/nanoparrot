@@ -478,9 +478,9 @@ final class SettingsWindowTests: XCTestCase {
         window.orderBack(nil)
         defer { window.close() }
         pump()
-        // 「登录时启动」行中线距底 57pt：右缘依次是「站点与代理…」「应用快捷键…」。
+        // 「登录时启动」行中线距底 93pt：右缘依次是「站点与代理…」「应用快捷键…」。
         for x in [210.0, 300.0] {
-            let target = NSPoint(x: x, y: view.bounds.maxY - 57)
+            let target = NSPoint(x: x, y: view.bounds.maxY - 93)
             func nativeButton(_ node: NSView) -> NSButton? {
                 if let button = node as? NSButton, button.convert(button.bounds, to: view).contains(target) { return button }
                 return node.subviews.lazy.compactMap(nativeButton).first

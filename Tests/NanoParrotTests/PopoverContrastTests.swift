@@ -266,6 +266,12 @@ final class PopoverContrastTests: XCTestCase {
                     check("折线\(index + 1)/底板", solid(tone), base)
                     check("折线\(index + 1)/卡片", solid(tone), card)
                 }
+                // 折线是图形而非文字，叠在丢包柱上按 3:1 要求；柱子本身也要能从底板上看出来。
+                let bar = over(value(Palette.lossBar, isDark), base)
+                for (index, tone) in Palette.series.enumerated() {
+                    check("折线\(index + 1)/丢包柱", solid(tone), bar, atLeast: 3)
+                }
+                check("丢包柱/底板", bar, base, atLeast: 1.3)
                 check("输入框描边", solid(Palette.fieldBorder), card, atLeast: 3)
             }
         }
@@ -449,14 +455,14 @@ final class PopoverContrastTests: XCTestCase {
                 }
             }
 
-            // 主面板设置卡自下而上：软件更新（距底 29pt）、登录时启动（57pt）、菜单栏（85pt）。
+            // 主面板设置卡自下而上：软件更新（距底 65pt）、登录时启动（93pt）、菜单栏（121pt）。
             let model = sampleModel(alert: nil)
             let popover = host(PopoverView(model: model, expanded: true), scheme.appearance)
             try OffscreenPopover.scrollToBottom(popover, naturalHeight: model.measuredContentHeight)
             let bottom = popover.bounds.maxY
             try check(try snapshot(popover), [
-                ("菜单栏标签", 24, 78, bottom - 85), ("选中分段", 90, 157, bottom - 85),
-                ("未选分段", 176, 242, bottom - 85), ("当前版本", 84, 155, bottom - 29)
+                ("菜单栏标签", 24, 78, bottom - 121), ("选中分段", 90, 157, bottom - 121),
+                ("未选分段", 176, 242, bottom - 121), ("当前版本", 84, 155, bottom - 65)
             ])
 
             let settingsModel = sampleModel(defaults: makeDefaults(proxy: .manual))
@@ -509,6 +515,126 @@ final class PopoverContrastTests: XCTestCase {
         }
     }
 
+    /// 图表区内指定横向比例处、自下而上第 `level` 高度的像素是否为丢包柱底色。
+    private func isLossBar(_ bitmap: Bitmap, x: CGFloat, level: CGFloat, isDark: Bool) -> Bool {
+        let base = rgb(bitmap.rgba(1, 1))
+        let bar = over(value(Palette.lossBar, isDark), base)
+        // 图表顶部留白 4pt，绘图区高约 78pt，下方是时间轴。
+        let pixel = rgb(bitmap.rgba(Int(x * CGFloat(bitmap.width)), Int((4 + 78 * (1 - level)) * 2)))
+        return zip(pixel, bar).allSatisfy { abs($0 - $1) < 0.03 }
+    }
+
+    private func chartBitmap(_ model: Monitor, _ appearance: NSAppearance.Name) throws -> Bitmap {
+        try render(TrendsChart(model: model).frame(width: 330).background { PopoverBackdrop() }, appearance)
+    }
+
+    /// 右侧 26pt 内、图例以上是否出现丢包轴的红字。
+    private func hasLossAxis(_ bitmap: Bitmap, isDark: Bool) -> Bool {
+        let red = over(value(Palette.redText, isDark), [0, 0, 0])
+        return (0..<200).contains { y in
+            ((bitmap.width - 52)..<bitmap.width).contains { x in
+                zip(rgb(bitmap.rgba(x, y)), red).allSatisfy { abs($0 - $1) < 0.08 }
+            }
+        }
+    }
+
+    func testLossBarsAppearOnlyWithLoss() throws {
+        for scheme in Self.schemes {
+            let model = sampleModel(alert: nil)
+            model.series = [
+                ChartFixture.series(slot: 1, level: 24, end: model.end), ChartFixture.series(slot: 3, level: 198, end: model.end)
+            ]
+            let clean = try chartBitmap(model, scheme.appearance)
+            XCTAssertFalse(hasLossAxis(clean, isDark: scheme.isDark), "\(scheme.name) 零丢包不显示右轴")
+            for x in stride(from: 0.15, to: 0.95, by: 0.01) {
+                XCTAssertFalse(isLossBar(clean, x: x, level: 0.9, isDark: scheme.isDark), "\(scheme.name) 零丢包无柱 x=\(x)")
+            }
+
+            // 前半段两站全丢包，之后 15 格没有采样，其余正常。
+            model.series = [1, 3].map { slot in
+                ChartFixture.series(slot: slot, level: 100, end: model.end, loss: { $0 < 30 ? 100 : ($0 < 45 ? nil : 0) })
+            }
+            let mixed = try chartBitmap(model, scheme.appearance)
+            XCTAssertTrue(hasLossAxis(mixed, isDark: scheme.isDark), "\(scheme.name) 有丢包时显示右轴")
+            func columns(_ range: ClosedRange<Double>) -> Int {
+                stride(from: range.lowerBound, through: range.upperBound, by: 0.01)
+                    .filter { isLossBar(mixed, x: $0, level: 0.95, isDark: scheme.isDark) }.count
+            }
+            XCTAssertGreaterThan(columns(0.15...0.40), 18, "\(scheme.name) 断网段为满高柱")
+            XCTAssertEqual(columns(0.55...0.90), 0, "\(scheme.name) 未采样与正常段无柱")
+        }
+    }
+
+    /// 柱高与丢包率成正比：60% 的柱子盖住 42% 高度处，到不了 78% 处。
+    /// 两处都避开 0 / 50% / 100% 网格线，以及落在 53%–67% 的折线。
+    func testPartialLossBarHeightIsProportional() throws {
+        for scheme in Self.schemes {
+            let model = sampleModel(alert: nil)
+            model.series = [(1, 25.0), (3, 60.0)].map { slot, lost in
+                ChartFixture.series(slot: slot, level: 90, end: model.end, loss: { (20..<28).contains($0) ? lost : 0 })
+            }
+            let bitmap = try chartBitmap(model, scheme.appearance)
+            // 第 20–27 格约占整图横向 35%–46%，取其内部。
+            for x in stride(from: 0.37, through: 0.43, by: 0.01) {
+                XCTAssertTrue(isLossBar(bitmap, x: x, level: 0.42, isDark: scheme.isDark), "\(scheme.name) 42% 高度应有红柱 x=\(x)")
+                XCTAssertFalse(isLossBar(bitmap, x: x, level: 0.78, isDark: scheme.isDark), "\(scheme.name) 78% 高度不应有红柱 x=\(x)")
+            }
+        }
+    }
+
+    /// 整窗口全部丢包时没有任何折线点，仍须画出满高红柱，而不是「暂无采样」。
+    func testFullOutageStillRendersChart() throws {
+        for scheme in Self.schemes {
+            let model = sampleModel(alert: nil)
+            model.series = [1, 3].map { ChartFixture.series(slot: $0, level: 100, end: model.end, loss: { _ in 100 }) }
+            let outage = try chartBitmap(model, scheme.appearance)
+            XCTAssertTrue(hasLossAxis(outage, isDark: scheme.isDark))
+            let hits = stride(from: 0.15, to: 0.85, by: 0.01).filter { isLossBar(outage, x: $0, level: 0.95, isDark: scheme.isDark) }
+            XCTAssertGreaterThan(hits.count, 50, "\(scheme.name) 满高红柱")
+
+            // 所有分桶都没有采样时才是空态。
+            model.series = [1, 3].map {
+                SlotSeries(slot: $0, buckets: [Bucket(date: model.end.addingTimeInterval(-60), average: nil, maximum: nil, loss: 100, samples: 0, responses: 0)],
+                           average: nil, p95: nil, loss: nil)
+            }
+            XCTAssertFalse(hasLossAxis(try chartBitmap(model, scheme.appearance), isDark: scheme.isDark))
+        }
+    }
+
+    func testLossBarsFollowVisiblePage() throws {
+        let defaults = makeDefaults()
+        for name in ["代理三", "代理四"] {
+            _ = try ProbeSiteStore.addSite(name: name, url: "https://example.org", routePolicy: .proxy, defaults: defaults).get()
+        }
+        let model = sampleModel(defaults: defaults, alert: nil)
+        model.selectedLayer = .proxy
+        let sites = model.enabledSites(in: .proxy)
+        XCTAssertEqual(sites.count, 4)
+        model.series = sites.enumerated().map { index, site in
+            ChartFixture.series(slot: site.storageSlot, level: 100, end: model.end, loss: { _ in index == 3 ? 60 : 0 })
+        }
+        XCTAssertFalse(hasLossAxis(try chartBitmap(model, .darkAqua), isDark: true), "第 2 页的丢包不画在第 1 页")
+        model.turnChartPage(by: 1)
+        XCTAssertTrue(hasLossAxis(try chartBitmap(model, .darkAqua), isDark: true))
+    }
+
+    func testQuitConfirmationContrast() throws {
+        for scheme in Self.schemes {
+            let model = sampleModel(alert: nil)
+            model.requestQuit { XCTFail("首次点击不得退出") }
+            let view = host(PopoverView(model: model, onQuit: {}), scheme.appearance)
+            let bitmap = try snapshot(view)
+            // 底栏文字中线距底约 18.5pt，「确认退出？」贴右缘 344pt。
+            let y = (bitmap.height - 52)..<(bitmap.height - 22)
+            let x = 570..<688
+            XCTAssertGreaterThanOrEqual(try textContrast(bitmap, x: x, y: y), 4.5, scheme.name)
+            let red = over(value(Palette.redText, scheme.isDark), [0, 0, 0])
+            XCTAssertTrue(y.contains { row in
+                x.contains { zip(rgb(bitmap.rgba($0, row)), red).allSatisfy { abs($0 - $1) < 0.08 } }
+            }, "\(scheme.name) 未使用醒目红字")
+        }
+    }
+
     /// 仅在设置 `NANOPARROT_PREVIEW_DIR` 时写出整窗预览图。
     func testWritePreviewImages() throws {
         guard let directory = ProcessInfo.processInfo.environment["NANOPARROT_PREVIEW_DIR"] else { return }
@@ -546,6 +672,27 @@ enum OffscreenPopover {
         return own + root.subviews.flatMap(editableFields)
     }
 
+    /// 向窗口发送一次真实的左键点击；系统原生按钮直接触发，避免进入鼠标跟踪循环。
+    static func click(_ target: NSPoint, in view: NSView) throws {
+        let window = try XCTUnwrap(view.window)
+        func nativeButton(_ node: NSView) -> NSButton? {
+            if let button = node as? NSButton, button.convert(button.bounds, to: view).contains(target) { return button }
+            return node.subviews.lazy.compactMap(nativeButton).first
+        }
+        if let button = nativeButton(view) {
+            button.performClick(nil)
+        } else {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(
+                    with: type, location: view.convert(target, to: nil), modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+                )))
+            }
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+    }
+
     static func scrollToBottom(_ root: NSView, naturalHeight: CGFloat) throws {
         // 先触发一次离屏渲染让 SwiftUI ScrollView 物化内部视图与高度偏好，再按真实内容高度滚到底部
         let rep = try XCTUnwrap(NSBitmapImageRep(
@@ -580,8 +727,23 @@ enum OffscreenPopover {
     }
 }
 
-/// 图表样本：60 个 15 秒分桶，可在指定位置放一个全丢包桶。
+/// 图表样本：60 个 15 秒分桶，可在指定位置放一个全丢包桶，或逐桶给出丢包率。
 enum ChartFixture {
+    /// `loss` 返回 `nil` 表示该桶没有采样。
+    static func series(slot: Int, level: Double, end: Date, loss: (Int) -> Double?) -> SlotSeries {
+        let buckets = (0..<60).compactMap { index -> Bucket? in
+            guard let lost = loss(index) else { return nil }
+            let average = lost >= 100 ? nil : level * (1 + 0.12 * sin(Double(index + slot * 7) / 4))
+            return Bucket(
+                date: end.addingTimeInterval(Double(index - 60) * 15), average: average, maximum: average,
+                loss: lost, samples: 1, responses: average == nil ? 0 : 1
+            )
+        }
+        let total = buckets.map(\.loss).reduce(0, +) / Double(max(1, buckets.count))
+        let hasLatency = buckets.contains { $0.average != nil }
+        return SlotSeries(slot: slot, buckets: buckets, average: hasLatency ? level : nil, p95: hasLatency ? level * 1.11 : nil, loss: total)
+    }
+
     static func series(slot: Int, level: Double, end: Date, outageAt: Int? = nil) -> SlotSeries {
         let buckets = (0..<60).map { index in
             let down = index == outageAt

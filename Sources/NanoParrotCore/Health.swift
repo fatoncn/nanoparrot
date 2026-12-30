@@ -913,6 +913,39 @@ public enum ChartScale {
     }
 }
 
+/// 一个时间分桶的丢包背景柱，取同页各站点中最大的丢包率。
+public struct LossBar: Sendable, Equatable {
+    public let start: Date
+    public let end: Date
+    /// `0...100`，恒大于 0。
+    public let loss: Double
+
+    /// 保留一位小数，但不把极小的丢包写成 0，也不把未满的丢包写成 100%。
+    public static func formattedPercent(_ loss: Double) -> String {
+        if loss > 0, loss < 0.1 { return "<0.1%" }
+        if loss >= 99.95, loss < 100 { return "99.9%" }
+        return loss >= 100 ? "100.0%" : String(format: "%.1f%%", loss)
+    }
+
+    /// 没有采样或没有丢包的分桶不产生柱子；时间区间夹在窗口内且互不重叠。
+    public static func bars(from series: [[Bucket]], window: HistoryWindow, end: Date) -> [LossBar] {
+        let step = Double(window.step)
+        let start = end.addingTimeInterval(-Double(window.rawValue))
+        let last = Int((Double(window.rawValue) / step).rounded(.up)) - 1
+        var peaks: [Int: Double] = [:]
+        for bucket in series.joined() where bucket.samples > 0 && bucket.loss > 0 {
+            let index = Int((bucket.date.timeIntervalSince(start) / step).rounded())
+            // 恰好落在截止时刻的采样自成一桶，归入最后一格。
+            guard index >= 0, index <= last + 1 else { continue }
+            peaks[min(index, last), default: 0] = max(peaks[min(index, last)] ?? 0, min(bucket.loss, 100))
+        }
+        return peaks.sorted { $0.key < $1.key }.map { index, loss in
+            let left = start.addingTimeInterval(Double(index) * step)
+            return LossBar(start: left, end: min(left.addingTimeInterval(step), end), loss: loss)
+        }
+    }
+}
+
 public struct ChartPoint: Sendable, Equatable {
     public let date: Date
     public let value: Double

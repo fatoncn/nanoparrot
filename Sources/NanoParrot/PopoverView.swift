@@ -39,9 +39,14 @@ struct PopoverView: View {
     @State private var contentHeight: CGFloat = 0
     @State private var lastReportedHeight: CGFloat = 0
     private let shortcuts: AppShortcutManager
+    private let onQuit: () -> Void
 
-    init(model: Monitor, expanded: Bool = false, shortcuts: AppShortcutManager? = nil) {
+    init(
+        model: Monitor, expanded: Bool = false, shortcuts: AppShortcutManager? = nil,
+        onQuit: @escaping () -> Void = { NSApp.terminate(nil) }
+    ) {
         self.model = model
+        self.onQuit = onQuit
         self.shortcuts = shortcuts ?? AppShortcutManager(defaults: model.defaults)
         _expanded = State(initialValue: expanded)
     }
@@ -86,13 +91,14 @@ struct PopoverView: View {
                 model.addSiteRequest = policy
                 model.onOpenSettings?(.sites)
             }
+            if expanded { SettingsStrip(model: model, shortcuts: shortcuts) }
             Divider()
             HStack {
                 Button { expanded.toggle() } label: {
                     Label(expanded ? "收起设置" : "设置", systemImage: "gearshape")
                 }
                 Spacer()
-                Button("退出 NanoParrot") { NSApp.terminate(nil) }
+                quitButton
             }
             .buttonStyle(.plain)
             .foregroundStyle(Palette.secondaryText.color)
@@ -107,7 +113,6 @@ struct PopoverView: View {
                     .frame(maxWidth: 130)
                     .allowsHitTesting(false)
             }
-            if expanded { SettingsStrip(model: model, shortcuts: shortcuts) }
         }
         .font(.system(size: 12))
         .monospacedDigit()
@@ -115,6 +120,23 @@ struct PopoverView: View {
         .padding(.vertical, 10)
         .frame(width: Self.popoverWidth)
         .fixedSize(horizontal: false, vertical: true)
+        .onDisappear { model.cancelQuitConfirmation() }
+    }
+
+    /// 两种文案共用「退出 NanoParrot」的点击区域，原地再点一次即可确认。
+    private var quitButton: some View {
+        let confirming = model.isConfirmingQuit
+        return Button { model.requestQuit(onQuit) } label: {
+            Text("退出 NanoParrot")
+                .opacity(confirming ? 0 : 1)
+                .overlay(alignment: .trailing) {
+                    if confirming {
+                        Text("确认退出？").fontWeight(.semibold).foregroundStyle(Palette.redText.color)
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(confirming ? "确认退出？" : "退出 NanoParrot")
     }
 }
 
@@ -448,7 +470,7 @@ struct TrendsChart: View {
             VStack(spacing: 5) {
                 if model.historyError {
                     placeholder("本地历史读写失败")
-                } else if lines.allSatisfy({ $0.series?.buckets.isEmpty ?? true }) {
+                } else if !lines.contains(where: { $0.series?.buckets.contains { $0.samples > 0 } ?? false }) {
                     placeholder("此时段暂无采样")
                 } else {
                     plot(lines)
@@ -525,8 +547,10 @@ struct TrendsChart: View {
         let xTicks = [0.18, 0.50, 0.82].map { start.addingTimeInterval(span * $0) }
         let plotted = lines.map { (line: $0, points: ChartPoint.points(from: $0.series?.buckets ?? [], window: model.window)) }
         let scale = ChartScale.niceUpperBound(peak: plotted.flatMap(\.points).map(\.value).max() ?? 0)
+        let lossBars = LossBar.bars(from: lines.compactMap(\.series?.buckets), window: model.window, end: model.end)
 
         return Chart {
+            ForEach(lossBars, id: \.start) { lossMark($0, scale: scale) }
             ForEach(plotted, id: \.line.id) { line, points in
                 ForEach(points, id: \.date) { point in
                     if point.isIsolated {
@@ -566,9 +590,27 @@ struct TrendsChart: View {
                 AxisGridLine().foregroundStyle(Palette.gridLine.color)
                 AxisValueLabel(anchor: .trailing).foregroundStyle(Palette.secondaryText.color)
             }
+            if !lossBars.isEmpty {
+                AxisMarks(position: .trailing, values: [0, scale]) { value in
+                    AxisValueLabel(value.index == 0 ? "0%" : "100%", anchor: .leading)
+                        .foregroundStyle(Palette.redText.color)
+                }
+            }
         }
         .frame(height: 96)
         .padding(.top, 4)
+    }
+
+    /// 100% 丢包恰好满高。
+    private func lossMark(_ bar: LossBar, scale: Double) -> some ChartContent {
+        let top: Double = bar.loss / 100 * scale
+        return RectangleMark(
+            xStart: .value("时间", bar.start), xEnd: .value("时间", bar.end),
+            yStart: .value("丢包率", 0.0), yEnd: .value("丢包率", top)
+        )
+        .foregroundStyle(Palette.lossBar.color)
+        .accessibilityLabel("丢包")
+        .accessibilityValue(LossBar.formattedPercent(bar.loss))
     }
 
     private static let columnWidth: CGFloat = 46
