@@ -64,14 +64,22 @@ struct ShortcutRow: Identifiable {
     /// 已绑定的在前；应用已卸载时仍保留记录，可按保存的名称搜索。
     static func rows(shortcuts: [AppShortcut], apps: [AppChoice], query: String = "") -> (bound: [ShortcutRow], unbound: [ShortcutRow]) {
         let bound = shortcuts.map { shortcut in
-            let app = apps.first { $0.path == shortcut.appURLPath } ?? apps.first { $0.bundleID == shortcut.bundleID }
-            var choice = app ?? AppChoice(bundleID: shortcut.bundleID, path: shortcut.appURLPath ?? "", name: shortcut.displayName)
+            var choice = target(of: shortcut, in: apps)
             choice.infoNames.append(shortcut.displayName)
             return ShortcutRow(app: choice, shortcut: shortcut)
         }
         let used = Set(shortcuts.map(\.bundleID))
         let unbound = apps.filter { !used.contains($0.bundleID) }.map { ShortcutRow(app: $0) }
         return (bound.filter { $0.app.matches(query) }, unbound.filter { $0.app.matches(query) })
+    }
+
+    /// 与 `AppSwitcher.resolve` 口径一致：所选路径须核对身份，失效时只接受唯一副本；都不成立时不带路径，以免显示别的应用的图标。
+    private static func target(of shortcut: AppShortcut, in apps: [AppChoice]) -> AppChoice {
+        let candidates = apps.filter { $0.bundleID == shortcut.bundleID }
+        if let exact = candidates.first(where: { $0.path == shortcut.appURLPath }) { return exact }
+        let saved = shortcut.appURLPath.flatMap { URL(fileURLWithPath: $0).appBundleID == shortcut.bundleID ? $0 : nil }
+        if saved == nil, candidates.count == 1 { return candidates[0] }
+        return AppChoice(bundleID: shortcut.bundleID, path: saved ?? "", name: shortcut.displayName)
     }
 }
 

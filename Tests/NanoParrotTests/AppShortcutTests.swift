@@ -794,6 +794,38 @@ final class AppShortcutTests: XCTestCase {
         XCTAssertEqual(bound("终端"), [])
     }
 
+    func testRowIgnoresAnotherAppAtTheSavedPath() throws {
+        let item = shortcut()
+        let intruder = AppChoice(bundleID: "org.example.intruder", path: "/Apps/Target.app", name: "闯入者", bundleFileName: "Target")
+        func bound(_ apps: [AppChoice], _ query: String = "") -> [ShortcutRow] {
+            ShortcutRow.rows(shortcuts: [item], apps: apps, query: query).bound
+        }
+        XCTAssertEqual(bound([intruder], item.bundleID).map(\.name), ["Target"], "按原 Bundle ID 仍能搜到")
+        XCTAssertTrue(bound([intruder], "intruder").isEmpty)
+        XCTAssertTrue(bound([intruder], "闯入者").isEmpty)
+        XCTAssertEqual(ShortcutRow.rows(shortcuts: [item], apps: [intruder], query: "intruder").unbound.map(\.name), ["闯入者"])
+        let fallback = try XCTUnwrap(bound([intruder]).first)
+        XCTAssertEqual(fallback.app.path, "", "不显示别的应用的图标")
+        XCTAssertEqual(fallback.shortcut, item, "保存的路径不变")
+
+        // 唯一的同 ID 副本可采用；多于一份时不猜测。
+        let copies = ["/One/Target.app", "/Two/Target.app"].map { AppChoice(bundleID: item.bundleID, path: $0, name: $0) }
+        XCTAssertEqual(bound([intruder, copies[0]]).first?.app.path, copies[0].path)
+        XCTAssertEqual(bound([intruder] + copies).first?.app.path, "")
+        // 应用已卸载。
+        XCTAssertEqual(bound([], "com.example.TARGET").map(\.app.path), [""])
+    }
+
+    /// 所选应用仍在磁盘上、只是不在扫描目录里：保留所选路径，不改认另一副本。
+    func testRowKeepsValidSavedPathOutsideScannedDirectories() throws {
+        let path = "/System/Library/CoreServices/Finder.app"
+        var item = shortcut()
+        item.bundleID = "com.apple.finder"
+        item.appURLPath = path
+        let other = AppChoice(bundleID: item.bundleID, path: "/Other/Finder.app", name: "Finder")
+        XCTAssertEqual(ShortcutRow.rows(shortcuts: [item], apps: [other]).bound.map(\.app.path), [path])
+    }
+
     // MARK: - 录制判定
 
     private func interpret(_ key: Int, _ flags: NSEvent.ModifierFlags = [], isRepeat: Bool = false) -> ShortcutKeyRecorder.Action {
