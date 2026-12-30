@@ -101,6 +101,7 @@ struct SegmentedChoice<Option: Hashable>: View {
 struct BoxedField: View {
     let prompt: String
     @Binding var text: String
+    var clearable = false
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -113,10 +114,19 @@ struct BoxedField: View {
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
-            TextField("", text: $text)
-                .textFieldStyle(.plain)
-                .focused($focused)
-                .accessibilityLabel(prompt)
+            HStack(spacing: 4) {
+                TextField("", text: $text)
+                    .textFieldStyle(.plain)
+                    .focused($focused)
+                    .accessibilityLabel(prompt)
+                if clearable && !text.isEmpty {
+                    Button { text = "" } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(Palette.secondaryText.color)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清空")
+                }
+            }
         }
         .padding(.horizontal, 7)
         .frame(maxWidth: .infinity)

@@ -16,12 +16,23 @@ struct AppShortcut: Codable, Equatable, Identifiable {
     var keyCode: UInt32
     var modifiers: [ShortcutModifier]
 
-    /// 物理 ANSI 键位，按 A–Z、0–9 排列。
+    static let modifierHint = "快捷键需至少包含 ⌃、⌥ 或 ⌘ 之一"
+    static let keyHint = "不支持这个按键，请换一个"
+
+    /// 物理 ANSI 键位：A–Z、0–9，其后是符号键、空白键、方向键与 F1–F12。
     static let keys: [(label: String, code: UInt32)] = zip(
         "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
         [0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6,
          29, 18, 19, 20, 21, 23, 22, 26, 28, 25]
-    ).map { (String($0), $1) }
+    ).map { (String($0), $1) } + [
+        ("`", kVK_ANSI_Grave), ("-", kVK_ANSI_Minus), ("=", kVK_ANSI_Equal), ("[", kVK_ANSI_LeftBracket),
+        ("]", kVK_ANSI_RightBracket), ("\\", kVK_ANSI_Backslash), (";", kVK_ANSI_Semicolon), ("'", kVK_ANSI_Quote),
+        (",", kVK_ANSI_Comma), (".", kVK_ANSI_Period), ("/", kVK_ANSI_Slash),
+        ("Space", kVK_Space), ("↩", kVK_Return), ("⇥", kVK_Tab),
+        ("←", kVK_LeftArrow), ("→", kVK_RightArrow), ("↑", kVK_UpArrow), ("↓", kVK_DownArrow),
+        ("F1", kVK_F1), ("F2", kVK_F2), ("F3", kVK_F3), ("F4", kVK_F4), ("F5", kVK_F5), ("F6", kVK_F6),
+        ("F7", kVK_F7), ("F8", kVK_F8), ("F9", kVK_F9), ("F10", kVK_F10), ("F11", kVK_F11), ("F12", kVK_F12)
+    ].map { ($0, UInt32($1)) }
 
     var combo: KeyCombo {
         KeyCombo(keyCode: keyCode, carbonModifiers: modifiers.reduce(0) { $0 | $1.carbonFlag })
@@ -30,8 +41,19 @@ struct AppShortcut: Codable, Equatable, Identifiable {
         ShortcutModifier.allCases.filter(modifiers.contains).map(\.symbol).joined()
             + (Self.keys.first { $0.code == keyCode }?.label ?? "?")
     }
-    var isValid: Bool {
-        modifiers.contains { $0 != .shift } && Self.keys.contains { $0.code == keyCode }
+    var hasPrimaryModifier: Bool { modifiers.contains { $0 != .shift } }
+    var isValid: Bool { hasPrimaryModifier && Self.keys.contains { $0.code == keyCode } }
+
+    /// 窗口、退出与编辑类标准组合，全局占用会让所有应用失去这些操作。只在录制时拒绝，已保存的记录照常可用。
+    var isReserved: Bool {
+        guard modifiers.contains(.command) else { return false }
+        switch Int(keyCode) {
+        case kVK_ANSI_Q: return !(modifiers.contains(.control) && modifiers.contains(.option))
+        case kVK_ANSI_W, kVK_ANSI_H, kVK_ANSI_M, kVK_Tab, kVK_ANSI_Grave: return !modifiers.contains(.control)
+        case kVK_ANSI_X, kVK_ANSI_C, kVK_ANSI_V, kVK_ANSI_A, kVK_ANSI_Comma, kVK_Space: return modifiers == [.command]
+        case kVK_ANSI_Z: return Set(modifiers).isSubset(of: [.command, .shift])
+        default: return false
+        }
     }
 }
 
@@ -39,9 +61,8 @@ struct AppShortcut: Codable, Equatable, Identifiable {
 
 extension URL {
     /// 每次读磁盘：`Bundle` 会按路径缓存，应用被删除或换成别的应用后仍返回旧 ID。
-    var appBundleID: String? {
-        (CFBundleCopyInfoDictionaryForURL(self as CFURL) as? [String: Any])?["CFBundleIdentifier"] as? String
-    }
+    var appInfo: [String: Any] { CFBundleCopyInfoDictionaryForURL(self as CFURL) as? [String: Any] ?? [:] }
+    var appBundleID: String? { appInfo["CFBundleIdentifier"] as? String }
 }
 
 @MainActor
@@ -170,6 +191,8 @@ final class AppShortcutManager: ObservableObject {
     private let defaults: UserDefaults
     private let hotKeys: AppHotKeys
     private let switcher: AppSwitcher
+    private var isSuspended = false
+    private(set) lazy var recorder = ShortcutRecorder(manager: self)
 
     /// 只读取配置；`start()` 之前不注册任何快捷键。
     init(defaults: UserDefaults = .standard, hotKeys: AppHotKeys? = nil, switcher: AppSwitcher? = nil) {
@@ -186,17 +209,35 @@ final class AppShortcutManager: ObservableObject {
 
     func start() {
         for shortcut in shortcuts {
-            guard let failure = register(shortcut) else { continue }
+            guard let failure = register(shortcut) else {
+                if unregistered.remove(shortcut.id) != nil { issues[shortcut.id] = nil }
+                continue
+            }
             issues[shortcut.id] = failure
             unregistered.insert(shortcut.id)
             Self.log("register", failure)
         }
     }
 
-    func stop() { hotKeys.removeAll() }
+    func stop() {
+        isSuspended = false
+        hotKeys.removeAll()
+    }
+
+    /// 已注册的组合会被系统截走，录制窗口收不到，还会误切换应用；录制期间全部注销。
+    func suspendHotKeys() {
+        isSuspended = true
+        hotKeys.removeAll()
+    }
+
+    func resumeHotKeys() {
+        guard isSuspended else { return }
+        isSuspended = false
+        start()
+    }
 
     func problem(with candidate: AppShortcut) -> String? {
-        guard candidate.isValid else { return "至少选择 ⌃、⌥、⌘ 之一，并搭配字母或数字" }
+        guard candidate.isValid else { return candidate.hasPrimaryModifier ? AppShortcut.keyHint : AppShortcut.modifierHint }
         return shortcuts.first { $0.id != candidate.id && $0.combo == candidate.combo }
             .map { "\(candidate.label) 已用于「\($0.displayName)」" }
     }
